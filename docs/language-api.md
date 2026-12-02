@@ -69,6 +69,7 @@ Feather 的格式支持完全由配置文件驱动：一个 `languages/<id>.json
 | `extensions` | string[] | `[]` | 文件扩展名，不带 `.`；决定打开文件时的高亮语言 |
 | `aliases` | string[] | `[]` | 额外别名；供 `resolve_alias` 按别名解析语言（当前版本打开文件只按 `extensions` 匹配） |
 | `kind` | string | `"plain"` | 高亮算法：`code` / `regex` / `markup` / `markdown` / `ini` / `log` / `plain` |
+| `auto_close` | bool | `false` | 仅 `kind: "code"` 生效：自动闭合 `()`/`[]`/`{}`/`""`、右符越过、包裹选区、退格删对 |
 | `grammar` | string | 无 | 内置 tree-sitter 语法名；见「tree-sitter」 |
 | `keywords` | string[] | `[]` | 关键字 |
 | `constants` | string[] | `[]` | 常量（如 `true`、`$null`） |

@@ -34,11 +34,21 @@ pub struct Tab {
     pub matches: Vec<(usize, usize)>,
     pub readonly_reason: Option<String>,
     pub external_conflict: bool,
+    /// 磁盘文件已被外部删除（标签保留，保存时重建）。
+    pub external_missing: bool,
+    /// 最近一次文本修改时间，供自动保存判定。
+    pub last_edit: std::time::Instant,
     pub last_click: Option<(std::time::Instant, usize, usize)>,
     /// 当前代际的全文快照，供高亮/插件复用，避免每帧克隆。
     pub text_cache: Option<(u64, String)>,
     /// 插件装饰：字节区间 + 样式名。
     pub decorations: Vec<(usize, usize, String)>,
+    /// 光标处配对括号高亮缓存：(缓冲代际, 光标, 高亮字符区间)。
+    pub bracket_cache: Option<(u64, usize, Vec<(usize, usize)>)>,
+    /// 选中词全文出现位置（FE-8）。
+    pub occurrences: Vec<(usize, usize)>,
+    /// 计算 occurrence 时的 (代际, 选区起, 选区止)。
+    pub occurrence_key: Option<(u64, usize, usize)>,
     /// 软换行视图：顶部行号与行内像素偏移。
     pub wrap_top: usize,
     pub wrap_off: f32,
@@ -76,9 +86,14 @@ impl Tab {
             matches: Vec::new(),
             readonly_reason: None,
             external_conflict: false,
+            external_missing: false,
+            last_edit: std::time::Instant::now(),
             last_click: None,
             text_cache: None,
             decorations: Vec::new(),
+            bracket_cache: None,
+            occurrences: Vec::new(),
+            occurrence_key: None,
             wrap_top: 0,
             wrap_off: 0.0,
             wrap_cache: None,
@@ -247,14 +262,23 @@ pub enum SettingId {
     CloseTabClick,
     RestoreSession,
     FormatOnSave,
+    AutoSave,
+    AutoSaveDelay,
+    AutoReload,
+    IndentGuides,
+    CtrlTabMru,
+    DimInactive,
+    EditorZoom,
     PreviewZoom,
     Ligatures,
     PluginEnabled,
     PluginInstall,
     PluginUpdate,
     PluginUninstall,
+    PluginReloadAll,
     PluginOpenDir,
     LanguageDir,
+    NotepadReplacement,
     ResetKeybindings,
 }
 

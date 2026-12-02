@@ -142,6 +142,17 @@ impl Syntax {
     ///
     /// 大文件只解析「可见窗口 ±96KB」的切片，避免整棵语法树占用几十 MB。
     pub fn spans(&self, text: &str, start: usize, end: usize) -> Vec<HighlightSpan> {
+        self.spans_with(text, start, end, None)
+    }
+
+    /// 与 `spans` 相同；`resolver` 用于 Markdown 围栏语言 → 语言配置（FE-13）。
+    pub fn spans_with(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        resolver: Option<&dyn Fn(&str) -> Option<Arc<LangSpec>>>,
+    ) -> Vec<HighlightSpan> {
         let start = start.min(text.len());
         let end = end.clamp(start, text.len());
         let mut out = Vec::new();
@@ -164,7 +175,7 @@ impl Syntax {
                 &self.spec,
                 &mut out,
             ),
-            _ => fallback_spans(text, start, end, &self.spec, &mut out),
+            _ => fallback_spans(text, start, end, &self.spec, resolver, &mut out),
         }
         out
     }
@@ -364,9 +375,16 @@ fn classify_node(spec: &LangSpec, node: Node<'_>, src: &[u8]) -> Option<Style> {
 }
 
 /// 无 grammar 时的保底着色（由配置文件驱动）。
-fn fallback_spans(text: &str, start: usize, end: usize, spec: &LangSpec, out: &mut Vec<HighlightSpan>) {
+fn fallback_spans(
+    text: &str,
+    start: usize,
+    end: usize,
+    spec: &LangSpec,
+    resolver: Option<&dyn Fn(&str) -> Option<Arc<LangSpec>>>,
+    out: &mut Vec<HighlightSpan>,
+) {
     match spec.kind {
-        LangKind::Markdown => markdown_spans(text, start, end, out),
+        LangKind::Markdown => markdown_spans(text, start, end, resolver, out),
         LangKind::Markup => markup_spans(text, start, end, spec, out),
         LangKind::Ini => ini_spans(text, start, end, spec, out),
         LangKind::Regex => regex_spans(text, start, end, spec, out),
@@ -665,28 +683,137 @@ fn markup_spans(text: &str, start: usize, end: usize, spec: &LangSpec, out: &mut
     }
 }
 
-fn markdown_spans(text: &str, start: usize, end: usize, out: &mut Vec<HighlightSpan>) {
+struct FenceBlock {
+    lang: Option<String>,
+    open_start: usize,
+    open_end: usize,
+    content_start: usize,
+    content_end: usize,
+    close_start: Option<usize>,
+    close_end: usize,
+}
+
+/// 扫描全文围栏块（``` / ~~~）；块级隔离，已闭合块内容不引用块外上下文。
+fn scan_fence_blocks(text: &str) -> Vec<FenceBlock> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(String, Option<String>, usize, usize, usize)> = None;
+    let mut line_start = 0usize;
+    while line_start <= text.len() {
+        let line_stop = text[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(text.len());
+        let line = &text[line_start..line_stop];
+        let trimmed = line.trim();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if let Some((marker, lang, open_start, open_end, content_start)) = open.take() {
+            if is_fence && trimmed.starts_with(&marker) {
+                blocks.push(FenceBlock {
+                    lang,
+                    open_start,
+                    open_end,
+                    content_start,
+                    content_end: line_start,
+                    close_start: Some(line_start),
+                    close_end: line_stop,
+                });
+            } else {
+                open = Some((marker, lang, open_start, open_end, content_start));
+            }
+        } else if is_fence {
+            let marker = if trimmed.starts_with("```") { "```" } else { "~~~" };
+            let lang = trimmed[marker.len()..]
+                .trim()
+                .split_whitespace()
+                .next()
+                .map(|token| token.to_string())
+                .filter(|token| !token.is_empty());
+            open = Some((
+                marker.to_string(),
+                lang,
+                line_start,
+                line_stop,
+                skip_eol(text.as_bytes(), line_stop, text.len()),
+            ));
+        }
+        if line_stop >= text.len() {
+            break;
+        }
+        line_start = line_stop + 1;
+    }
+    if let Some((_, lang, open_start, open_end, content_start)) = open {
+        blocks.push(FenceBlock {
+            lang,
+            open_start,
+            open_end,
+            content_start,
+            content_end: text.len(),
+            close_start: None,
+            close_end: text.len(),
+        });
+    }
+    blocks
+}
+
+fn markdown_spans(
+    text: &str,
+    start: usize,
+    end: usize,
+    resolver: Option<&dyn Fn(&str) -> Option<Arc<LangSpec>>>,
+    out: &mut Vec<HighlightSpan>,
+) {
     let bytes = text.as_bytes();
-    let mut line_start = start;
-    let mut in_fence = false;
+    let blocks = scan_fence_blocks(text);
+    let line_start_of = |offset: usize| {
+        let mut line = offset;
+        while line > 0 && bytes[line - 1] != b'\n' {
+            line -= 1;
+        }
+        line
+    };
+    // 围栏行本身沿用现状样式。
+    for block in &blocks {
+        if block.open_start < end && block.open_end > start {
+            push(out, block.open_start, block.open_end, Style::CodeBlock);
+        }
+        if let Some(close_start) = block.close_start {
+            if close_start < end && block.close_end > start {
+                push(out, close_start, block.close_end, Style::CodeBlock);
+            }
+        }
+    }
+
+    let mut line_start = line_start_of(start.max(0));
     while line_start < end {
         let line_stop = line_end_from(bytes, line_start, end);
+        let in_fence_line = blocks.iter().any(|block| {
+            block.open_start == line_start || block.close_start == Some(line_start)
+        });
+        if in_fence_line {
+            line_start = skip_eol(bytes, line_stop, end);
+            continue;
+        }
+        if let Some(block) = blocks
+            .iter()
+            .find(|block| line_start >= block.content_start && line_start < block.content_end)
+        {
+            // 已注册语言的围栏内容交给对应语言高亮（下方统一处理）。
+            let delegated = block
+                .lang
+                .as_deref()
+                .and_then(|marker| resolver.map(|resolve| resolve(marker)))
+                .flatten()
+                .is_some();
+            if !delegated {
+                push(out, line_start, line_stop, Style::CodeBlock);
+            }
+            line_start = skip_eol(bytes, line_stop, end);
+            continue;
+        }
         let line = &text[line_start..line_stop];
         let trimmed_start = line.len() - line.trim_start().len();
         let trimmed = line[trimmed_start..].trim_end();
         let abs = line_start + trimmed_start;
-
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            push(out, line_start, line_stop, Style::CodeBlock);
-            in_fence = !in_fence;
-            line_start = skip_eol(bytes, line_stop, end);
-            continue;
-        }
-        if in_fence {
-            push(out, line_start, line_stop, Style::CodeBlock);
-            line_start = skip_eol(bytes, line_stop, end);
-            continue;
-        }
         if trimmed.starts_with('#') {
             push(out, abs, abs + trimmed.len(), Style::Heading);
         } else if trimmed.starts_with('>') {
@@ -728,6 +855,41 @@ fn markdown_spans(text: &str, start: usize, end: usize, out: &mut Vec<HighlightS
         }
         line_start = skip_eol(bytes, line_stop, end);
     }
+
+    // 围栏内容交给对应语言的高亮实现（与直接打开该语言文件同一路径）。
+    if let Some(resolve) = resolver {
+        for block in &blocks {
+            let Some(marker) = block.lang.as_deref() else {
+                continue;
+            };
+            let Some(spec) = resolve(marker) else {
+                continue;
+            };
+            if spec.kind == LangKind::Markdown {
+                continue;
+            }
+            if block.content_start >= block.content_end {
+                continue;
+            }
+            let seg_start = start.max(block.content_start);
+            let seg_end = end.min(block.content_end);
+            if seg_start >= seg_end {
+                continue;
+            }
+            let sub = &text[block.content_start..block.content_end];
+            let mut syntax = Syntax::new(spec);
+            syntax.parse(sub);
+            let spans = syntax.spans(sub, seg_start - block.content_start, seg_end - block.content_start);
+            for span in spans {
+                out.push(HighlightSpan {
+                    start: span.start + block.content_start as u32,
+                    end: span.end + block.content_start as u32,
+                    style: span.style,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|span| (span.start, span.end));
 }
 
 fn ini_spans(text: &str, start: usize, end: usize, spec: &LangSpec, out: &mut Vec<HighlightSpan>) {
@@ -851,6 +1013,45 @@ mod tests {
             .any(|s| s.style == Style::Keyword && &text[s.start as usize..s.end as usize] == "def"));
         assert!(spans.iter().any(|s| s.style == Style::Comment));
         assert!(spans.iter().any(|s| s.style == Style::StringLit));
+    }
+
+    #[test]
+    fn markdown_fence_embedded_language() {
+        use crate::language::LanguageRegistry;
+        let reg = LanguageRegistry::builtin();
+        let text = "# T\n\n```rust\nfn main() { let x = 1; }\n```\n\n```foo\nnot highlighted\n```\n";
+        let mut syn = Syntax::new(reg.resolve_id("markdown"));
+        syn.parse(text);
+        let spans = syn.spans_with(text, 0, text.len(), Some(&|marker| reg.resolve_fence(marker)));
+        assert!(spans
+            .iter()
+            .any(|s| s.style == Style::Keyword && &text[s.start as usize..s.end as usize] == "fn"));
+        // 未注册标记的围栏内容保持统一 CodeBlock 样式。
+        let plain_start = text.find("not highlighted").unwrap();
+        assert!(spans.iter().any(|s| {
+            s.style == Style::CodeBlock
+                && s.start as usize <= plain_start
+                && s.end as usize >= plain_start + "not highlighted".len()
+        }));
+        // 围栏行本身仍是 CodeBlock。
+        assert!(spans
+            .iter()
+            .any(|s| s.style == Style::CodeBlock
+                && text[s.start as usize..s.end as usize].contains("```rust")));
+    }
+
+    #[test]
+    fn fence_blocks_are_isolated() {
+        let text = "```rust\nlet x = 1;\n```\ntext\n~~~python\ndef f():\n    pass\n~~~\n";
+        let blocks = scan_fence_blocks(text);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].lang.as_deref(), Some("rust"));
+        assert_eq!(&text[blocks[0].content_start..blocks[0].content_end], "let x = 1;\n");
+        assert_eq!(blocks[1].lang.as_deref(), Some("python"));
+        assert_eq!(
+            &text[blocks[1].content_start..blocks[1].content_end],
+            "def f():\n    pass\n"
+        );
     }
 
     #[test]

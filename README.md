@@ -124,6 +124,8 @@ Feather 是绿色便携软件：所有可写数据固定落在 exe 同级目录�
 
 实现方式：写入当前用户注册表 `HKCU\Software\Classes\.<扩展名>` → `Feather.<扩展名>`，并设置 `DefaultIcon` 与 `shell\open\command`，随后调用 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 刷新资源管理器图标。关闭开关时，只有该扩展名仍指向 Feather 才会移除，避免覆盖其它程序的选择。若系统里已存在该扩展名的 UserChoice（在 Windows 设置中手动指定过默认应用），Windows 会优先使用它；此时请在「Windows 设置 → 默认应用」里确认一次。配置保存在 `settings.jsonc` 的 `associations` 段：
 
+若希望让系统「记事本」入口（双击 `.txt` 等）由 Feather 接管，见 [docs/notepad-replacement.md](docs/notepad-replacement.md)：该文档仅提供 IFEO 注册表片段与撤销步骤，Feather 运行时保持注册表只读、不会自动写入。 
+
 ```jsonc
 {
   "associations": {
@@ -143,6 +145,9 @@ Feather 是绿色便携软件：所有可写数据固定落在 exe 同级目录�
 | `Ctrl+Z / Y` | 撤销 / 重做 |
 | `Ctrl+F / H` | 查找 / 替换（`Enter` 下一个，`Shift+Enter` 上一个，`Tab` 切换到替换框） |
 | `Ctrl+Shift+.` | 命令面板（`>` 命令 / `@` 符号 / `:` 行号） |
+| `Ctrl+Tab / Ctrl+Shift+Tab` | 按最近使用顺序切换文档（可在设置中改为标签页顺序） |
+| `Ctrl+= / Ctrl+- / Ctrl+0` | 放大 / 缩小 / 重置编辑器缩放；`Ctrl+滚轮` 同样缩放 |
+| `Ctrl+Shift+\` | 转到配对括号 |
 | `Ctrl+Shift+P` | 预览窗口开关 |
 | `Ctrl+B / I` | 粗体 / 斜体（Markdown） |
 | `Ctrl+Shift+X` | 删除线 |
@@ -202,7 +207,9 @@ commands.register("sort-lines", function () {
 
 ## 当前限制
 
-- 插件在重启后加载，v1 未实现脚本热重载
+- `settings.jsonc`、`themes/*.json`、`languages/*.json` 修改后约 1 秒内自动生效；单个文件 JSON 损坏时保留旧配置并在状态栏提示
+- `plugins/` 目录变化会自动热重载（按插件增量重建，其他插件状态不受影响）
+- 自动闭合括号/引号需在对应 `languages/<id>.json` 显式写 `"auto_close": true`（仅 `kind: "code"`）；引号不做字符串上下文判断，`plain`/`markdown`/`ini`/`log` 等不适用
 - 外部格式化（black / rustfmt / biome / prettier / clang-format / gofmt / google-java-format / CSharpier / shfmt / SQLFluff / PSScriptAnalyzer）需要工具位于 PATH 或 `format.tool_paths`
 - 插件 `onChange` 等事件已注册但暂未触发；`ui.panel/input/pick` 为简化实现
 - 原生预览仅支持 Markdown（SVG / mermaid 等不提供预览）；表格按网格渲染、代码块按围栏语言着色；仅显示本地图片，远程图片显示为占位文本

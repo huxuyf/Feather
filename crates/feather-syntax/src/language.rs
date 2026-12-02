@@ -61,6 +61,8 @@ pub struct LangSpec {
     /// 额外别名（如 Markdown 围栏里的 `python3`、`sh`）。
     pub aliases: Vec<String>,
     pub kind: LangKind,
+    /// 是否启用自动闭合括号/引号（仅 `kind = code` 且显式为 true 时生效）。
+    pub auto_close: bool,
     /// tree-sitter grammar 名（python/javascript/typescript/rust/csharp/json/html/css/bash）。
     pub grammar: Option<String>,
     pub keywords: Vec<String>,
@@ -104,6 +106,7 @@ impl Default for LangSpec {
             extensions: Vec::new(),
             aliases: Vec::new(),
             kind: LangKind::Plain,
+            auto_close: false,
             grammar: None,
             keywords: Vec::new(),
             constants: Vec::new(),
@@ -370,6 +373,16 @@ impl LanguageRegistry {
             .cloned()
     }
 
+    /// 按 Markdown 围栏语言标记解析（`rust`/`py`/`mkd` 等），排除 Markdown 自身。
+    pub fn resolve_fence(&self, marker: &str) -> Option<Arc<LangSpec>> {
+        let spec = self.resolve_alias(marker)?;
+        if spec.kind == LangKind::Markdown {
+            None
+        } else {
+            Some(spec)
+        }
+    }
+
     pub fn resolve_path(&self, path: &Path) -> Arc<LangSpec> {
         match path.extension().and_then(|e| e.to_str()) {
             Some(ext) => self.resolve_extension(ext),
@@ -497,8 +510,31 @@ mod tests {
     }
 
     #[test]
-    fn embedded_samples_highlight_without_panic() {
+    fn fence_alias_and_auto_close_config() {
         let reg = LanguageRegistry::builtin();
+        assert_eq!(
+            reg.resolve_fence("py").map(|spec| spec.id.clone()).as_deref(),
+            Some("python")
+        );
+        assert_eq!(
+            reg.resolve_fence("rs").map(|spec| spec.id.clone()).as_deref(),
+            Some("rust")
+        );
+        assert!(reg.resolve_fence("markdown").is_none());
+        assert!(reg.resolve_fence("foo").is_none());
+
+        let spec: LangSpec = serde_json::from_str(
+            r#"{"id":"demo","name":"Demo","extensions":["demo"],"kind":"code","auto_close":true}"#,
+        )
+        .unwrap();
+        assert!(spec.auto_close);
+        let plain: LangSpec =
+            serde_json::from_str(r#"{"id":"demo2","name":"Demo2","kind":"code"}"#).unwrap();
+        assert!(!plain.auto_close);
+    }
+
+    #[test]
+    fn embedded_samples_highlight_without_panic() {        let reg = LanguageRegistry::builtin();
         for spec in reg.all() {
             let Some(sample) = spec.sample.as_deref() else {
                 continue;

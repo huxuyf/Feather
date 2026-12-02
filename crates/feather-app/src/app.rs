@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
-use feather_core::{canonical_combo, Document, Selection, Settings};
+use feather_core::{
+    canonical_combo, fuzzy_score, Document, SearchOptions, Selection, Settings,
+};
 use feather_plugin::{
     HostEvent, PluginHost, PluginInfo, PluginOp, PluginSnapshot, SelectionInfo, UiKind,
 };
@@ -91,6 +94,19 @@ pub const CMD_DUPLICATE_LINE: u16 = 1082;
 pub const CMD_MOVE_LINE_UP: u16 = 1083;
 pub const CMD_MOVE_LINE_DOWN: u16 = 1084;
 pub const CMD_SELECT_LINE: u16 = 1085;
+/// 括号配对 / 文档切换 / 缩放 / 转码命令。
+pub const CMD_MATCHING_BRACKET: u16 = 1090;
+pub const CMD_NEXT_TAB: u16 = 1091;
+pub const CMD_PREV_TAB: u16 = 1092;
+pub const CMD_ZOOM_IN: u16 = 1093;
+pub const CMD_ZOOM_OUT: u16 = 1094;
+pub const CMD_ZOOM_RESET: u16 = 1095;
+pub const CMD_EOL_LF: u16 = 1096;
+pub const CMD_EOL_CRLF: u16 = 1097;
+pub const CMD_EOL_CR: u16 = 1098;
+pub const CMD_CONVERT_UTF8: u16 = 1110;
+pub const CMD_CONVERT_GBK: u16 = 1111;
+pub const CMD_CONVERT_UTF16: u16 = 1112;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -291,6 +307,18 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_MOVE_LINE_UP, key: "edit.moveLineUp", label: "上移当前行", accel: Some("Alt+Up") },
     CmdDef { id: CMD_MOVE_LINE_DOWN, key: "edit.moveLineDown", label: "下移当前行", accel: Some("Alt+Down") },
     CmdDef { id: CMD_SELECT_LINE, key: "edit.selectLine", label: "选择当前行", accel: Some("Ctrl+L") },
+    CmdDef { id: CMD_MATCHING_BRACKET, key: "edit.matching_bracket", label: "转到配对括号", accel: Some("Ctrl+Shift+\\") },
+    CmdDef { id: CMD_NEXT_TAB, key: "file.nextTab", label: "下一文档(最近使用)", accel: Some("Ctrl+Tab") },
+    CmdDef { id: CMD_PREV_TAB, key: "file.prevTab", label: "上一文档(最近使用)", accel: Some("Ctrl+Shift+Tab") },
+    CmdDef { id: CMD_ZOOM_IN, key: "view.zoomIn", label: "放大", accel: Some("Ctrl+=") },
+    CmdDef { id: CMD_ZOOM_OUT, key: "view.zoomOut", label: "缩小", accel: Some("Ctrl+-") },
+    CmdDef { id: CMD_ZOOM_RESET, key: "view.zoomReset", label: "重置缩放", accel: Some("Ctrl+0") },
+    CmdDef { id: CMD_EOL_LF, key: "edit.eolLf", label: "转换为 LF", accel: None },
+    CmdDef { id: CMD_EOL_CRLF, key: "edit.eolCrlf", label: "转换为 CRLF", accel: None },
+    CmdDef { id: CMD_EOL_CR, key: "edit.eolCr", label: "转换为 CR", accel: None },
+    CmdDef { id: CMD_CONVERT_UTF8, key: "file.convertUtf8", label: "转码为 UTF-8 并保存", accel: None },
+    CmdDef { id: CMD_CONVERT_GBK, key: "file.convertGbk", label: "转码为 GBK/ANSI 并保存", accel: None },
+    CmdDef { id: CMD_CONVERT_UTF16, key: "file.convertUtf16", label: "转码为 UTF-16 LE 并保存", accel: None },
 ];
 
 impl CmdDef {
@@ -549,6 +577,18 @@ pub struct App {
     pub bubble_hits: Vec<(u16, (f32, f32, f32, f32))>,
     /// 行号槽折叠三角的命中区（矩形 + 起始行）。
     pub fold_hits: Vec<((f32, f32, f32, f32), usize)>,
+    /// 配置文件（settings/themes/languages）轮询基线。
+    pub config_watch: FileWatch,
+    /// 插件目录轮询基线。
+    pub plugin_watch: FileWatch,
+    /// 上次应用时「插件文件/目录 → 插件 id」的映射，用于删除与重命名。
+    pub plugin_watch_ids: BTreeMap<PathBuf, String>,
+    /// 标签页最近激活顺序。
+    pub mru: MruList,
+    /// occurrence 计算的节流时间戳。
+    pub last_occurrence_check: Instant,
+    /// 外部修改询问框是否已打开（MessageBox 的嵌套消息循环会让定时器重入）。
+    pub modal_prompt_open: bool,
 }
 
 /// 设置界面中一行在页面内容坐标系中的位置。
@@ -579,6 +619,65 @@ pub(crate) struct SettingsGeom {
     pub content_h: f32,
 }
 
+/// Ctrl+Tab 最近使用（MRU）顺序（FE-15）。
+///
+/// `order[0]` 为最近激活的标签页下标；切换命令本身不改变顺序，
+/// 只有用户点击/打开/关闭等真实激活才置顶，保证连续 Ctrl+Tab 按序循环。
+#[derive(Default, Clone, Debug)]
+pub struct MruList {
+    order: Vec<usize>,
+}
+
+impl MruList {
+    pub fn activate(&mut self, index: usize) {
+        self.order.retain(|item| *item != index);
+        self.order.insert(0, index);
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        self.order.retain(|item| *item != index);
+        for item in &mut self.order {
+            if *item > index {
+                *item -= 1;
+            }
+        }
+    }
+
+    /// 会话恢复后：活动标签在前，其余按标签页顺序。
+    pub fn reset(&mut self, active: usize, count: usize) {
+        self.order.clear();
+        if count == 0 {
+            return;
+        }
+        self.order.push(active.min(count - 1));
+        for index in 0..count {
+            if index != active.min(count - 1) {
+                self.order.push(index);
+            }
+        }
+    }
+
+    pub fn next(&self, current: usize, forward: bool) -> Option<usize> {
+        if self.order.len() < 2 {
+            return None;
+        }
+        if let Some(pos) = self.order.iter().position(|item| *item == current) {
+            let len = self.order.len();
+            let step = if forward { 1 } else { len - 1 };
+            Some(self.order[(pos + step) % len])
+        } else if forward {
+            Some((current + 1) % self.order.len())
+        } else {
+            Some((current + self.order.len() - 1) % self.order.len())
+        }
+    }
+
+    #[cfg(test)]
+    fn as_slice(&self) -> &[usize] {
+        &self.order
+    }
+}
+
 /// 编辑器竖向滚动条的几何信息与当前滚动比例。
 #[derive(Clone, Copy)]
 pub struct ScrollbarState {
@@ -591,6 +690,108 @@ pub struct ScrollbarState {
     pub frac: f32,
     pub max_scroll: f32,
     pub wrap: bool,
+}
+
+/// 文件/目录的 mtime + 大小快照，用于配置与插件目录轮询。
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct FileStamp {
+    pub mtime: Option<SystemTime>,
+    pub len: u64,
+}
+
+/// 轻量目录轮询器：mtime + 大小比对，带防抖窗口。
+///
+/// 只在共享的 1 秒定时器里调用，不额外开线程（PRD 全局约束 7）。
+#[derive(Default)]
+pub struct FileWatch {
+    applied: BTreeMap<PathBuf, FileStamp>,
+    pending: Option<(Instant, BTreeMap<PathBuf, FileStamp>)>,
+}
+
+impl FileWatch {
+    fn scan_into(path: &Path, depth: usize, out: &mut BTreeMap<PathBuf, FileStamp>) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        out.insert(
+            path.to_path_buf(),
+            FileStamp {
+                mtime: meta.modified().ok(),
+                len: if meta.is_dir() { 0 } else { meta.len() },
+            },
+        );
+        if meta.is_dir() && depth < 4 {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    Self::scan_into(&entry.path(), depth + 1, out);
+                }
+            }
+        }
+    }
+
+    fn snapshot(roots: &[PathBuf]) -> BTreeMap<PathBuf, FileStamp> {
+        let mut out = BTreeMap::new();
+        for root in roots {
+            Self::scan_into(root, 0, &mut out);
+        }
+        out
+    }
+
+    /// 以当前磁盘状态为基线（启动、自写豁免后调用）。
+    pub fn reset(&mut self, roots: &[PathBuf]) {
+        self.applied = Self::snapshot(roots);
+        self.pending = None;
+    }
+
+    /// 应用自写后的文件状态，避免把自己的写入当成外部修改。
+    pub fn note(&mut self, path: &Path) {
+        let mut out = BTreeMap::new();
+        Self::scan_into(path, 0, &mut out);
+        if let Some(stamp) = out.get(path).cloned() {
+            self.applied.insert(path.to_path_buf(), stamp);
+        } else {
+            self.applied.remove(path);
+        }
+        self.pending = None;
+    }
+
+    /// 返回本次需要处理的变更路径；同一快照需稳定 `debounce` 后才触发。
+    pub fn check(&mut self, roots: &[PathBuf], debounce: Duration) -> Option<Vec<PathBuf>> {
+        let current = Self::snapshot(roots);
+        if current == self.applied {
+            self.pending = None;
+            return None;
+        }
+        let mut start_pending = false;
+        let ready = match &self.pending {
+            Some((since, snap)) if *snap == current => since.elapsed() >= debounce,
+            _ => {
+                start_pending = true;
+                false
+            }
+        };
+        if start_pending {
+            self.pending = Some((Instant::now(), current));
+            return None;
+        }
+        if !ready {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for (path, stamp) in &current {
+            if self.applied.get(path) != Some(stamp) {
+                changed.push(path.clone());
+            }
+        }
+        for path in self.applied.keys() {
+            if !current.contains_key(path) {
+                changed.push(path.clone());
+            }
+        }
+        self.applied = current;
+        self.pending = None;
+        Some(changed)
+    }
 }
 
 impl App {
@@ -728,6 +929,12 @@ impl App {
             open_settings_page: settings_page,
             bubble_hits: Vec::new(),
             fold_hits: Vec::new(),
+            config_watch: FileWatch::default(),
+            plugin_watch: FileWatch::default(),
+            plugin_watch_ids: BTreeMap::new(),
+            mru: MruList::default(),
+            last_occurrence_check: Instant::now(),
+            modal_prompt_open: false,
         };
         app.session_path = app.config_dir.join("session.json");
         app.recent_path = app.config_dir.join("recent.json");
@@ -739,6 +946,11 @@ impl App {
         app.load_templates();
         app.load_snippets();
         app.apply_saved_associations();
+        let config_roots = app.config_watch_roots();
+        app.config_watch.reset(&config_roots);
+        let plugin_roots = app.plugin_watch_roots();
+        app.plugin_watch.reset(&plugin_roots);
+        app.refresh_plugin_watch_ids();
 
         if !app.initial_files.is_empty() {
             let files = app.initial_files.clone();
@@ -770,6 +982,7 @@ impl App {
         }
         app.update_title();
         feather_win::set_dark_title_bar(hwnd, app.theme.name != "light");
+        app.apply_dim_inactive();
         app
     }
 
@@ -791,6 +1004,7 @@ impl App {
         let spec = self.langs.plain();
         self.tabs.push(Tab::new(doc, spec));
         self.active = self.tabs.len() - 1;
+        self.mru.activate(self.active);
         self.focus = Focus::Editor;
         self.sync_preview_target();
         self.rebuild_plugin_keys();
@@ -800,6 +1014,13 @@ impl App {
     }
 
     pub fn activate(&mut self, index: usize) {
+        self.activate_no_mru(index);
+        if index < self.tabs.len() {
+            self.mru.activate(index);
+        }
+    }
+
+    fn activate_no_mru(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index;
             self.focus = Focus::Editor;
@@ -854,6 +1075,7 @@ impl App {
         }
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.mru.activate(self.active);
         self.focus = Focus::Editor;
         self.sync_preview_target();
         if uncertain {
@@ -897,7 +1119,11 @@ impl App {
     }
 
     pub fn save_active(&mut self, save_as: bool) {
-        let idx = self.active;
+        self.save_tab(self.active, save_as, false);
+    }
+
+    /// 保存指定标签页。`quiet` 用于自动保存，不显示成功提示。
+    fn save_tab(&mut self, idx: usize, save_as: bool, quiet: bool) {
         if idx >= self.tabs.len() {
             return;
         }
@@ -947,11 +1173,14 @@ impl App {
         let Some(path) = path else {
             return;
         };
-        if self.emit_vetoable(
+        if self.emit_vetoable_at(
+            idx,
             "beforeSave",
             serde_json::json!({ "path": path.display().to_string() }),
         ) {
-            self.toast("保存被插件取消");
+            if !quiet {
+                self.toast("保存被插件取消");
+            }
             return;
         }
         let bytes = self.tabs[idx].doc.encoded_bytes();
@@ -965,15 +1194,19 @@ impl App {
                     tab.doc.path = Some(path.clone());
                     tab.doc.mark_saved(mtime, size);
                     tab.external_conflict = false;
+                    tab.external_missing = false;
                     let spec = self.langs.resolve_path(&path);
                     tab.doc.language = spec.id.clone();
                     tab.syntax.set_spec(spec);
                 }
-                self.toast(format!("已保存: {}", path.display()));
+                if !quiet {
+                    self.toast(format!("已保存: {}", path.display()));
+                }
                 self.update_title();
                 self.save_session();
                 self.mark_snapshot_dirty();
-                self.post_doc_event(
+                self.post_doc_event_at(
+                    idx,
                     "afterSave",
                     serde_json::json!({ "path": path.display().to_string() }),
                 );
@@ -989,6 +1222,7 @@ impl App {
 
     fn reload_settings(&mut self) {
         self.settings = Settings::from_file(&self.settings_path);
+        self.config_watch.note(&self.settings_path);
         self.theme = Theme::load(&self.settings.theme, &self.theme_dirs);
         self.renderer
             .set_default_family(&self.settings.font.family);
@@ -999,22 +1233,205 @@ impl App {
         self.invalidate();
     }
 
+    /// 应用自写设置并记入轮询基线，避免热重载重复应用。
+    fn save_settings_file(&mut self) {
+        let _ = self.settings.save(&self.settings_path);
+        self.config_watch.note(&self.settings_path);
+    }
+
+    fn config_watch_roots(&self) -> Vec<PathBuf> {
+        vec![
+            self.settings_path.clone(),
+            self.config_dir.join("themes"),
+            self.config_dir.join("languages"),
+        ]
+    }
+
+    fn plugin_watch_roots(&self) -> Vec<PathBuf> {
+        self.plugin_dirs.clone()
+    }
+
+    /// 1 秒定时器调用：配置文件 mtime + 大小轮询（防抖 500ms）。
+    fn poll_config_changes(&mut self) {
+        let roots = self.config_watch_roots();
+        if let Some(changed) = self.config_watch.check(&roots, Duration::from_millis(500)) {
+            self.apply_config_reload(&changed);
+        }
+    }
+
+    /// 1 秒定时器调用：插件目录轮询（防抖 800ms），只重建有差异的插件。
+    fn poll_plugin_changes(&mut self) {
+        let roots = self.plugin_watch_roots();
+        let Some(changed) = self.plugin_watch.check(&roots, Duration::from_millis(800)) else {
+            return;
+        };
+        let mut ids = Vec::new();
+        let mut root_changed = false;
+        for path in &changed {
+            if self.plugin_dirs.iter().any(|root| root == path) {
+                root_changed = true;
+                continue;
+            }
+            if let Some(id) = self
+                .plugin_watch_ids
+                .get(path)
+                .cloned()
+                .or_else(|| plugin_id_for_path(path, &self.plugin_dirs))
+            {
+                ids.push(id);
+            }
+            // 清单 id 可能被修改：当前路径对应的新 id 也要参与重建。
+            if let Some(id) = plugin_id_for_path(path, &self.plugin_dirs) {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            if root_changed || !changed.is_empty() {
+                // 无法定位具体插件（例如根目录被整体替换）时退回全量重载。
+                self.reload_plugins();
+            }
+        } else if let Some(host) = &self.plugin_host {
+            host.reload_plugins(self.plugin_dirs.clone(), ids);
+        }
+        self.refresh_plugin_watch_ids();
+    }
+
+    fn refresh_plugin_watch_ids(&mut self) {
+        self.plugin_watch_ids = scan_plugin_ids(&self.plugin_dirs);
+    }
+
+    /// 按 languages → settings → theme 的顺序应用配置，解析失败的文件保留旧配置。
+    fn apply_config_reload(&mut self, changed: &[PathBuf]) {
+        let mut failures: Vec<String> = Vec::new();
+        let languages_dir = self.config_dir.join("languages");
+        let themes_dir = self.config_dir.join("themes");
+
+        // 1) 语言配置：先校验本次变更的 JSON，任一文件损坏则本轮整体跳过语言重载。
+        let lang_changed = changed
+            .iter()
+            .any(|path| path.starts_with(&languages_dir));
+        if lang_changed {
+            let mut bad = None;
+            for path in changed {
+                if !path.starts_with(&languages_dir)
+                    || path.extension().and_then(|e| e.to_str()) != Some("json")
+                {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if serde_json::from_str::<feather_syntax::LangSpec>(&text).is_err() {
+                        bad = Some(file_label(path));
+                        break;
+                    }
+                }
+            }
+            if let Some(name) = bad {
+                failures.push(name);
+            } else {
+                self.langs = Arc::new(LanguageRegistry::load(&[languages_dir]));
+                self.assoc_formats = build_assoc_formats(&self.langs);
+                for index in 0..self.tabs.len() {
+                    let spec = match self.tabs[index].doc.path.clone() {
+                        Some(path) => self.langs.resolve_path(&path),
+                        None => self.langs.plain(),
+                    };
+                    let tab = &mut self.tabs[index];
+                    tab.doc.language = spec.id.clone();
+                    tab.syntax.set_spec(spec);
+                    Self::reparse_tab(tab);
+                }
+            }
+        }
+
+        // 2) settings.jsonc
+        let settings_changed = changed.iter().any(|path| path == &self.settings_path);
+        let old_word_wrap = self.settings.editor.word_wrap;
+        let mut settings_applied = false;
+        if settings_changed {
+            match std::fs::read_to_string(&self.settings_path) {
+                Ok(text) => match Settings::try_from_str(&text) {
+                    Ok(settings) => {
+                        self.settings = settings;
+                        settings_applied = true;
+                    }
+                    Err(_) => failures.push(file_label(&self.settings_path)),
+                },
+                Err(_) => failures.push(file_label(&self.settings_path)),
+            }
+        }
+
+        // 3) 主题：配置里指定的主题文件损坏时保留旧主题。
+        let theme_changed = changed.iter().any(|path| path.starts_with(&themes_dir));
+        if settings_applied || theme_changed {
+            let name = self.settings.theme.clone();
+            let mut loaded = None;
+            let mut bad = false;
+            for dir in &self.theme_dirs {
+                let path = dir.join(format!("{name}.json"));
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    match Theme::from_json(&text) {
+                        Some(theme) => loaded = Some(theme),
+                        None => bad = true,
+                    }
+                    break;
+                }
+            }
+            if bad {
+                failures.push(format!("{name}.json"));
+            } else {
+                self.theme = loaded.unwrap_or_else(|| Theme::for_name(&name));
+                feather_win::set_dark_title_bar(self.hwnd, self.theme.name != "light");
+                if !self.preview_hwnd.is_invalid() {
+                    feather_win::set_dark_title_bar(
+                        self.preview_hwnd,
+                        self.theme.name != "light",
+                    );
+                }
+            }
+        }
+
+        if settings_applied || theme_changed || lang_changed {
+            self.renderer
+                .set_default_family(&self.settings.font.family);
+            if self.settings.editor.word_wrap != old_word_wrap {
+                self.on_word_wrap_changed();
+            } else {
+                self.invalidate_wrap_caches();
+            }
+            if let Some(win) = self.preview.as_mut() {
+                win.heights.clear();
+            }
+            self.invalidate_preview();
+            self.rebuild_menu();
+            self.sync_menu_checks();
+            self.rebuild_plugin_keys();
+            if self.settings_ui.active {
+                self.rebuild_settings_groups();
+            }
+            self.invalidate();
+        }
+
+        if !failures.is_empty() {
+            failures.sort();
+            failures.dedup();
+            self.toast(format!("配置重载失败: {}", failures.join(", ")));
+        }
+    }
+
     pub fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
         if self.tabs[index].doc.is_dirty() {
             let name = self.tabs[index].doc.display_name();
+            self.modal_prompt_open = true;
             let result = unsafe {
-                MessageBoxW(
-                    self.hwnd,
-                    windows::core::PCWSTR(
-                        wide(&format!("{name} 有未保存的修改，是否保存？")).as_ptr(),
-                    ),
-                    w!("Feather"),
-                    MB_YESNOCANCEL,
-                )
+                let msg = wide(&format!("{name} 有未保存的修改，是否保存？"));
+                MessageBoxW(self.hwnd, PCWSTR(msg.as_ptr()), w!("Feather"), MB_YESNOCANCEL)
             };
+            self.modal_prompt_open = false;
             if result == IDCANCEL {
                 return;
             }
@@ -1035,12 +1452,15 @@ impl App {
             }
         }
         self.tabs.remove(index);
+        self.mru.remove(index);
         if self.tabs.is_empty() {
             self.new_untitled();
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
+            self.mru.activate(self.active);
         } else if self.active > index {
             self.active -= 1;
+            self.mru.activate(self.active);
         }
         self.update_title();
         self.mark_snapshot_dirty();
@@ -1418,22 +1838,28 @@ impl App {
     }
 
     fn post_doc_event(&mut self, name: &str, payload: serde_json::Value) {
-        if !self.wants_event(name) {
+        self.post_doc_event_at(self.active, name, payload);
+    }
+
+    fn post_doc_event_at(&mut self, index: usize, name: &str, payload: serde_json::Value) {
+        let language = self
+            .tabs
+            .get(index)
+            .map(|t| t.doc.language.as_str())
+            .unwrap_or("");
+        if !self.wants_event_for(name, language) {
             return;
         }
-        let Some(snapshot) = self.snapshot() else { return };
+        let Some(snapshot) = self.snapshot_of(index) else {
+            return;
+        };
         let payload = with_snapshot_context(payload, &snapshot);
         if let Some(host) = &self.plugin_host {
             host.post_event(name, payload, snapshot);
         }
     }
 
-    /// 是否有插件订阅了该事件（且语言作用域匹配）。
-    fn wants_event(&self, name: &str) -> bool {
-        let language = self
-            .tab()
-            .map(|t| t.doc.language.as_str())
-            .unwrap_or("");
+    fn wants_event_for(&self, name: &str, language: &str) -> bool {
         self.plugin_infos.iter().any(|info| {
             info.error.is_none()
                 && info.events.iter().any(|e| e == name)
@@ -1442,12 +1868,21 @@ impl App {
         })
     }
 
-    /// 同步事件（保存前可被插件否决）。
-    fn emit_vetoable(&mut self, name: &str, payload: serde_json::Value) -> bool {
-        if !self.wants_event(name) {
+    fn emit_vetoable_at(
+        &mut self,
+        index: usize,
+        name: &str,
+        payload: serde_json::Value,
+    ) -> bool {
+        let language = self
+            .tabs
+            .get(index)
+            .map(|t| t.doc.language.as_str())
+            .unwrap_or("");
+        if !self.wants_event_for(name, language) {
             return false;
         }
-        let Some(snapshot) = self.snapshot() else {
+        let Some(snapshot) = self.snapshot_of(index) else {
             return false;
         };
         let payload = with_snapshot_context(payload, &snapshot);
@@ -1673,6 +2108,10 @@ impl App {
         if let Some(host) = &self.plugin_host {
             host.reload(self.plugin_dirs.clone());
         }
+        // 自写插件目录后同步轮询基线，避免把本次变更当成外部修改再重载一次。
+        let roots = self.plugin_watch_roots();
+        self.plugin_watch.reset(&roots);
+        self.refresh_plugin_watch_ids();
     }
 
     /// 插件是否在总开关开启且未被单独停用。
@@ -1907,6 +2346,7 @@ impl App {
         if !self.tabs.is_empty() {
             self.active = saved_active.min(self.tabs.len() - 1);
         }
+        self.mru.reset(self.active, self.tabs.len());
         self.mark_snapshot_dirty();
         self.update_title();
         self.invalidate();
@@ -1983,6 +2423,7 @@ impl App {
             tab.text_cache = None;
         }
         tab.sel = new_sel;
+        tab.last_edit = Instant::now();
         tab.hl_generation = 0;
         self.pending_change = true;
         self.mark_preview_dirty();
@@ -1998,6 +2439,203 @@ impl App {
         self.invalidate();
     }
 
+    /// 当前语言是否启用自动闭合（FE-3：仅 `kind = code` 且 `auto_close = true`）。
+    fn auto_close_enabled(&self) -> bool {
+        let Some(tab) = self.tab() else {
+            return false;
+        };
+        let spec = self.langs.resolve_id(&tab.doc.language);
+        spec.auto_close && spec.kind == feather_syntax::LangKind::Code
+    }
+
+    /// 多个编辑合并为单个撤销事务后应用。
+    fn apply_edits(&mut self, edits: Vec<(usize, usize, String)>, selection_after: Selection) {
+        let idx = self.active;
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].doc.readonly || self.tabs[idx].readonly_reason.is_some() {
+            let readonly = self.tabs[idx]
+                .readonly_reason
+                .clone()
+                .unwrap_or_else(|| "只读".to_string());
+            self.toast(readonly);
+            return;
+        }
+        let tab = &mut self.tabs[idx];
+        tab.sel = tab.doc.edit_many(tab.sel, edits, selection_after);
+        tab.last_edit = Instant::now();
+        tab.hl_generation = 0;
+        Self::reparse_tab(tab);
+        self.pending_change = true;
+        self.mark_preview_dirty();
+        self.after_edit();
+    }
+
+    /// 处理自动闭合/越过/包裹（FE-3）；返回 true 表示按键已被消费。
+    fn try_auto_close(&mut self, ch: char) -> bool {
+        let is_opener = matches!(ch, '(' | '[' | '{' | '"');
+        let is_closer = matches!(ch, ')' | ']' | '}' | '"');
+        if !is_opener && !is_closer {
+            return false;
+        }
+        let (sel, head, next_char) = {
+            let Some(tab) = self.tab() else {
+                return false;
+            };
+            if tab.doc.readonly || tab.readonly_reason.is_some() {
+                return false;
+            }
+            let sel = tab.sel;
+            let head = sel.head;
+            let next_char = if head < tab.doc.buffer.len() {
+                let next = next_char_boundary(&tab.doc.buffer, head);
+                tab.doc.buffer.byte_slice(head, next).chars().next()
+            } else {
+                None
+            };
+            (sel, head, next_char)
+        };
+        if !sel.is_empty() {
+            if !is_opener {
+                return false;
+            }
+            let close = auto_close_counterpart(ch).unwrap_or(ch);
+            let (start, end) = sel.range();
+            let edits = vec![
+                (start, start, ch.to_string()),
+                (end, end, close.to_string()),
+            ];
+            // 包裹后保持内部内容选中。
+            let after = Selection::with_anchor(start + 1, end + 1);
+            self.apply_edits(edits, after);
+            return true;
+        }
+        // 右符 / 引号越过（type-over）。
+        if let Some(next) = next_char {
+            if next == ch {
+                self.tabs[self.active].sel = Selection::new(head + ch.len_utf8());
+                self.scroll_to_caret();
+                self.invalidate();
+                return true;
+            }
+        }
+        if !is_opener {
+            return false;
+        }
+        let close = auto_close_counterpart(ch).unwrap_or(ch);
+        let text = format!("{ch}{close}");
+        self.apply_edit((head, head), &text);
+        self.tabs[self.active].sel = Selection::new(head + ch.len_utf8());
+        self.scroll_to_caret();
+        self.invalidate();
+        true
+    }
+
+    /// 光标邻字符的配对括号高亮区间（FE-2），按 (代际, 光标) 缓存。
+    pub(crate) fn bracket_highlight_ranges(&mut self) -> Vec<(usize, usize)> {
+        const PAIRS: &[(u8, u8)] = &[(b'(', b')'), (b'[', b']'), (b'{', b'}')];
+        let index = self.active;
+        let Some(tab) = self.tabs.get(index) else {
+            return Vec::new();
+        };
+        if tab.doc.buffer.len() > 8 * 1024 * 1024 {
+            return Vec::new();
+        }
+        let generation = tab.doc.buffer.generation();
+        let head = tab.sel.head;
+        if let Some((cached_generation, cached_head, ranges)) = &tab.bracket_cache {
+            if *cached_generation == generation && *cached_head == head {
+                return ranges.clone();
+            }
+        }
+        let text = match &tab.text_cache {
+            Some((cached, text)) if *cached == generation => text.clone(),
+            _ => tab.doc.text(),
+        };
+        let bytes = text.as_bytes();
+        let candidate = if head < bytes.len() && is_bracket_byte(bytes[head]) {
+            Some(head)
+        } else if head > 0 && is_bracket_byte(bytes[head - 1]) {
+            Some(head - 1)
+        } else {
+            None
+        };
+        let mut ranges = Vec::new();
+        if let Some(pos) = candidate {
+            if let Some(other) =
+                feather_core::bracket_match::find_matching(bytes, pos, PAIRS, &[])
+            {
+                ranges.push((pos, pos + 1));
+                ranges.push((other, other + 1));
+            }
+        }
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.bracket_cache = Some((generation, head, ranges.clone()));
+        }
+        ranges
+    }
+
+    /// 选中词全文出现位置（FE-8），100ms 节流、按代际/选区缓存。
+    fn check_occurrences(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_occurrence_check) < Duration::from_millis(100) {
+            return;
+        }
+        self.last_occurrence_check = now;
+        let index = self.active;
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let generation = tab.doc.buffer.generation();
+        let (start, end) = tab.sel.range();
+        let key = (generation, start, end);
+        if tab.occurrence_key == Some(key) {
+            return;
+        }
+        let invalid = start >= end
+            || end - start > 64
+            || tab.doc.buffer.len() > 8 * 1024 * 1024
+            || !tab.doc.buffer.is_char_boundary(start)
+            || !tab.doc.buffer.is_char_boundary(end);
+        if invalid {
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.occurrences.clear();
+                tab.occurrence_key = Some(key);
+            }
+            return;
+        }
+        let text = match &tab.text_cache {
+            Some((cached, text)) if *cached == generation => text.clone(),
+            _ => tab.doc.text(),
+        };
+        let selected = &text[start..end];
+        let first = selected.chars().next();
+        let last = selected.chars().last();
+        let word = matches!((first, last), (Some(a), Some(b)) if is_word_char(a) && is_word_char(b))
+            && !selected.contains('\n')
+            && !selected.contains('\r');
+        let occurrences = if word {
+            feather_core::search_all(
+                &text,
+                selected,
+                &SearchOptions {
+                    case_sensitive: false,
+                    whole_word: false,
+                    use_regex: false,
+                },
+                5000,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.occurrences = occurrences;
+            tab.occurrence_key = Some(key);
+        }
+        self.invalidate();
+    }
+
     pub fn insert_text(&mut self, text: &str) {
         let sel = self.tabs.get(self.active).map(|t| t.sel).unwrap_or_default();
         let eol = self
@@ -2010,20 +2648,39 @@ impl App {
     }
 
     pub fn backspace(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        if !tab.sel.is_empty() {
-            self.apply_edit(tab.sel.range(), "");
+        let Some(sel) = self.tab().map(|tab| tab.sel) else {
+            return;
+        };
+        if !sel.is_empty() {
+            self.apply_edit(sel.range(), "");
             return;
         }
-        let head = tab.sel.head;
+        let head = sel.head;
         if head == 0 {
             return;
         }
-        let prev = prev_char_boundary(&tab.doc.buffer, head);
-        let line = tab.doc.buffer.line_of_byte(head);
-        let line_start = tab.doc.buffer.line_start(line);
+        let (prev, line, line_start, prev_content_end, pair) = {
+            let Some(tab) = self.tab() else {
+                return;
+            };
+            let prev = prev_char_boundary(&tab.doc.buffer, head);
+            let line = tab.doc.buffer.line_of_byte(head);
+            let line_start = tab.doc.buffer.line_start(line);
+            let prev_content_end = if line > 0 {
+                tab.doc.buffer.line_content_end(line - 1)
+            } else {
+                0
+            };
+            pair_delete_range(tab, head, self.auto_close_enabled())
+                .map_or((prev, line, line_start, prev_content_end, None), |range| {
+                    (prev, line, line_start, prev_content_end, Some(range))
+                })
+        };
+        if let Some((start, end)) = pair {
+            self.apply_edit((start, end), "");
+            return;
+        }
         if head == line_start && line > 0 {
-            let prev_content_end = tab.doc.buffer.line_content_end(line - 1);
             self.apply_edit((prev_content_end, head), "");
         } else {
             self.apply_edit((prev, head), "");
@@ -2058,7 +2715,7 @@ impl App {
         self.apply_edit((prev, head), "");
     }
 
-    fn editor_cfg(&self, language: &str) -> feather_core::EffectiveEditor {
+    pub(crate) fn editor_cfg(&self, language: &str) -> feather_core::EffectiveEditor {
         let mut eff = self.settings.editor_for(language);
         let spec = self.langs.resolve_id(language);
         if let Some(width) = spec.settings.tab_width {
@@ -2126,6 +2783,7 @@ impl App {
         };
         if let Some(sel) = tab.doc.undo() {
             tab.sel = sel;
+            tab.last_edit = Instant::now();
             tab.folds.clear();
             Self::reparse_tab(tab);
             self.scroll_to_caret();
@@ -2140,6 +2798,7 @@ impl App {
         };
         if let Some(sel) = tab.doc.redo() {
             tab.sel = sel;
+            tab.last_edit = Instant::now();
             tab.folds.clear();
             Self::reparse_tab(tab);
             self.scroll_to_caret();
@@ -2218,6 +2877,7 @@ impl App {
             let sel = tab.sel;
             tab.doc.edit_many(sel, block.edits, block.selection);
             tab.sel = block.selection;
+            tab.last_edit = Instant::now();
             tab.folds.clear();
             Self::reparse_tab(tab);
         }
@@ -2932,6 +3592,18 @@ impl App {
             CMD_MOVE_LINE_UP => self.move_selection_lines(true),
             CMD_MOVE_LINE_DOWN => self.move_selection_lines(false),
             CMD_SELECT_LINE => self.select_current_lines(),
+            CMD_MATCHING_BRACKET => self.jump_matching_bracket(),
+            CMD_NEXT_TAB => self.switch_tab_mru(true),
+            CMD_PREV_TAB => self.switch_tab_mru(false),
+            CMD_ZOOM_IN => self.set_editor_zoom(self.settings.editor.zoom + 0.1),
+            CMD_ZOOM_OUT => self.set_editor_zoom(self.settings.editor.zoom - 0.1),
+            CMD_ZOOM_RESET => self.set_editor_zoom(1.0),
+            CMD_EOL_LF => self.convert_eol(feather_core::Eol::Lf),
+            CMD_EOL_CRLF => self.convert_eol(feather_core::Eol::CrLf),
+            CMD_EOL_CR => self.convert_eol(feather_core::Eol::Cr),
+            CMD_CONVERT_UTF8 => self.convert_encoding(feather_core::Encoding::Utf8),
+            CMD_CONVERT_GBK => self.convert_encoding(feather_core::Encoding::Gbk),
+            CMD_CONVERT_UTF16 => self.convert_encoding(feather_core::Encoding::Utf16Le),
             CMD_FOCUS_MODE => {
                 self.settings.editor.focus_mode = !self.settings.editor.focus_mode;
                 self.persist_settings();
@@ -3045,6 +3717,112 @@ impl App {
         self.invalidate();
     }
 
+    /// Ctrl+Tab / Ctrl+Shift+Tab：MRU 或标签页顺序切换（FE-15）。
+    fn switch_tab_mru(&mut self, forward: bool) {
+        let count = self.tabs.len();
+        if count < 2 {
+            return;
+        }
+        let target = if self.settings.editor.ctrl_tab_mru {
+            self.mru.next(self.active, forward)
+        } else if forward {
+            Some((self.active + 1) % count)
+        } else {
+            Some((self.active + count - 1) % count)
+        };
+        if let Some(index) = target {
+            if index < count {
+                self.activate_no_mru(index);
+            }
+        }
+    }
+
+    /// 转到配对括号（FE-2）。
+    fn jump_matching_bracket(&mut self) {
+        const PAIRS: &[(u8, u8)] = &[(b'(', b')'), (b'[', b']'), (b'{', b'}')];
+        let idx = self.active;
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        if tab.doc.buffer.len() > 8 * 1024 * 1024 {
+            self.toast("未找到配对括号");
+            return;
+        }
+        let head = tab.sel.head;
+        let text = tab.doc.text();
+        let bytes = text.as_bytes();
+        let candidate = if head < bytes.len() && is_bracket_byte(bytes[head]) {
+            Some(head)
+        } else if head > 0 && is_bracket_byte(bytes[head - 1]) {
+            Some(head - 1)
+        } else {
+            None
+        };
+        let Some(other) = candidate
+            .and_then(|pos| feather_core::bracket_match::find_matching(bytes, pos, PAIRS, &[]))
+        else {
+            self.toast("未找到配对括号");
+            return;
+        };
+        self.tabs[idx].sel = Selection::new(other);
+        self.scroll_to_caret();
+        self.invalidate();
+    }
+
+    /// 全文换行风格转换（FE-19），单撤销事务。
+    fn convert_eol(&mut self, eol: feather_core::Eol) {
+        let idx = self.active;
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].doc.readonly || self.tabs[idx].readonly_reason.is_some() {
+            self.toast("文档为只读模式，无法转换");
+            return;
+        }
+        let old_head = self.tabs[idx].sel.head;
+        let line = self.tabs[idx].doc.buffer.line_of_byte(old_head);
+        let column = old_head.saturating_sub(self.tabs[idx].doc.buffer.line_start(line));
+        let text = self.tabs[idx].doc.text();
+        let converted = normalize_newlines(&text, eol.as_str());
+        self.tabs[idx].doc.eol = eol;
+        if converted == text {
+            self.toast(format!("换行已为 {}", eol.label()));
+            return;
+        }
+        let len = self.tabs[idx].doc.buffer.len();
+        let sel = self.tabs[idx].sel;
+        self.tabs[idx].doc.edit(sel, (0, len), &converted);
+        let line_start = self.tabs[idx].doc.buffer.line_start(line);
+        let line_end = self.tabs[idx].doc.buffer.line_end(line);
+        let target = (line_start + column).min(line_end);
+        let target = self.tabs[idx].doc.buffer.floor_char_boundary(target);
+        self.tabs[idx].sel = Selection::new(target);
+        Self::reparse_tab(&mut self.tabs[idx]);
+        self.pending_change = true;
+        self.after_edit();
+        self.toast(format!("已转换为 {}", eol.label()));
+    }
+
+    /// 转码并立即保存（FE-19）。GBK 不可表示时拒绝写出。
+    fn convert_encoding(&mut self, encoding: feather_core::Encoding) {
+        let idx = self.active;
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if encoding == feather_core::Encoding::Gbk {
+            let text = self.tabs[idx].doc.text();
+            let (_, had_replacement) =
+                feather_core::encode_checked(&text, feather_core::Encoding::Gbk);
+            if had_replacement {
+                self.toast("存在无法用 GBK 表示的字符，已取消");
+                return;
+            }
+        }
+        self.tabs[idx].doc.encoding = encoding;
+        self.save_tab(idx, false, false);
+        self.invalidate();
+    }
+
     fn set_theme(&mut self, name: &str) {
         self.settings.theme = name.to_string();
         self.theme = Theme::load(name, &self.theme_dirs);
@@ -3053,14 +3831,14 @@ impl App {
             feather_win::set_dark_title_bar(self.preview_hwnd, name != "light");
             self.invalidate_preview();
         }
-        let _ = self.settings.save(&self.settings_path);
+        self.save_settings_file();
         self.sync_menu_checks();
         self.toast(format!("主题: {}", theme_label(name)));
         self.invalidate();
     }
 
     fn persist_settings(&mut self) {
-        let _ = self.settings.save(&self.settings_path);
+        self.save_settings_file();
         self.sync_menu_checks();
         self.rebuild_plugin_keys();
         self.rebuild_menu();
@@ -3448,12 +4226,20 @@ impl App {
                 });
                 groups.push(SettingsGroup {
                     title: "标签页".to_string(),
-                    rows: vec![Self::settings_toggle_row(
-                        "中键/右键关闭标签页",
-                        Some("在标签页上点击鼠标中键或右键即可关闭"),
-                        SettingId::CloseTabClick,
-                        s.editor.close_tab_on_middle_or_right,
-                    )],
+                    rows: vec![
+                        Self::settings_toggle_row(
+                            "中键/右键关闭标签页",
+                            Some("在标签页上点击鼠标中键或右键即可关闭"),
+                            SettingId::CloseTabClick,
+                            s.editor.close_tab_on_middle_or_right,
+                        ),
+                        Self::settings_toggle_row(
+                            "Ctrl+Tab 按最近使用排序",
+                            Some("关闭后改为按标签页顺序循环切换"),
+                            SettingId::CtrlTabMru,
+                            s.editor.ctrl_tab_mru,
+                        ),
+                    ],
                 });
             }
             SettingsPage::Appearance => {
@@ -3513,6 +4299,15 @@ impl App {
                         ),
                     ],
                 });
+                groups.push(SettingsGroup {
+                    title: "窗口".to_string(),
+                    rows: vec![Self::settings_toggle_row(
+                        "非活动窗口变暗",
+                        Some("窗口失去焦点时整体降低不透明度"),
+                        SettingId::DimInactive,
+                        s.editor.dim_inactive,
+                    )],
+                });
             }
             SettingsPage::Editor => {
                 groups.push(SettingsGroup {
@@ -3561,18 +4356,65 @@ impl App {
                             SettingId::AutoIndent,
                             s.editor.auto_indent,
                         ),
+                        Self::settings_toggle_row(
+                            "缩进参考线",
+                            Some("按每行前导缩进绘制竖直参考线"),
+                            SettingId::IndentGuides,
+                            s.editor.indent_guides,
+                        ),
+                        SettingRow {
+                            label: "编辑器缩放".to_string(),
+                            description: Some("Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0 调整".to_string()),
+                            id: Some(SettingId::EditorZoom),
+                            control: SettingControl::Stepper {
+                                value: format!("{}%", (s.editor.zoom * 100.0).round() as i32),
+                            },
+                        },
                     ],
                 });
             }
             SettingsPage::Files => {
                 groups.push(SettingsGroup {
                     title: "文件".to_string(),
-                    rows: vec![Self::settings_toggle_row(
-                        "保存时格式化",
-                        Some("保存后调用已配置的格式化工具"),
-                        SettingId::FormatOnSave,
-                        s.format.on_save,
-                    )],
+                    rows: vec![
+                        Self::settings_toggle_row(
+                            "保存时格式化",
+                            Some("保存后调用已配置的格式化工具"),
+                            SettingId::FormatOnSave,
+                            s.format.on_save,
+                        ),
+                        Self::settings_toggle_row(
+                            "外部修改时自动重载未改动文档",
+                            Some("关闭后，即使本地没有修改也会询问「重载 / 保留」"),
+                            SettingId::AutoReload,
+                            s.files.auto_reload_unchanged,
+                        ),
+                    ],
+                });
+                groups.push(SettingsGroup {
+                    title: "自动保存".to_string(),
+                    rows: vec![
+                        SettingRow {
+                            label: "自动保存".to_string(),
+                            description: Some("仅对已保存到磁盘且有路径的文档生效".to_string()),
+                            id: Some(SettingId::AutoSave),
+                            control: SettingControl::Stepper {
+                                value: match s.editor.autosave.as_str() {
+                                    "after_delay" => "停止输入后".to_string(),
+                                    "on_focus_loss" => "失焦时".to_string(),
+                                    _ => "关闭".to_string(),
+                                },
+                            },
+                        },
+                        SettingRow {
+                            label: "延时".to_string(),
+                            description: Some("停止编辑多久后写入磁盘".to_string()),
+                            id: Some(SettingId::AutoSaveDelay),
+                            control: SettingControl::Stepper {
+                                value: format!("{} ms", s.editor.autosave_delay_ms),
+                            },
+                        },
+                    ],
                 });
                 groups.push(SettingsGroup {
                     title: "预览".to_string(),
@@ -3648,6 +4490,12 @@ impl App {
                             "检查",
                         ),
                         Self::settings_action_row(
+                            "重载全部插件",
+                            Some("重新扫描并加载 plugins 目录（单个插件变更会自动热重载）"),
+                            SettingId::PluginReloadAll,
+                            "重载",
+                        ),
+                        Self::settings_action_row(
                             "打开插件目录",
                             Some("在资源管理器中打开用户插件目录"),
                             SettingId::PluginOpenDir,
@@ -3706,6 +4554,15 @@ impl App {
                         id: None,
                         control: SettingControl::Note,
                     }],
+                });
+                groups.push(SettingsGroup {
+                    title: "文件关联".to_string(),
+                    rows: vec![Self::settings_action_row(
+                        "替代系统记事本",
+                        Some("查看 IFEO 注册表接管说明与可撤销步骤（仅文档，不自动写入）"),
+                        SettingId::NotepadReplacement,
+                        "查看说明",
+                    )],
                 });
             }
             SettingsPage::Shortcuts => {
@@ -3993,6 +4850,49 @@ impl App {
                 self.settings.format.on_save = !self.settings.format.on_save;
                 self.persist_settings();
             }
+            SettingId::AutoSave => {
+                let order = ["off", "after_delay", "on_focus_loss"];
+                let current = order
+                    .iter()
+                    .position(|mode| *mode == self.settings.editor.autosave)
+                    .unwrap_or(0) as i32;
+                let next = (current + dir).rem_euclid(order.len() as i32) as usize;
+                self.settings.editor.autosave = order[next].to_string();
+                self.persist_settings();
+            }
+            SettingId::AutoSaveDelay => {
+                let step = if dir > 0 { 100 } else { -100 };
+                self.settings.editor.autosave_delay_ms = (self
+                    .settings
+                    .editor
+                    .autosave_delay_ms
+                    .saturating_add_signed(step))
+                .clamp(100, 10000);
+                self.persist_settings();
+            }
+            SettingId::AutoReload => {
+                self.settings.files.auto_reload_unchanged =
+                    !self.settings.files.auto_reload_unchanged;
+                self.persist_settings();
+            }
+            SettingId::IndentGuides => {
+                self.settings.editor.indent_guides = !self.settings.editor.indent_guides;
+                self.persist_settings();
+                self.invalidate();
+            }
+            SettingId::CtrlTabMru => {
+                self.settings.editor.ctrl_tab_mru = !self.settings.editor.ctrl_tab_mru;
+                self.persist_settings();
+            }
+            SettingId::DimInactive => {
+                self.settings.editor.dim_inactive = !self.settings.editor.dim_inactive;
+                self.persist_settings();
+                self.apply_dim_inactive();
+            }
+            SettingId::EditorZoom => {
+                let step = if dir > 0 { 0.1 } else { -0.1 };
+                self.set_editor_zoom(self.settings.editor.zoom + step);
+            }
             SettingId::PreviewZoom => {
                 let step = if backward { -0.1 } else { 0.1 };
                 self.settings.preview.zoom = (self.settings.preview.zoom + step).clamp(0.5, 3.0);
@@ -4022,6 +4922,11 @@ impl App {
                 self.open_uninstall_picker();
                 return;
             }
+            SettingId::PluginReloadAll => {
+                self.reload_plugins();
+                self.toast("已重载全部插件");
+                return;
+            }
             SettingId::PluginOpenDir => {
                 let dir = self.config_dir.join("plugins");
                 let _ = std::fs::create_dir_all(&dir);
@@ -4032,6 +4937,22 @@ impl App {
                 let dir = self.config_dir.join("languages");
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                return;
+            }
+            SettingId::NotepadReplacement => {
+                let mut path = self.config_dir.join("docs").join("notepad-replacement.md");
+                if !path.exists() {
+                    path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("..")
+                        .join("..")
+                        .join("docs")
+                        .join("notepad-replacement.md");
+                }
+                if path.exists() {
+                    let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                } else {
+                    self.toast("未找到 docs/notepad-replacement.md");
+                }
                 return;
             }
             SettingId::ResetKeybindings => {
@@ -4779,14 +5700,35 @@ impl App {
 
     fn filter_palette(&mut self) {
         let q = self.palette_raw_query();
-        self.palette.filtered = self
-            .palette
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| q.is_empty() || item.label.to_ascii_lowercase().contains(&q))
-            .map(|(i, _)| i)
-            .collect();
+        if q.is_empty() {
+            self.palette.filtered = (0..self.palette.items.len()).collect();
+        } else if self.palette.mode == PaletteMode::Lines
+            || self.palette.mode == PaletteMode::Picker
+        {
+            // `:` 行号与插件 picker 保持原有子串匹配。
+            self.palette.filtered = self
+                .palette
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.label.to_ascii_lowercase().contains(&q))
+                .map(|(i, _)| i)
+                .collect();
+        } else {
+            let mut scored: Vec<(usize, i32)> = self
+                .palette
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let haystack = palette_haystack(item);
+                    fuzzy_score(&q, &haystack).map(|score| (index, score))
+                })
+                .collect();
+            // 稳定排序：同分保持原有（最近使用）次序。
+            scored.sort_by(|a, b| b.1.cmp(&a.1));
+            self.palette.filtered = scored.into_iter().map(|(index, _)| index).collect();
+        }
         if self.palette.selected >= self.palette.filtered.len() {
             self.palette.selected = 0;
         }
@@ -4888,6 +5830,46 @@ impl App {
                         self.rebuild_settings_groups();
                     }
                     self.post_doc_event("start", serde_json::json!({}));
+                }
+                HostEvent::Reloaded {
+                    infos,
+                    removed,
+                    started,
+                } => {
+                    for id in &removed {
+                        self.plugin_infos.retain(|info| &info.id != id);
+                    }
+                    for info in infos {
+                        if let Some(existing) =
+                            self.plugin_infos.iter_mut().find(|item| item.id == info.id)
+                        {
+                            *existing = info;
+                        } else {
+                            self.plugin_infos.push(info);
+                        }
+                    }
+                    self.plugin_infos
+                        .sort_by_key(|info| (info.order, info.id.clone()));
+                    self.rebuild_plugin_keys();
+                    if self.palette.active {
+                        self.rebuild_palette_items();
+                        self.filter_palette();
+                    } else {
+                        self.palette.items = self.build_command_list(true);
+                    }
+                    if self.settings_ui.active {
+                        self.rebuild_settings_groups();
+                    }
+                    // 仅对重建后的新实例触发 start，未变更插件不重复初始化。
+                    if !started.is_empty() {
+                        if let Some(snapshot) = self.snapshot() {
+                            let payload =
+                                with_snapshot_context(serde_json::json!({}), &snapshot);
+                            if let Some(host) = &self.plugin_host {
+                                host.post_event_to(started, "start", payload, snapshot);
+                            }
+                        }
+                    }
                 }
                 HostEvent::Ops { plugin, ops } => {
                     if self.plugin_enabled(&plugin) {
@@ -5055,7 +6037,44 @@ impl App {
     // ------------------------------------------------------------------
 
     pub fn font_px(&self) -> f32 {
-        self.settings.font.size * self.scale
+        self.settings.font.size * self.settings.editor.zoom * self.scale
+    }
+
+    /// 设置编辑器缩放（0.5~3.0，步进 0.1）并持久化。
+    fn set_editor_zoom(&mut self, zoom: f32) {
+        let rounded = (zoom * 10.0).round() / 10.0;
+        self.settings.editor.zoom = rounded.clamp(0.5, 3.0);
+        self.gutter_char_w = 8.0 * self.scale;
+        self.invalidate_wrap_caches();
+        if let Some(win) = self.preview.as_mut() {
+            win.heights.clear();
+        }
+        self.save_settings_file();
+        self.scroll_to_caret();
+        self.update_ime_position();
+        self.invalidate();
+    }
+
+    /// 非活动窗口变暗（FE-21）。
+    fn apply_dim_inactive(&mut self) {
+        let enabled = self.settings.editor.dim_inactive;
+        feather_win::set_dim_inactive(self.hwnd, enabled);
+        if enabled {
+            // 自身对话框在前台时保持不透明。
+            self.on_window_activate(false);
+        }
+    }
+
+    /// WM_ACTIVATE：按设置调整窗口不透明度。
+    pub fn on_window_activate(&mut self, active: bool) {
+        if !self.settings.editor.dim_inactive {
+            return;
+        }
+        if active || feather_win::foreground_is_own_process() {
+            feather_win::set_window_alpha(self.hwnd, 255);
+        } else {
+            feather_win::set_window_alpha(self.hwnd, 230);
+        }
     }
 
     pub fn line_height(&self) -> f32 {
@@ -5103,6 +6122,7 @@ impl App {
     pub fn message(&mut self, title: &str, text: &str) {
         let t = wide(title);
         let m = wide(text);
+        self.modal_prompt_open = true;
         unsafe {
             MessageBoxW(
                 self.hwnd,
@@ -5111,6 +6131,7 @@ impl App {
                 MB_ICONINFORMATION,
             );
         }
+        self.modal_prompt_open = false;
     }
 
     pub fn invalidate(&self) {
@@ -5181,78 +6202,174 @@ impl App {
             3 => {
                 self.dispatch_pending_events();
                 self.poll_plugins();
+                self.check_occurrences();
             }
             4 => {
                 self.check_external_change();
             }
             5 => {
+                self.poll_config_changes();
+                self.poll_plugin_changes();
+                self.check_autosave();
                 self.save_snapshot();
             }
             _ => {}
         }
     }
 
+    /// 遍历全部打开的文档，比对磁盘 mtime/size（FE-6）。
     fn check_external_change(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let Some(path) = tab.doc.path.clone() else { return };
-        let Ok(meta) = std::fs::metadata(&path) else { return };
-        let mtime = meta.modified().ok();
-        if tab.doc.file_mtime == mtime && tab.doc.file_size == meta.len() {
+        // MessageBox 会跑嵌套消息循环，定时器可能重入；提示未关闭时不再检查。
+        if self.modal_prompt_open {
             return;
         }
-        if !tab.doc.is_dirty() {
-            self.reload_from_disk(&path, true);
-            return;
-        }
-        if tab.external_conflict {
-            return;
-        }
-        let result = unsafe {
-            MessageBoxW(
-                self.hwnd,
-                w!("文件已被外部修改，是否重新加载？本地未保存的修改将丢失。"),
-                w!("Feather"),
-                windows::Win32::UI::WindowsAndMessaging::MB_YESNO,
-            )
-        };
-        if result == IDYES {
-            self.reload_from_disk(&path, false);
-        } else {
-            if let Some(tab) = self.tab_mut() {
-                tab.external_conflict = true;
+        let count = self.tabs.len();
+        for index in 0..count {
+            let Some(path) = self.tabs[index].doc.path.clone() else {
+                continue;
+            };
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    let mtime = meta.modified().ok();
+                    let changed = self.tabs[index].doc.file_mtime != mtime
+                        || self.tabs[index].doc.file_size != meta.len();
+                    if !changed {
+                        if self.tabs[index].external_missing {
+                            self.tabs[index].external_missing = false;
+                            self.invalidate();
+                        }
+                        continue;
+                    }
+                    let dirty = self.tabs[index].doc.is_dirty();
+                    if !dirty && self.settings.files.auto_reload_unchanged {
+                        self.reload_tab_from_disk(index, true);
+                    } else if !self.tabs[index].external_conflict {
+                        self.prompt_external_reload(index);
+                    }
+                }
+                Err(_) => {
+                    // 外部删除：保留缓冲与标签，只提示一次；保存时按原路径重建。
+                    if !self.tabs[index].external_missing {
+                        self.tabs[index].external_missing = true;
+                        let name = self.tabs[index].doc.display_name();
+                        self.toast(format!("文件已被外部删除: {name}"));
+                        self.invalidate();
+                    }
+                }
             }
         }
     }
 
-    fn reload_from_disk(&mut self, path: &Path, silent: bool) {
-        let Ok(bytes) = std::fs::read(path) else {
+    fn prompt_external_reload(&mut self, index: usize) {
+        if index >= self.tabs.len() || self.modal_prompt_open {
+            return;
+        }
+        let name = self.tabs[index].doc.display_name();
+        let text = if self.tabs[index].doc.is_dirty() {
+            format!("{name} 已被外部修改，是否重新加载？本地未保存的修改将丢失。")
+        } else {
+            format!("{name} 已被外部修改，是否重新加载？")
+        };
+        self.modal_prompt_open = true;
+        let result = unsafe {
+            let msg = wide(&text);
+            MessageBoxW(
+                self.hwnd,
+                PCWSTR(msg.as_ptr()),
+                w!("Feather"),
+                windows::Win32::UI::WindowsAndMessaging::MB_YESNO,
+            )
+        };
+        self.modal_prompt_open = false;
+        if result == IDYES {
+            self.reload_tab_from_disk(index, false);
+        } else {
+            self.tabs[index].external_conflict = true;
+            self.invalidate();
+        }
+    }
+
+    /// 从磁盘重载指定标签页，尽量保留光标偏移与滚动位置。
+    fn reload_tab_from_disk(&mut self, index: usize, silent: bool) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let Some(path) = self.tabs[index].doc.path.clone() else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
             return;
         };
         let decoded = feather_core::decode(&bytes);
         let text = decoded.text.clone();
-        let Some(tab) = self.tab_mut() else { return };
+        let tab = &mut self.tabs[index];
+        let old_head = tab.sel.head;
         let sel = tab.sel;
         tab.doc.edit(sel, (0, tab.doc.buffer.len()), &text);
         tab.doc.undo.clear();
+        tab.doc.encoding = decoded.encoding;
+        tab.doc.eol = decoded.eol;
         tab.doc.mark_saved(
-            std::fs::metadata(path).ok().and_then(|m| m.modified().ok()),
+            std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()),
             bytes.len() as u64,
         );
-        tab.sel = Selection::new(0);
+        let head = tab.doc.buffer.floor_char_boundary(old_head.min(tab.doc.buffer.len()));
+        tab.sel = Selection::new(head);
         tab.external_conflict = false;
-        tab.scroll_y = 0.0;
+        tab.external_missing = false;
+        tab.wrap_top = tab.wrap_top.min(tab.doc.buffer.line_count().saturating_sub(1));
         Self::reparse_tab(tab);
         if !silent {
             self.toast("已重新加载");
         } else {
             self.toast("文件已更新，已自动重载");
         }
+        self.update_title();
         self.invalidate();
+    }
+
+    /// 自动保存检查（FE-7）：`after_delay` 模式由 1 秒共享定时器驱动。
+    fn check_autosave(&mut self) {
+        if self.settings.editor.autosave != "after_delay" {
+            return;
+        }
+        let delay = self.settings.editor.autosave_delay_ms.max(100) as u128;
+        for index in 0..self.tabs.len() {
+            let tab = &self.tabs[index];
+            if tab.doc.path.is_none()
+                || tab.doc.readonly
+                || tab.readonly_reason.is_some()
+                || !tab.doc.is_dirty()
+            {
+                continue;
+            }
+            if tab.last_edit.elapsed().as_millis() >= delay {
+                self.save_tab(index, false, true);
+            }
+        }
+    }
+
+    fn autosave_on_focus_loss(&mut self) {
+        if self.settings.editor.autosave != "on_focus_loss" {
+            return;
+        }
+        for index in 0..self.tabs.len() {
+            let tab = &self.tabs[index];
+            if tab.doc.path.is_some()
+                && !tab.doc.readonly
+                && tab.readonly_reason.is_none()
+                && tab.doc.is_dirty()
+            {
+                self.save_tab(index, false, true);
+            }
+        }
     }
 
     pub fn on_focus(&mut self, focused: bool) {
         if focused {
             self.check_external_change();
+        } else {
+            self.autosave_on_focus_loss();
         }
     }
 
@@ -5409,6 +6526,9 @@ impl App {
         if ch.is_control() {
             return;
         }
+        if self.auto_close_enabled() && self.try_auto_close(ch) {
+            return;
+        }
         // 代理对（emoji 等）
         let code = ch as u32;
         if (0xD800..0xE000).contains(&code) {
@@ -5543,18 +6663,6 @@ impl App {
                 v if v == VK_DOWN.0 => self.move_vertical(1, shift),
                 v if v == VK_HOME.0 => self.move_doc_start(shift),
                 v if v == VK_END.0 => self.move_doc_end(shift),
-                0xBB | 0x6B => {
-                    self.settings.font.size = (self.settings.font.size + 1.0).min(40.0);
-                    self.invalidate_wrap_caches();
-                    let _ = self.settings.save(&self.settings_path);
-                    self.invalidate();
-                }
-                0xBD | 0x6D => {
-                    self.settings.font.size = (self.settings.font.size - 1.0).max(7.0);
-                    self.invalidate_wrap_caches();
-                    let _ = self.settings.save(&self.settings_path);
-                    self.invalidate();
-                }
                 _ => {}
             }
             self.after_navigation();
@@ -5968,17 +7076,16 @@ impl App {
             && y >= self.editor_top(self.window_h)
             && y <= self.window_h - self.status_height()
         {
-            let step = if delta > 0 { 1.0 } else if delta < 0 { -1.0 } else { 0.0 };
+            let step = if delta > 0 {
+                0.1
+            } else if delta < 0 {
+                -0.1
+            } else {
+                0.0
+            };
             if step != 0.0 {
-                self.settings.font.size =
-                    (self.settings.font.size + step).clamp(7.0, 48.0);
-                self.invalidate_wrap_caches();
-                let _ = self.settings.save(&self.settings_path);
-                if let Some(win) = self.preview.as_mut() {
-                    win.heights.clear();
-                }
-                self.invalidate();
-                self.update_ime_position();
+                let zoom = self.settings.editor.zoom + step;
+                self.set_editor_zoom(zoom);
             }
             return;
         }
@@ -6074,11 +7181,13 @@ impl App {
             .enumerate()
             .map(|(index, tab)| {
                 let name = tab.doc.display_name();
-                let label = if tab.doc.is_dirty() {
-                    format!("{name} ●")
-                } else {
-                    name
-                };
+                let mut label = name;
+                if tab.doc.is_dirty() {
+                    label.push_str(" ●");
+                }
+                if tab.external_conflict || tab.external_missing {
+                    label.push_str(" [外部修改]");
+                }
                 (label, index == self.active)
             })
             .collect();
@@ -6946,6 +8055,67 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+fn is_bracket_byte(byte: u8) -> bool {
+    matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}')
+}
+
+fn auto_close_counterpart(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        '"' => Some('"'),
+        _ => None,
+    }
+}
+
+fn pair_delete_range(tab: &Tab, head: usize, enabled: bool) -> Option<(usize, usize)> {
+    if !enabled || head == 0 || head >= tab.doc.buffer.len() {
+        return None;
+    }
+    let prev = prev_char_boundary(&tab.doc.buffer, head);
+    let next = next_char_boundary(&tab.doc.buffer, head);
+    if next <= head {
+        return None;
+    }
+    let left = tab.doc.buffer.byte_slice(prev, head);
+    let right = tab.doc.buffer.byte_slice(head, next);
+    let left = left.chars().next()?;
+    let right = right.chars().next()?;
+    (auto_close_counterpart(left) == Some(right)).then_some((prev, next))
+}
+
+/// 命令面板模糊匹配的候选文本：显示标签 + 命令键名（便于英文缩写命中）。
+fn palette_haystack(item: &CommandItem) -> String {
+    match &item.action {
+        PaletteAction::Command(id) => match command_def(*id) {
+            Some(def) => format!("{} {}", item.label, def.key),
+            None => item.label.clone(),
+        },
+        PaletteAction::Plugin { command, .. } => format!("{} {}", item.label, command),
+        _ => item.label.clone(),
+    }
+}
+
+/// 把所有 `\r\n` / `\r` / `\n` 统一为目标换行风格（FE-19）。
+fn normalize_newlines(text: &str, eol: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str(eol);
+            }
+            '\n' => out.push_str(eol),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn normalize_eol(text: &str, eol: &str) -> String {
     let unified = text.replace("\r\n", "\n").replace('\r', "\n");
     if eol == "\n" {
@@ -7140,6 +8310,59 @@ fn symbol_name(language: &str, line: &str) -> Option<String> {    let trimmed = 
 }
 
 /// 在解压目录中寻找插件根（plugin.json 或 .js）。
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 由插件目录中的路径（文件、目录或子文件）反推所属插件 id。
+fn plugin_id_for_path(path: &Path, dirs: &[PathBuf]) -> Option<String> {
+    for dir in dirs {
+        let Ok(rel) = path.strip_prefix(dir) else {
+            continue;
+        };
+        let first = rel.components().next()?;
+        let top = dir.join(first.as_os_str());
+        if let Some(manifest) = feather_plugin::parse_manifest(&top) {
+            return Some(manifest.id);
+        }
+        return top
+            .file_stem()
+            .or_else(|| top.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn scan_plugin_ids(dirs: &[PathBuf]) -> BTreeMap<PathBuf, String> {
+    fn walk(path: &Path, id: &str, depth: usize, out: &mut BTreeMap<PathBuf, String>) {
+        out.insert(path.to_path_buf(), id.to_string());
+        if depth >= 3 || !path.is_dir() {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                walk(&entry.path(), id, depth + 1, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let top = entry.path();
+            let Some(manifest) = feather_plugin::parse_manifest(&top) else {
+                continue;
+            };
+            walk(&top, &manifest.id, 0, &mut out);
+        }
+    }
+    out
+}
+
 fn find_plugin_root(
     dir: &Path,
 ) -> Option<(PathBuf, feather_plugin::PluginManifest)> {
@@ -7200,6 +8423,61 @@ mod tests {
         assert!(version_lt("1.2.9", "1.2.10"));
         assert!(version_lt("0.9", "1.0"));
         assert!(!version_lt("1.0", "1.0"));
+    }
+
+    #[test]
+    fn mru_activation_and_cycling() {
+        let mut mru = MruList::default();
+        mru.activate(1);
+        mru.activate(2);
+        mru.activate(3);
+        assert_eq!(mru.as_slice(), &[3, 2, 1]);
+        // 1→2→3 后 Ctrl+Tab 到 2，再按到 1；切换本身不改变顺序。
+        assert_eq!(mru.next(3, true), Some(2));
+        assert_eq!(mru.next(2, true), Some(1));
+        assert_eq!(mru.next(1, true), Some(3));
+        assert_eq!(mru.next(1, false), Some(2));
+        assert_eq!(mru.as_slice(), &[3, 2, 1]);
+    }
+
+    #[test]
+    fn mru_remove_shifts_indices() {
+        let mut mru = MruList::default();
+        mru.activate(1);
+        mru.activate(2);
+        mru.activate(3);
+        mru.remove(1);
+        assert_eq!(mru.as_slice(), &[2, 1]);
+        assert_eq!(mru.next(2, true), Some(1));
+        assert_eq!(mru.next(1, false), Some(2));
+    }
+
+    #[test]
+    fn mru_reset_and_single_tab() {
+        let mut mru = MruList::default();
+        mru.reset(2, 5);
+        assert_eq!(mru.as_slice(), &[2, 0, 1, 3, 4]);
+        assert_eq!(MruList::default().next(0, true), None);
+        mru.reset(0, 1);
+        assert_eq!(mru.next(0, true), None);
+    }
+
+    #[test]
+    fn newline_conversion_normalizes_mixed() {
+        assert_eq!(normalize_newlines("a\r\nb\rc\nd", "\r\n"), "a\r\nb\r\nc\r\nd");
+        assert_eq!(normalize_newlines("a\r\nb\rc\nd", "\n"), "a\nb\nc\nd");
+        assert_eq!(normalize_newlines("a\r\nb", "\r"), "a\rb");
+        assert_eq!(normalize_newlines("no eol", "\n"), "no eol");
+    }
+
+    #[test]
+    fn auto_close_pair_table() {
+        assert_eq!(auto_close_counterpart('('), Some(')'));
+        assert_eq!(auto_close_counterpart('['), Some(']'));
+        assert_eq!(auto_close_counterpart('{'), Some('}'));
+        assert_eq!(auto_close_counterpart('"'), Some('"'));
+        assert_eq!(auto_close_counterpart(')'), None);
+        assert_eq!(auto_close_counterpart('x'), None);
     }
 
     #[test]
@@ -7352,6 +8630,11 @@ impl App {
             let _ = AppendMenuW(file, MF_POPUP, recent.0 as usize, w!("打开最近(&R)"));
             self.append_menu_item(file, CMD_SAVE, "保存(&S)");
             self.append_menu_item(file, CMD_SAVE_AS, "另存为(&A)…");
+            let convert = CreatePopupMenu().unwrap_or_default();
+            self.append_menu_item(convert, CMD_CONVERT_UTF8, "转码为 UTF-8 并保存");
+            self.append_menu_item(convert, CMD_CONVERT_GBK, "转码为 GBK/ANSI 并保存");
+            self.append_menu_item(convert, CMD_CONVERT_UTF16, "转码为 UTF-16 LE 并保存");
+            let _ = AppendMenuW(file, MF_POPUP, convert.0 as usize, w!("编码转换"));
             let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
             let reopen = CreatePopupMenu().unwrap_or_default();
             self.append_menu_item(reopen, CMD_REOPEN_UTF8, "以 UTF-8 打开");
@@ -7360,6 +8643,8 @@ impl App {
             let _ = AppendMenuW(file, MF_POPUP, reopen.0 as usize, w!("重新打开"));
             let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(file, CMD_CLOSE_TAB, "关闭标签页(&W)");
+            self.append_menu_item(file, CMD_NEXT_TAB, "下一文档(最近使用)");
+            self.append_menu_item(file, CMD_PREV_TAB, "上一文档(最近使用)");
             self.append_menu_item(file, CMD_EXIT, "退出(&X)");
             let _ = AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("文件"));
 
@@ -7374,6 +8659,12 @@ impl App {
             self.append_menu_item(edit, CMD_FIND, "查找(&F)");
             self.append_menu_item(edit, CMD_REPLACE, "替换(&H)");
             self.append_menu_item(edit, CMD_GOTO, "转到行(&G)…");
+            self.append_menu_item(edit, CMD_MATCHING_BRACKET, "转到配对括号");
+            let eol_menu = CreatePopupMenu().unwrap_or_default();
+            self.append_menu_item(eol_menu, CMD_EOL_LF, "转换为 LF");
+            self.append_menu_item(eol_menu, CMD_EOL_CRLF, "转换为 CRLF");
+            self.append_menu_item(eol_menu, CMD_EOL_CR, "转换为 CR");
+            let _ = AppendMenuW(edit, MF_POPUP, eol_menu.0 as usize, w!("换行风格"));
             let _ = AppendMenuW(edit, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(edit, CMD_FORMAT_DOC, "格式化文档(&D)");
             self.append_menu_item(edit, CMD_FORMAT_SEL, "格式化选区(&L)");

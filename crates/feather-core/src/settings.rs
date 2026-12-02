@@ -76,6 +76,18 @@ pub struct EditorSettings {
     pub focus_mode: bool,
     /// 打字机模式：光标行固定在视口垂直居中。
     pub typewriter_mode: bool,
+    /// 自动保存模式：`off` / `after_delay` / `on_focus_loss`。
+    pub autosave: String,
+    /// `after_delay` 模式下，停止编辑多久后保存（毫秒）。
+    pub autosave_delay_ms: u64,
+    /// 显示缩进参考线。
+    pub indent_guides: bool,
+    /// Ctrl+Tab 是否按最近使用（MRU）顺序切换；false 时按标签页顺序。
+    pub ctrl_tab_mru: bool,
+    /// 编辑器缩放（1.0 = 100%，范围 0.5~3.0）。
+    pub zoom: f32,
+    /// 窗口失活时是否降低不透明度。
+    pub dim_inactive: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -85,6 +97,8 @@ pub struct FilesSettings {
     pub eol: String,
     pub large_file_highlight_limit_mb: usize,
     pub restore_session: bool,
+    /// 外部修改且本地无改动时自动重载（false 时走「重载 / 保留」询问）。
+    pub auto_reload_unchanged: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -154,6 +168,12 @@ impl Default for EditorSettings {
             close_tab_on_middle_or_right: false,
             focus_mode: false,
             typewriter_mode: false,
+            autosave: "off".to_string(),
+            autosave_delay_ms: 1000,
+            indent_guides: false,
+            ctrl_tab_mru: true,
+            zoom: 1.0,
+            dim_inactive: false,
         }
     }
 }
@@ -165,6 +185,7 @@ impl Default for FilesSettings {
             eol: "preserve".to_string(),
             large_file_highlight_limit_mb: 8,
             restore_session: true,
+            auto_reload_unchanged: true,
         }
     }
 }
@@ -216,8 +237,13 @@ impl Default for PluginSettings {
 impl Settings {
     /// 从 JSONC 文本解析（容错：注释剥离失败时退回默认值）。
     pub fn from_str(text: &str) -> Self {
+        Self::try_from_str(text).unwrap_or_default()
+    }
+
+    /// 严格解析：用于配置热重载，解析失败时保留旧配置。
+    pub fn try_from_str(text: &str) -> Result<Self, serde_json::Error> {
         let cleaned = strip_jsonc(text);
-        serde_json::from_str(&cleaned).unwrap_or_default()
+        serde_json::from_str(&cleaned)
     }
 
     /// 合并语言覆盖后的编辑器行为（缩进相关）。

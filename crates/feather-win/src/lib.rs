@@ -16,4 +16,7 @@ pub use clipboard::{clipboard_get_text, clipboard_set_html, clipboard_set_text};
 pub use dialog::{open_file_dialog, save_file_dialog};
 pub use fileio::atomic_write;
 pub use image::{clipboard_has_image, clipboard_image_to_png};
-pub use window::{dpi_scale, enable_dpi_awareness, set_dark_title_bar, shell_open_url};
+pub use window::{
+    dpi_scale, enable_dpi_awareness, foreground_is_own_process, set_dark_title_bar,
+    set_dim_inactive, set_window_alpha, shell_open_url,
+};

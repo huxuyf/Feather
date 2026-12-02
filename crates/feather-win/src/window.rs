@@ -6,8 +6,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, SW_SHOWNORMAL,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, MessageBoxW, IDYES, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, SW_SHOWNORMAL, WS_EX_LAYERED,
 };
 
 /// 进程级 Per-Monitor V2 DPI 感知；失败时由系统决定（不崩）。
@@ -91,3 +93,56 @@ pub fn focus_window(hwnd: HWND) {
 }
 
 pub const APP_TITLE: windows::core::PCWSTR = w!("Feather");
+
+/// 启用/关闭非活动窗口变暗所需的 `WS_EX_LAYERED` 样式，并恢复 100% 不透明。
+pub fn set_dim_inactive(hwnd: HWND, enabled: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if enabled {
+            if style & (WS_EX_LAYERED.0 as isize) == 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+            }
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                255,
+                LWA_ALPHA,
+            );
+        } else {
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                255,
+                LWA_ALPHA,
+            );
+            if style & (WS_EX_LAYERED.0 as isize) != 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+            }
+        }
+    }
+}
+
+/// 调整分层窗口整体不透明度（0~255）。未启用分层样式时系统会忽略。
+pub fn set_window_alpha(hwnd: HWND, alpha: u8) {
+    unsafe {
+        let _ = SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            alpha,
+            LWA_ALPHA,
+        );
+    }
+}
+
+/// 当前前台窗口是否属于本进程（用于自身对话框豁免变暗）。
+pub fn foreground_is_own_process() -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+        pid == windows::Win32::System::Threading::GetCurrentProcessId()
+    }
+}

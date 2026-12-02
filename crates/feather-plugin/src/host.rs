@@ -78,6 +78,12 @@ pub enum UiKind {
 #[derive(Debug)]
 pub enum HostEvent {
     Loaded(Vec<PluginInfo>),
+    /// 增量重载结果：仅包含被重建/失败/移除的插件，其余保持不变。
+    Reloaded {
+        infos: Vec<PluginInfo>,
+        removed: Vec<String>,
+        started: Vec<String>,
+    },
     Ops { plugin: String, ops: Vec<PluginOp> },
     Error { plugin: String, message: String },
     Console { plugin: String, message: String },
@@ -102,12 +108,24 @@ enum Request {
     Reload {
         dirs: Vec<PathBuf>,
     },
+    /// 增量重载：只卸载并重建指定 id 的插件，其他实例不动。
+    ReloadPlugins {
+        dirs: Vec<PathBuf>,
+        ids: Vec<String>,
+    },
     Execute {
         plugin: String,
         command: String,
         snapshot: PluginSnapshot,
     },
     PostEvent {
+        name: String,
+        payload: serde_json::Value,
+        snapshot: PluginSnapshot,
+    },
+    /// 仅向指定插件派发事件（用于增量重载后的 `start`）。
+    PostEventTo {
+        plugins: Vec<String>,
         name: String,
         payload: serde_json::Value,
         snapshot: PluginSnapshot,
@@ -161,6 +179,11 @@ impl PluginHost {
         let _ = self.tx.send(Request::Reload { dirs });
     }
 
+    /// 按 id 增量重载；未列出的插件 Runtime 保持不变。
+    pub fn reload_plugins(&self, dirs: Vec<PathBuf>, ids: Vec<String>) {
+        let _ = self.tx.send(Request::ReloadPlugins { dirs, ids });
+    }
+
     pub fn execute(&self, plugin: &str, command: &str, snapshot: PluginSnapshot) {
         let _ = self.tx.send(Request::Execute {
             plugin: plugin.to_string(),
@@ -172,6 +195,25 @@ impl PluginHost {
     /// 异步事件（不等待结果）。
     pub fn post_event(&self, name: &str, payload: serde_json::Value, snapshot: PluginSnapshot) {
         let _ = self.tx.send(Request::PostEvent {
+            name: name.to_string(),
+            payload,
+            snapshot,
+        });
+    }
+
+    /// 只向指定插件派发异步事件。
+    pub fn post_event_to(
+        &self,
+        plugins: Vec<String>,
+        name: &str,
+        payload: serde_json::Value,
+        snapshot: PluginSnapshot,
+    ) {
+        if plugins.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(Request::PostEventTo {
+            plugins,
             name: name.to_string(),
             payload,
             snapshot,
@@ -263,6 +305,20 @@ fn host_loop(
                 instances.clear();
                 reload(&mut instances, &dirs, &storage_dir, memory_mb, &ev_tx);
             }
+            Request::ReloadPlugins {
+                dirs: new_dirs,
+                ids,
+            } => {
+                dirs = new_dirs;
+                reload_selected(
+                    &mut instances,
+                    &dirs,
+                    &ids,
+                    &storage_dir,
+                    memory_mb,
+                    &ev_tx,
+                );
+            }
             Request::Execute {
                 plugin,
                 command,
@@ -292,6 +348,29 @@ fn host_loop(
             } => {
                 let outcome = dispatch_event(
                     &mut instances,
+                    None,
+                    &name,
+                    &payload,
+                    &snapshot,
+                    command_timeout_ms,
+                    &storage_dir,
+                    &ev_tx,
+                );
+                for (plugin, ops) in outcome.plugins {
+                    if !ops.is_empty() {
+                        let _ = ev_tx.send(HostEvent::Ops { plugin, ops });
+                    }
+                }
+            }
+            Request::PostEventTo {
+                plugins,
+                name,
+                payload,
+                snapshot,
+            } => {
+                let outcome = dispatch_event(
+                    &mut instances,
+                    Some(&plugins),
                     &name,
                     &payload,
                     &snapshot,
@@ -313,6 +392,7 @@ fn host_loop(
             } => {
                 let outcome = dispatch_event(
                     &mut instances,
+                    None,
                     &name,
                     &payload,
                     &snapshot,
@@ -373,6 +453,7 @@ fn persist_storage(inst: &mut Instance, storage_dir: &PathBuf) {
 
 fn dispatch_event(
     instances: &mut [Instance],
+    only: Option<&[String]>,
     name: &str,
     payload: &serde_json::Value,
     snapshot: &PluginSnapshot,
@@ -386,6 +467,9 @@ fn dispatch_event(
         .filter(|(_, inst)| {
             inst.manifest.events.iter().any(|e| e == name)
                 && inst.manifest.applies_to(&snapshot.language)
+                && only
+                    .map(|ids| ids.iter().any(|id| *id == inst.manifest.id))
+                    .unwrap_or(true)
         })
         .map(|(index, inst)| {
             let priority = inst
@@ -439,18 +523,7 @@ fn reload(
     memory_mb: u32,
     ev_tx: &Sender<HostEvent>,
 ) {
-    let mut manifests: BTreeMap<String, PluginManifest> = BTreeMap::new();
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(m) = parse_manifest(&path) {
-                manifests.entry(m.id.clone()).or_insert(m);
-            }
-        }
-    }
+    let manifests = collect_manifests(dirs);
     let mut list: Vec<PluginManifest> = manifests.into_values().collect();
     list.sort_by_key(|m| (m.order, m.priority, m.id.clone()));
 
@@ -471,6 +544,70 @@ fn reload(
         }
     }
     let _ = ev_tx.send(HostEvent::Loaded(infos));
+}
+
+fn collect_manifests(dirs: &[PathBuf]) -> BTreeMap<String, PluginManifest> {
+    let mut manifests: BTreeMap<String, PluginManifest> = BTreeMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(m) = parse_manifest(&path) {
+                manifests.entry(m.id.clone()).or_insert(m);
+            }
+        }
+    }
+    manifests
+}
+
+/// 只重建 `ids` 中的插件；旧实例先卸载，加载失败则仅上报错误。
+fn reload_selected(
+    instances: &mut Vec<Instance>,
+    dirs: &[PathBuf],
+    ids: &[String],
+    storage_dir: &PathBuf,
+    memory_mb: u32,
+    ev_tx: &Sender<HostEvent>,
+) {
+    let mut manifests = collect_manifests(dirs);
+    let mut infos = Vec::new();
+    let mut removed = Vec::new();
+    let mut started = Vec::new();
+    for id in ids {
+        if let Some(pos) = instances.iter().position(|i| i.manifest.id == *id) {
+            instances.remove(pos);
+        }
+        let Some(manifest) = manifests.remove(id) else {
+            removed.push(id.clone());
+            continue;
+        };
+        if let Some(problem) = manifest.problem() {
+            infos.push(info_with_error(&manifest, problem));
+            continue;
+        }
+        let id = manifest.id.clone();
+        match load_instance(manifest, storage_dir, memory_mb, ev_tx) {
+            Ok((inst, info)) => {
+                if info.events.iter().any(|event| event == "start") {
+                    started.push(id);
+                }
+                infos.push(info);
+                instances.push(inst);
+            }
+            Err((manifest, err)) => {
+                infos.push(info_with_error(&manifest, err));
+            }
+        }
+    }
+    // 重建后保持与全量加载一致的顺序，避免事件派发顺序抖动。
+    instances.sort_by_key(|i| (i.manifest.order, i.manifest.priority, i.manifest.id.clone()));
+    let _ = ev_tx.send(HostEvent::Reloaded {
+        infos,
+        removed,
+        started,
+    });
 }
 
 fn info_with_error(manifest: &PluginManifest, err: String) -> PluginInfo {

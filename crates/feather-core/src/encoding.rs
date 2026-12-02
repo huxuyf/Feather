@@ -193,12 +193,20 @@ pub fn decode_as(bytes: &[u8], encoding: Encoding) -> String {
     }
 }
 
-pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {    match encoding {
-        Encoding::Utf8 => text.as_bytes().to_vec(),
+pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
+    encode_checked(text, encoding).0
+}
+
+/// 按指定编码编码；返回 `(字节, 是否发生不可表示字符替换)`。
+///
+/// GBK 无法表示的字符会被替换为 `?`，调用方据此拒绝写出（FE-19）。
+pub fn encode_checked(text: &str, encoding: Encoding) -> (Vec<u8>, bool) {
+    match encoding {
+        Encoding::Utf8 => (text.as_bytes().to_vec(), false),
         Encoding::Utf8Bom => {
             let mut out = vec![0xEF, 0xBB, 0xBF];
             out.extend_from_slice(text.as_bytes());
-            out
+            (out, false)
         }
         Encoding::Utf16Le => {
             let mut out = Vec::with_capacity(text.len() * 2 + 2);
@@ -206,7 +214,7 @@ pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {    match encoding {
             for u in text.encode_utf16() {
                 out.extend_from_slice(&u.to_le_bytes());
             }
-            out
+            (out, false)
         }
         Encoding::Utf16Be => {
             let mut out = Vec::with_capacity(text.len() * 2 + 2);
@@ -214,11 +222,11 @@ pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {    match encoding {
             for u in text.encode_utf16() {
                 out.extend_from_slice(&u.to_be_bytes());
             }
-            out
+            (out, false)
         }
         Encoding::Gbk => {
-            let (cow, _, _) = GBK.encode(text);
-            cow.into_owned()
+            let (cow, _, had_errors) = GBK.encode(text);
+            (cow.into_owned(), had_errors)
         }
     }
 }

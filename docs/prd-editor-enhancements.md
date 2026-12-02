@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |-|-|
-| 文档版本 | v1.2(2026-12-02) |
-| 需求来源 | Zed 借鉴分析(FE-1~FE-11,经代码核对确认均为净新增);Helix 借鉴分析(v1.1 增补:新增 FE-12~FE-14,FE-1/2/3/6/8/11 对照补充);Notepad++ 借鉴分析(v1.2 增补:新增 FE-15;核实「启动会话恢复」「定期快照备份」已由既有机制完整覆盖,不立项) |
+| 文档版本 | v1.4(2026-12-02) |
+| 需求来源 | Zed 借鉴分析(FE-1~FE-11,经代码核对确认均为净新增);Helix 借鉴分析(v1.1 增补:新增 FE-12~FE-14,FE-1/2/3/6/8/11 对照补充);Notepad++ 借鉴分析(v1.2 增补:新增 FE-15;核实「启动会话恢复」「定期快照备份」已由既有机制完整覆盖,不立项);Notepad3 借鉴分析(v1.3 增补:新增 FE-16~FE-21;核实「编码检测/按编码重新打开」已由 `file.reopen*` 覆盖,本批仅补「转码保存」与「换行转换」;「替代系统记事本」受注册表只读约束,以文档交付);v1.4 按需求方要求移除 FE-11、FE-14、FE-16、FE-17(不立项,编号不复用) |
 | 适用基线 | 仓库现状:crates 8 个、插件 API v1.2、README 所列功能与性能口径 |
 | 读者 | 本项目开发者(可直接照此开发) |
 | 关联文档 | [README.md](../README.md) · [docs/plugin-api.md](plugin-api.md) · [docs/language-api.md](language-api.md) |
@@ -12,11 +12,11 @@
 
 ## 1. 背景与目标
 
-对照 Zed 与 Helix 的设计经验,为 Feather 补齐一组「收益大、改动少、不影响已有功能」的编辑体验与工程性功能。全部需求满足:
+对照 Zed、Helix、Notepad++ 与 Notepad3 的设计经验,为 Feather 补齐一组「收益大、改动少、不影响已有功能」的编辑体验与工程性功能。全部需求满足:
 
 1. **技术栈与框架不动**:Rust 单进程 + Direct2D 1.1/DirectWrite + ropey + tree-sitter + QuickJS(rquickjs)全部沿用;**不新增任何 crate 依赖**。
 2. **纯增量**:每项功能默认关闭或无配置时行为与现状完全一致;每项可独立开发、独立回退。
-3. **便携性原则不变**:所有新配置仍落在 `settings.jsonc`、`languages\*.json`、`themes\*.json`,不新增数据目录、不读写系统位置(注册表只读,见 FE-11)。
+3. **便携性原则不变**:所有新配置仍落在 `settings.jsonc`、`languages\*.json`、`themes\*.json`,不新增数据目录、不读写系统位置(注册表只读)。
 4. **性能预算沿用 README 目标**:冷启动 ≤300ms、空文档内存 ≤80MB;新增轮询与绘制不得使预算劣化。
 
 ## 2. 范围
@@ -35,13 +35,15 @@
 | FE-8 | 选中文本高亮全部匹配 | 内核 | M3 | 100–150 行 |
 | FE-9 | 缩进参考线 | 内核 | M3 | 100–130 行 |
 | FE-10 | 智能 Home | **插件**(附录 B) | M4 | 内核 0 行;插件 JS ≈30–40 行 |
-| FE-11 | 主题跟随系统深浅色 | 内核 | M4 | 60–100 行 |
 | FE-12 | 数字递增/递减 | **插件**(附录 C) | M3 | 内核 0 行;插件 JS ≈60–80 行 |
 | FE-13 | Markdown 代码围栏嵌入高亮 | 内核 | M4 | ≈300–400 行 |
-| FE-14 | 主题继承与调色板 | 内核 | M4 | ≈100–150 行 |
 | FE-15 | Ctrl+Tab 最近使用(MRU)文档切换 | 内核 | M3 | ≈75–100 行 |
+| FE-18 | 编辑器字号缩放 | 内核 | M3 | ≈80–150 行 |
+| FE-19 | 换行 / 编码转换命令 | 内核 | M3 | ≈60–100 行 |
+| FE-20 | 替代系统记事本 | **文档**交付 | M4 | 内核 0 行;文档 1 篇 |
+| FE-21 | 非活动窗口变暗 | 内核 | M4 | ≈40–60 行 |
 
-### 2.2 实现形态判定(为什么 FE-10、FE-12 走插件)
+### 2.2 实现形态判定(为什么 FE-10、FE-12 走插件,FE-20 走文档)
 
 判定依据为插件 API v1.2 的实际能力边界(`docs/plugin-api.md`):
 
@@ -57,11 +59,13 @@
 | FE-8 | 内核 | 需与查找高亮互斥让位(需感知查找状态),并复用 `search_all` 与查找绘制路径;`decorations` 无法满足 |
 | FE-9 | 内核 | 渲染层新增;`decorations` 的语义色映射不覆盖参考线 |
 | FE-10 | **插件** | `editor.read`(getCursor/getLine)+ `editor.write`(setSelection)足以完整实现;零内核改动,卸载/解绑即恢复旧行为,与「油猴式」定位一致 |
-| FE-11 | 内核 | 需读注册表与监听 `WM_SETTINGCHANGE`;插件无系统能力 |
 | FE-12 | **插件** | 「读 → 变换 → 写回」已被 API 完整覆盖:`editor.read`(getCursor/getLine)+ `editor.write`(replaceRange/setSelection);sort-lines 示例插件已验证同模式,零内核改动 |
 | FE-13 | 内核 | 高亮属解析/渲染层;需访问语言注册表与各语言高亮路径,`decorations` 只做语义色装饰无法接管 |
-| FE-14 | 内核 | 修改对象就是主题加载器本身(`feather-render/src/theme.rs`);插件无文件与主题 API |
 | FE-15 | 内核 | 标签页激活顺序是应用层状态,切换须与标签页关闭/重定向逻辑联动;插件 API 无标签页枚举与激活能力 |
+| FE-18 | 内核 | 滚轮/键位事件与布局重排属应用/渲染层;插件无窗口事件与布局 API |
+| FE-19 | 内核 | 修改 `doc.encoding`/`doc.eol` 后走现有编码保存路径(`Document::encoded_bytes`);插件无文档属性与文件 API |
+| FE-20 | **文档** | 依赖 IFEO 注册表写入,违反全局约束 3「注册表只读」;不做内核功能,仅提供操作文档与 `.reg` 示例,由用户显式执行 |
+| FE-21 | 内核 | 需 `WS_EX_LAYERED`/`SetLayeredWindowAttributes` 与 `WM_ACTIVATE`;插件无窗口与系统能力 |
 
 ### 2.3 非目标(本期不做)
 
@@ -75,6 +79,9 @@
 - 键位 when 上下文表达式(需重设计快捷键匹配层)
 - 字形 shaping 缓存(性能专项,非功能点,单独立项)
 - Ctrl+Tab 按住弹出文档预览浮层(npp 式 overlay;需浮层面板 UI,后续单独立项)
+- 多语言 UI 语言包(Notepad3 提供完整本地化;需重构 UI 字符串层,后续单独立项)
+- NFO/ANSI art 渲染(需点阵字体管线,彩蛋级功能,后续单独立项)
+- 内嵌 Scintilla/Lexilla 替换自研编辑控件(与既有 Direct2D 自研渲染路线冲突,非功能点)
 
 ---
 
@@ -267,6 +274,8 @@
 
 **Helix 对照补充**:对应 Helix「选区即搜索(selection is search)」模型的只读简化:Helix 中选区本身参与全部搜索派生行为,FE-8 仅取「全文同词高亮」一层,不做任何搜索词替换/派生,与现有 `Ctrl+F` 查找状态的关系按 FR-8.4 让位规则执行,不产生语义冲突。
 
+**Notepad3 对照补充**:Notepad3 的 Mark Occurrences 支持「光标所在词无需选中」即标记。FE-8 的选中触发条件是 FR-8.1 的 v1 边界;实现时若选区为空,可复用同一 `search_all` 路径取光标下单词(边界同 `is_word_char`)作为查询词,该扩展不改变任何现有行为,作为实现期可选增强,不单独立项。
+
 ---
 
 ### FE-9 缩进参考线
@@ -296,29 +305,6 @@
 **FR-10.2** 原功能点中的「设置可关闭回旧行为」由插件模型天然实现:不在快捷键设置中绑定 `Home`,内置行为完全不变。
 
 **改动范围**:内核 0 行;插件 1 个文件(JS ≈30–40 行)。
-
----
-
-### FE-11 主题跟随系统深浅色
-
-**概述**:系统切换深浅色时自动换用对应主题。对应 Zed 双主题模式。
-
-**FR-11.1** 新设置键:`theme_mode: "off" | "system"`,默认 `"off"`(现状行为:沿用 `theme` 字段)。
-**FR-11.2** 新设置键:`theme_light: string`(默认 `"light"`)、`theme_dark: string`(默认 `"dark"`),分别指定浅色/深色模式下使用的主题名。
-**FR-11.3** `theme_mode: "system"` 时忽略 `theme` 字段;按注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`(DWORD,0 = 深色)选择 `theme_light` / `theme_dark` 应用(走现有主题应用路径,全窗口重绘)。
-**FR-11.4** 监听 `WM_SETTINGCHANGE`(窗口过程),收到后重读注册表并应用;同时每次 1 秒定时器 tick 亦重读一次兜底。
-**FR-11.5** 指定的主题名不存在时回退内置 `light` / `dark`,状态栏提示。
-**FR-11.6** 设置面板主题区新增「跟随系统深浅色」开关及浅/深主题选择(写入 FR-11.1/11.2 三键)。
-**FR-11.7** 注册表为**只读**访问(`feather-win` 已有 HKCU 读取先例,`assoc.rs`);不写任何系统位置。
-
-**改动范围**:`feather-core/src/settings.rs`(字段 ≈10 行)+ `feather-app/src/app.rs`(模式判定与应用 ≈40 行)+ `feather-win`(注册表读取 ≈20 行)+ `feather-app/src/main.rs`(WM_SETTINGCHANGE ≈10 行)+ 设置面板(≈20 行)。合计 60–100 行。
-
-**AC-11.1** 默认(`theme_mode` 缺省)行为与现状完全一致。
-**AC-11.2** `system` 模式下,Windows 设置切换深/浅色,Feather ≤1s 换肤。
-**AC-11.3** 指定不存在的主题名 → 回退内置主题并有提示。
-**AC-11.4** `off` ↔ `system` 来回切换,主题恢复正确。
-
-**Helix 对照补充**:Helix 主题为声明式数据文件(作用域 → 样式映射 + 调色板 + `inherits` 继承),FR-11.2 的浅/深双主题键与其「按环境选择主题变体」思路一致;变体推荐配合 FE-14 的继承实现(浅色变体继承基础主题、仅覆盖少量颜色),三个设置键写法不变。
 
 ---
 
@@ -353,23 +339,6 @@
 
 ---
 
-### FE-14 主题继承与调色板
-
-**概述**:`themes\*.json` 支持可选 `inherits`(继承基础主题)与 `palette`(命名调色板,颜色值以 `<name>` 引用),变体主题只写差异。借鉴 Helix 主题的声明式继承与调色板;不含两键时行为与现状完全一致。
-
-**FR-14.1** 新增可选 `"inherits": "<主题名>"`:先载入基础主题,再以本文件键覆盖;支持链式继承,检测到环(如 A→B→A)或基础主题缺失时按「无继承」处理并状态栏提示。
-**FR-14.2** 新增可选 `"palette": { "<名>": "#rrggbb" }`:所有颜色值支持 `<name>` 引用,解析期展开;引用未定义时该键回退现有缺省链。
-**FR-14.3** 解析在 `feather-render/src/theme.rs` 现有加载路径(`Theme::load`/`from_json`)内完成,不引入第二套主题解析;FE-4 热重载复用同一路径,自动获得继承支持。
-**FR-14.4** 与 FE-11 组合:`theme_light`/`theme_dark` 可指定继承自基础主题的变体(如浅色变体仅覆盖背景与少量前景),设置键写法不变。
-
-**改动范围**:`feather-render/src/theme.rs`(继承链与调色板展开 ≈80–120 行)+ 单元测试。合计 ≈100–150 行。
-
-**AC-14.1** 新主题 JSON 只写差异 + `inherits`,渲染结果与手写全量主题一致;基础主题变更后变体随之变化。
-**AC-14.2** `palette` 引用生效;未定义引用回退缺省,不崩溃。
-**AC-14.3** 环 / 缺失 `inherits`:按无继承处理并提示;4 个内置主题(dark/light/solarized/high-contrast)行为不变。
-
----
-
 ### FE-15 Ctrl+Tab 最近使用(MRU)文档切换
 
 **概述**:`Ctrl+Tab` / `Ctrl+Shift+Tab` 按最近使用顺序在打开的标签页间循环切换,可配置退化为按标签页顺序循环。对应 Notepad++ 的「切换文档时按最近使用顺序」。
@@ -395,6 +364,85 @@
 
 ---
 
+### FE-18 编辑器字号缩放
+
+**概述**:`Ctrl+滚轮` 与 `Ctrl+=`/`Ctrl+-`/`Ctrl+0` 调整编辑器字号,`Ctrl+0` 复位 100%。借鉴 Notepad3 zoom;预览窗口既有 `preview.zoom` 保持不变。
+
+**FR-18.1** 新设置键 `editor.zoom: f32`,默认 `1.0`,范围 `0.5–3.0`,步进 `0.1`;写入 `settings.jsonc`,启动时应用。
+**FR-18.2** 输入:`Ctrl+滚轮` 每格 ±0.1;`Ctrl+=` +0.1、`Ctrl+-` −0.1、`Ctrl+0` = 1.0;命令面板新增 `view.zoomIn`/`view.zoomOut`/`view.zoomReset`。滚轮仅当 `GET_KEYSTATE_WPARAM` 含 `MK_CONTROL` 时缩放,否则沿用现有滚动行为(`main.rs` 三处 `WM_MOUSEWHEEL` 处理点均先判 Ctrl)。
+**FR-18.3** 应用:有效字号 = 基础字号 × `editor.zoom`;复用现有字号变更后的布局失效与重建路径,行高、gutter 宽度、光标宽度等缓存字段随 `scale` 一并刷新。
+**FR-18.4** 状态栏:在现有字数/词数/行数区追加缩放百分比(如 `120%`),插件状态文本段不受影响。
+**FR-18.5** 预览窗口 `preview.zoom` 独立,不受 `editor.zoom` 影响;DPI(Per-Monitor V2)缩放与主题不因字号缩放改变。
+**FR-18.6** 纯增量:未使用新键位时行为与现状一致。
+
+**改动范围**:`feather-core/src/settings.rs`(字段 ≈5 行)+ `feather-app/src/main.rs`(三处滚轮 Ctrl 判定 + 键位接线 ≈20 行)+ `feather-app/src/app.rs`(命令分发、字号应用、状态栏 ≈40–80 行)+ 状态栏绘制(≈10 行)。合计 ≈80–150 行。
+
+**AC-18.1** `Ctrl+滚轮` 放大/缩小后文本与行号槽同步变化,光标保持可见。
+**AC-18.2** `Ctrl+0` 复位 100%;缩放值写入 `settings.jsonc` 并在重启后保持。
+**AC-18.3** 无 Ctrl 的滚轮仍按现状滚动;预览窗口内滚轮缩放行为不变。
+**AC-18.4** 0.5×/3.0× 边界继续按键不越界,状态栏百分比同步更新。
+**AC-18.5** 100% 时 `--bench --json` 启动、首帧、内存与现状无可感知差异。
+
+---
+
+### FE-19 换行 / 编码转换命令
+
+**概述**:Notepad3 将换行与编码转换作为文本编辑器基本功。Feather 已有编码检测、按编码重新打开(`file.reopen*`)与按 `doc.encoding` 保存(`Document::encoded_bytes`);本项只补用户可见的「转换后保存」与换行风格转换。
+
+**FR-19.1** 换行转换命令 `edit.eolLf`/`edit.eolCrlf`/`edit.eolCr`:把缓冲区全文现有换行(混合 `\r\n`、`\r`、`\n` 一律归一)改写为目标风格,设置 `doc.eol`,并走一次 `Document::edit`(整文替换,单撤销事务,与格式化保存路径同一模式);转换后光标按原「行号 + 行内偏移」重定位,越界钳制。
+**FR-19.2** 编码转换命令 `file.convertUtf8`/`file.convertGbk`/`file.convertUtf16`(label「转码为 UTF-8 / GBK/ANSI / UTF-16 LE 并保存」):设置 `doc.encoding` 为目标后立即走 `save_active(false)`;无路径时沿用 Save As 对话框;保存成功后状态栏编码显示更新。
+**FR-19.3** GBK 不可表示字符:`encode` 增加「是否发生替换」返回(GBK 编码失败标志),命令据此拒绝写出并提示「存在无法用 GBK 表示的字符」;磁盘文件与 `doc.encoding` 均不变。
+**FR-19.4** 换行转换只置 dirty,不自动保存;编码转换按 FR-19.2 立即保存(与 Notepad3「转换并保存」语义一致)。
+**FR-19.5** 纯增量:现有 `file.reopen*`(以编码重新打开,从磁盘重读)语义完全不变。
+
+**改动范围**:`feather-core/src/encoding.rs`(GBK 编码失败标志返回 ≈5–10 行)+ `feather-app/src/app.rs`(6 条 CmdDef 与分发、光标重定位 ≈50–80 行)。合计 ≈60–100 行。
+
+**AC-19.1** 混合换行文件执行「转换为 CRLF」后全文统一 CRLF,dirty 置位,`Ctrl+Z` 一步还原。
+**AC-19.2** GBK 文件执行「转码为 UTF-8 并保存」后磁盘字节为 UTF-8,状态栏编码更新,重新打开识别为 UTF-8。
+**AC-19.3** 含 emoji 的文档执行「转码为 GBK 并保存」:提示失败,磁盘文件字节与 `doc.encoding` 均不变。
+**AC-19.4** 换行转换后光标行号保持;撤销/重做一致。
+**AC-19.5** 既有「以 UTF-8/GBK/UTF-16 打开」命令行为与现状完全一致。
+
+---
+
+### FE-20 替代系统记事本(文档交付)
+
+**概述**:Notepad3 的定位精髓是通过 IFEO(`Image File Execution Options`)注册表接管系统记事本。Feather 受全局约束「注册表只读」限制,不做内核功能;交付操作文档与可选 `.reg` 示例,由用户显式执行、显式撤销。
+
+**FR-20.1** 交付物 `docs/notepad-replacement.md`:说明原理、注册表片段、备份与撤销步骤、风险提示(系统更新可能重置、部分系统版本或 UWP 记事本环境不适用)。
+**FR-20.2** 文档内含可直接编辑的 `.reg` 示例(安装路径为占位符),不随安装器自动执行;Feather 运行时不读写该注册表位置,维持只读约束。
+**FR-20.3** README「文件关联」一节增加一行指向该文档;设置 → 文件关联页增加「替代系统记事本(查看说明)」链接,仅打开文档,无任何注册表自动写入。
+**FR-20.4** 内核与运行时零改动;设置页链接如需新增,计入 10 行以内。
+
+**改动范围**:文档 1 篇(`docs/notepad-replacement.md`)+ `README.md` 一行 + 设置页链接(可选 ≈5–10 行)。内核 0 行。
+
+**AC-20.1** 按文档步骤执行后,双击 `.txt` 由 Feather 打开;按撤销步骤后恢复系统记事本。
+**AC-20.2** Feather 安装、启动、卸载过程不写该注册表键(仅文档说明,用户手动执行)。
+**AC-20.3** README 与设置页均可找到该文档入口。
+
+---
+
+### FE-21 非活动窗口变暗
+
+**概述**:窗口失去激活时整体降低不透明度,回到前台恢复。借鉴 Notepad3 的非活动窗口变暗。
+
+**FR-21.1** 新设置键 `editor.dim_inactive: bool`,默认 `false`(现状行为)。
+**FR-21.2** 实现:启用时给主窗口加 `WS_EX_LAYERED`;`WM_ACTIVATE`(`WA_INACTIVE`)时 `SetLayeredWindowAttributes(hwnd, 0, 230, LWA_ALPHA)`(≈90%),激活时恢复 `255`。
+**FR-21.3** 自身对话框豁免:失活后若 `GetForegroundWindow()` 属于本进程(经 `GetWindowThreadProcessId` 比对),不变暗;避免打开设置/查找等自身窗口时主窗口变暗。
+**FR-21.4** 失败静默:环境不支持分层窗口时不做任何事,不影响其他功能。
+**FR-21.5** 仅作用于主窗口;预览窗口与插件面板不受影响。
+**FR-21.6** 纯增量:默认关闭时不添加 `WS_EX_LAYERED`,窗口样式与现状完全一致;运行中关闭开关立即恢复不透明并移除样式。
+
+**改动范围**:`feather-core/src/settings.rs`(字段 ≈5 行)+ `feather-app/src/main.rs`(`WM_ACTIVATE` 处理与样式切换 ≈30–45 行)+ 设置面板开关(≈10 行)。合计 ≈40–60 行。
+
+**AC-21.1** 默认(`dim_inactive` 缺省)窗口外观与现状完全一致。
+**AC-21.2** 启用后切到其他应用 Feather 变暗,切回恢复 100% 不透明。
+**AC-21.3** 打开 Feather 自身的设置或查找窗口时主窗口不变暗。
+**AC-21.4** 关闭开关后立即恢复不透明,样式不再改变。
+**AC-21.5** `--bench` 无窗口交互路径不受影响。
+
+---
+
 ## 5. 配置与数据变更汇总
 
 ### 5.1 `settings.jsonc` 新增键(全部可选,缺省 = 现状)
@@ -405,10 +453,9 @@
 | `editor.autosave_delay_ms` | number | `1000` | FE-7 |
 | `editor.indent_guides` | bool | `false` | FE-9 |
 | `files.auto_reload_unchanged` | bool | `true` | FE-6 |
-| `theme_mode` | `"off" \| "system"` | `"off"` | FE-11 |
-| `theme_light` | string | `"light"` | FE-11 |
-| `theme_dark` | string | `"dark"` | FE-11 |
 | `editor.ctrl_tab_mru` | bool | `true` | FE-15 |
+| `editor.zoom` | f32(0.5–3.0) | `1.0` | FE-18 |
+| `editor.dim_inactive` | bool | `false` | FE-21 |
 
 ### 5.2 `languages/<id>.json` 新增键
 
@@ -423,8 +470,6 @@
 | `bracket_match_bg` | `match_bg` | FE-2 |
 | `occurrence_bg` | `match_bg` | FE-8 |
 | `indent_guide` | `dim` | FE-9 |
-| `inherits` | —(结构键,缺省 = 不继承) | FE-14 |
-| `palette` | —(结构键,缺省 = 无调色板) | FE-14 |
 
 ### 5.4 新增命令(CmdDef)
 
@@ -433,6 +478,15 @@
 | `edit.matching_bracket` | 转到配对括号 | `Ctrl+Shift+\` | FE-2 |
 | `file.nextTab` | 下一文档(最近使用) | `Ctrl+Tab` | FE-15 |
 | `file.prevTab` | 上一文档(最近使用) | `Ctrl+Shift+Tab` | FE-15 |
+| `view.zoomIn` | 放大 | `Ctrl+=` | FE-18 |
+| `view.zoomOut` | 缩小 | `Ctrl+-` | FE-18 |
+| `view.zoomReset` | 重置缩放 | `Ctrl+0` | FE-18 |
+| `edit.eolLf` | 转换为 LF | — | FE-19 |
+| `edit.eolCrlf` | 转换为 CRLF | — | FE-19 |
+| `edit.eolCr` | 转换为 CR | — | FE-19 |
+| `file.convertUtf8` | 转码为 UTF-8 并保存 | — | FE-19 |
+| `file.convertGbk` | 转码为 GBK/ANSI 并保存 | — | FE-19 |
+| `file.convertUtf16` | 转码为 UTF-16 LE 并保存 | — | FE-19 |
 
 ### 5.5 兼容性规则
 
@@ -440,6 +494,7 @@
 - 插件 API 保持 1.2;现有 7 个示例插件不受任何影响。
 - 31 个文件关联、崩溃备份、会话恢复、`--bench --json` 等既有机制不改语义。
 - `Ctrl+Tab`/`Ctrl+Shift+Tab` 当前未绑定任何功能,新增默认键位为纯增量;不满足时可用 `editor.ctrl_tab_mru: false` 退化为标签页顺序循环,或在快捷键设置中解绑。
+- 新键位 `Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与 `Ctrl+滚轮` 当前全仓库均未绑定任何功能,新增默认键位为纯增量;`Ctrl+滚轮` 与预览窗口既有 `preview.zoom` 互不影响。
 
 ---
 
@@ -449,16 +504,16 @@
 |-|-|-|
 | M1 热重载专项 | FE-5、FE-4 | 砍掉 README「当前限制」的「插件重启后加载」与配置需重启两条 |
 | M2 保存安全专项 | FE-6、FE-7(合并开发,共享定时器与 dirty 判定) | 外部修改不丢、防丢闭环 |
-| M3 编辑体验 | FE-1、FE-2、FE-8、FE-9、FE-12(插件)、FE-15 | 编辑/阅读基础体验补齐 |
-| M4 收尾 | FE-3、FE-11、FE-13、FE-14、FE-10(插件) | 输入便利、渲染与主题增强、系统集成 |
+| M3 编辑体验 | FE-1、FE-2、FE-8、FE-9、FE-12(插件)、FE-15、FE-18、FE-19 | 编辑/阅读基础体验补齐 |
+| M4 收尾 | FE-3、FE-13、FE-10(插件)、FE-21、FE-20(文档) | 输入便利、渲染增强、系统集成 |
 
 ---
 
 ## 7. 测试与验收总则
 
-1. **单元测试**(`cargo test -p feather-core`,任意平台):`bracket_match`(FE-2)、`fuzzy` 评分(FE-1)、autosave 触发判定(FE-7)、缩进列计算(FE-9)、围栏标记 → 语言映射与围栏块区间提取(FE-13)、主题继承链与调色板展开(FE-14);`cargo test -p feather-plugin` 覆盖增量 reload 差异集(FE-5);`cargo test -p feather-app` 覆盖 MRU 纯结构(置顶/移除修正/双向循环,FE-15)。
-2. **手动验收**:逐条执行各 FE 的 AC;重点覆盖 AC-4.3(坏 JSON)、AC-6.2~6.4(外部修改三场景)、AC-5.3(错误插件)。
-3. **性能回归**:每个里程碑跑 `feather.exe --bench --json`,对比启动、首帧、内存基线;确认 1 秒定时器空闲开销不影响帧预算。
+1. **单元测试**(`cargo test -p feather-core`,任意平台):`bracket_match`(FE-2)、`fuzzy` 评分(FE-1)、autosave 触发判定(FE-7)、缩进列计算(FE-9)、围栏标记 → 语言映射与围栏块区间提取(FE-13)、换行归一与光标重定位(FE-19);`cargo test -p feather-plugin` 覆盖增量 reload 差异集(FE-5);`cargo test -p feather-app` 覆盖 MRU 纯结构(置顶/移除修正/双向循环,FE-15)。
+2. **手动验收**:逐条执行各 FE 的 AC;重点覆盖 AC-4.3(坏 JSON)、AC-6.2~6.4(外部修改三场景)、AC-5.3(错误插件)、AC-18.1(`Ctrl+滚轮`)、AC-19.2~19.3(编码往返与 GBK 不可表示)。
+3. **性能回归**:每个里程碑跑 `feather.exe --bench --json`,对比启动、首帧、内存基线;确认 1 秒定时器空闲开销不影响帧预算,缩放路径不劣化首帧预算。
 4. **兼容回归**:用不含新键的旧 `settings.jsonc`、旧主题 JSON 启动,确认全部现状行为不变;设置面板各原有开关不受影响。
 5. **插件校验**:FE-10、FE-12 插件通过 `python tools/verify_plugins.py`。
 
@@ -541,7 +596,7 @@ commands.register("smart-home", function () {
 
 # 附录 C · 插件实现需求(FE-12,独立开发,与主文档分列)
 
-经 2.2 判定,FE-12(数字递增/递减)同样可完全由现有插件 API v1.2 交付:`editor.read`(getCursor/getLine)+ `editor.write`(replaceRange/setSelection)覆盖「读 → 变换 → 写回」全部所需能力,sort-lines 示例插件已验证同模式;FE-13、FE-14 所需的语法解析与主题加载为插件 API 不具备的能力,归属内核。
+经 2.2 判定,FE-12(数字递增/递减)同样可完全由现有插件 API v1.2 交付:`editor.read`(getCursor/getLine)+ `editor.write`(replaceRange/setSelection)覆盖「读 → 变换 → 写回」全部所需能力,sort-lines 示例插件已验证同模式;FE-13 所需的语法解析为插件 API 不具备的能力,归属内核。
 
 ## C.1 插件 `increment-number`
 

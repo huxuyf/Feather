@@ -112,11 +112,13 @@ impl App {
             .enumerate()
             .map(|(i, tab)| {
                 let name = tab.doc.display_name();
-                let label = if tab.doc.is_dirty() {
-                    format!("{name} ●")
-                } else {
-                    name
-                };
+                let mut label = name;
+                if tab.doc.is_dirty() {
+                    label.push_str(" ●");
+                }
+                if tab.external_conflict || tab.external_missing {
+                    label.push_str(" [外部修改]");
+                }
                 (label, i == self.active)
             })
             .collect();
@@ -222,6 +224,17 @@ impl App {
         } else {
             None
         };
+        let bracket_ranges = if focus_editor {
+            self.bracket_highlight_ranges()
+        } else {
+            Vec::new()
+        };
+        let show_occurrences = !(self.find.active && !self.find.query.is_empty());
+        let indent_guides = self.settings.editor.indent_guides;
+        let indent_tab_width = self
+            .editor_cfg(&self.tabs[active].doc.language)
+            .tab_width
+            .max(1);
 
         // 更新可见区高亮缓存
         if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
@@ -249,7 +262,13 @@ impl App {
                             .as_ref()
                             .map(|(_, t)| t.as_str())
                             .unwrap_or("");
-                        tab.syntax.spans(text, start, end)
+                        let langs = &self.langs;
+                        tab.syntax.spans_with(
+                            text,
+                            start,
+                            end,
+                            Some(&|marker| langs.resolve_fence(marker)),
+                        )
                     };
                     let tab = &mut self.tabs[active];
                     tab.highlights = spans;
@@ -319,6 +338,42 @@ impl App {
                 );
             }
 
+            // 缩进参考线（仅物理行首，换行延续行不画）。
+            if indent_guides && row.first && row.start < content_end {
+                let head_text = tab.doc.buffer.byte_slice(line_start, content_end);
+                let bytes = head_text.as_bytes();
+                let mut byte_index = 0usize;
+                let mut columns = 0usize;
+                while byte_index < bytes.len() {
+                    let step = match bytes[byte_index] {
+                        b' ' => 1,
+                        b'\t' => indent_tab_width,
+                        _ => break,
+                    };
+                    columns += step;
+                    byte_index += 1;
+                    if columns % indent_tab_width != 0 {
+                        continue;
+                    }
+                    let su = to_u(line_start + byte_index);
+                    let x = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, su), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    if x > layout.text_left - 1.0 {
+                        let _ = self.renderer.draw_line_seg(
+                            x,
+                            y,
+                            x,
+                            y + line_h,
+                            theme.indent_guide,
+                            1.0,
+                        );
+                    }
+                }
+            }
+
             // 查找命中
             if !tab.matches.is_empty() && row.end > row.start {
                 let first = tab.matches.partition_point(|m| m.1 <= row.start);
@@ -349,6 +404,38 @@ impl App {
                         let _ = self
                             .renderer
                             .fill_rect(rect(x0, y + 1.0, x1, y + line_h - 1.0), color);
+                    }
+                }
+            }
+
+            // 选中词全文出现位置（FE-8）。查找栏有查询词时让位。
+            if show_occurrences && !tab.occurrences.is_empty() && row.end > row.start {
+                let first = tab.occurrences.partition_point(|m| m.1 <= row.start);
+                for (ms, me) in tab.occurrences.iter().skip(first) {
+                    if *ms >= row.end {
+                        break;
+                    }
+                    let s = (*ms).max(row.start);
+                    let e = (*me).min(row.end).min(content_end).max(s);
+                    if e <= s {
+                        continue;
+                    }
+                    let su = to_u(s);
+                    let eu = to_u(e);
+                    let x0 = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, su), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    let x1 = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, eu), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    if x1 > x0 {
+                        let _ = self
+                            .renderer
+                            .fill_rect(rect(x0, y + 1.0, x1, y + line_h - 1.0), theme.occurrence_bg);
                     }
                 }
             }
@@ -384,6 +471,36 @@ impl App {
                             .renderer
                             .fill_rect(rect(x0, y, x1, y + line_h), theme.selection);
                     }
+                }
+            }
+
+            // 配对括号底色（FE-2）
+            for (bs, _be) in bracket_ranges.iter() {
+                if *bs < row.start || *bs >= row.end {
+                    continue;
+                }
+                if *bs >= content_end {
+                    continue;
+                }
+                let su = to_u(*bs);
+                let eu = to_u((*bs + 1).min(row.end));
+                if eu <= su {
+                    continue;
+                }
+                let x0 = text_x_base
+                    + self
+                        .renderer
+                        .measure_text(&utf16_prefix(&row_text, su), font, Some(&family), false)
+                        .unwrap_or(0.0);
+                let x1 = text_x_base
+                    + self
+                        .renderer
+                        .measure_text(&utf16_prefix(&row_text, eu), font, Some(&family), false)
+                        .unwrap_or(0.0);
+                if x1 > x0 {
+                    let _ = self
+                        .renderer
+                        .fill_rect(rect(x0, y + 1.0, x1, y + line_h - 1.0), theme.bracket_match_bg);
                 }
             }
 
@@ -1083,11 +1200,19 @@ impl App {
         let counts = stats
             .map(|stats| {
                 format!(
-                    "字符 {}  词 {}  行 {}    ",
-                    stats.chars, stats.words, stats.lines
+                    "字符 {}  词 {}  行 {}  {}%    ",
+                    stats.chars,
+                    stats.words,
+                    stats.lines,
+                    (self.settings.editor.zoom * 100.0).round() as i32
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                format!(
+                    "{}%    ",
+                    (self.settings.editor.zoom * 100.0).round() as i32
+                )
+            });
         let right = format!(
             "Ln {}, Col {}{}    {}{}    {}    {}",
             line,

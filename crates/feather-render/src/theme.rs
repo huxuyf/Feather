@@ -24,6 +24,12 @@ pub struct Theme {
     pub find_bar_border: u32,
     pub match_bg: u32,
     pub match_active: u32,
+    /// 配对括号底色（缺省回退 `match_bg`）。
+    pub bracket_match_bg: u32,
+    /// 选中词全文出现位置底色（缺省回退 `match_bg`）。
+    pub occurrence_bg: u32,
+    /// 缩进参考线颜色（缺省回退 `dim`）。
+    pub indent_guide: u32,
     pub hover: u32,
     pub menu_bg: u32,
     pub keyword: u32,
@@ -66,19 +72,37 @@ impl Theme {
         if let Some(name) = value.get("name").and_then(|v| v.as_str()) {
             theme.name = name.to_string();
         }
-        if let Some(ui) = value.get("ui").and_then(|v| v.as_object()) {
+        let ui = value.get("ui").and_then(|v| v.as_object());
+        let syntax = value.get("syntax").and_then(|v| v.as_object());
+        let has = |key: &str| {
+            ui.map(|map| map.contains_key(key)).unwrap_or(false)
+                || syntax.map(|map| map.contains_key(key)).unwrap_or(false)
+        };
+        let has_bracket = has("bracket_match_bg");
+        let has_occurrence = has("occurrence_bg");
+        let has_indent = has("indent_guide");
+        if let Some(ui) = ui {
             for (key, val) in ui {
                 if let Some(color) = val.as_str().and_then(parse_color) {
                     theme.set_field(key, color);
                 }
             }
         }
-        if let Some(syntax) = value.get("syntax").and_then(|v| v.as_object()) {
+        if let Some(syntax) = syntax {
             for (key, val) in syntax {
                 if let Some(color) = val.as_str().and_then(parse_color) {
                     theme.set_field(key, color);
                 }
             }
+        }
+        if !has_bracket {
+            theme.bracket_match_bg = theme.match_bg;
+        }
+        if !has_occurrence {
+            theme.occurrence_bg = theme.match_bg;
+        }
+        if !has_indent {
+            theme.indent_guide = theme.dim;
         }
         Some(theme)
     }
@@ -107,6 +131,9 @@ impl Theme {
             "find_bar_border" => self.find_bar_border = color,
             "match_bg" => self.match_bg = color,
             "match_active" => self.match_active = color,
+            "bracket_match_bg" => self.bracket_match_bg = color,
+            "occurrence_bg" => self.occurrence_bg = color,
+            "indent_guide" => self.indent_guide = color,
             "hover" => self.hover = color,
             "menu_bg" => self.menu_bg = color,
             "keyword" => self.keyword = color,
@@ -175,6 +202,9 @@ impl Theme {
             find_bar_border: 0xFF3C3C3C,
             match_bg: 0x66E2C08D,
             match_active: 0xCCE2A93B,
+            bracket_match_bg: 0x66E2C08D,
+            occurrence_bg: 0x66E2C08D,
+            indent_guide: 0xFF858585,
             hover: 0xFF2A2D2E,
             menu_bg: 0xFF252526,
             keyword: 0xFFC586C0,
@@ -221,6 +251,9 @@ impl Theme {
             find_bar_border: 0xFFD0D0D0,
             match_bg: 0x66F2C94C,
             match_active: 0xCCF2A93B,
+            bracket_match_bg: 0x66F2C94C,
+            occurrence_bg: 0x66F2C94C,
+            indent_guide: 0xFF6E6E6E,
             hover: 0xFFE8E8E8,
             menu_bg: 0xFFF3F3F3,
             keyword: 0xFFAF00DB,
@@ -267,6 +300,9 @@ impl Theme {
             find_bar_border: 0xFFD8D0B8,
             match_bg: 0x66B58900,
             match_active: 0xCCCB4B16,
+            bracket_match_bg: 0x66B58900,
+            occurrence_bg: 0x66B58900,
+            indent_guide: 0xFF93A1A1,
             hover: 0xFFEEE8D5,
             menu_bg: 0xFFEEE8D5,
             keyword: 0xFF859900,
@@ -313,6 +349,9 @@ impl Theme {
             find_bar_border: 0xFF808080,
             match_bg: 0x9900FF00,
             match_active: 0xCCFFFF00,
+            bracket_match_bg: 0x9900FF00,
+            occurrence_bg: 0x9900FF00,
+            indent_guide: 0xFFC8C8C8,
             hover: 0xFF303030,
             menu_bg: 0xFF101010,
             keyword: 0xFFFFFF00,
