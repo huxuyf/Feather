@@ -491,6 +491,9 @@ pub struct App {
     pub renderer: Renderer,
     pub theme: Theme,
     pub settings: Settings,
+    /// settings.jsonc 解析失败的原因：非 None 时保留默认设置运行，
+    /// 且**绝不回写**该文件（避免把用户可修复的配置覆盖成默认值）。
+    pub settings_broken: Option<String>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub next_untitled: usize,
@@ -816,7 +819,19 @@ impl App {
         if !settings_path.exists() {
             let _ = Settings::default().save(&settings_path);
         }
-        let settings = Settings::from_file(&settings_path);
+        // 解析失败时保留默认值运行，但记住错误：不回写文件，并在首帧后明确告知。
+        let (settings, settings_broken) = match std::fs::read_to_string(&settings_path) {
+            Ok(text) => match Settings::try_from_str(&text) {
+                Ok(settings) => (settings, None),
+                Err(e) => (
+                    Settings::default(),
+                    Some(format!(
+                        "settings.jsonc 解析失败：{e}\n\n已保留原文件，本次运行使用默认设置，且不会覆盖该文件。\n修复文件后重启，或在编辑器内重新保存即可恢复。"
+                    )),
+                ),
+            },
+            Err(_) => (Settings::default(), None),
+        };
         // 主题数据驱动：首次运行把内置主题写入用户目录，之后优先读用户主题。
         let theme_dirs = vec![config_dir.join("themes")];
         let _ = Theme::write_defaults(&config_dir.join("themes"));
@@ -862,6 +877,7 @@ impl App {
             renderer,
             theme,
             settings,
+            settings_broken,
             tabs: Vec::new(),
             active: 0,
             next_untitled: 1,
@@ -1029,6 +1045,10 @@ impl App {
             self.rebuild_plugin_keys();
             self.rebuild_menu();
             self.sync_menu_checks();
+            // 查找匹配是按标签页计算的：切换后立即刷新，避免高亮与替换偏移过期。
+            if self.find.active && !self.find.query.is_empty() {
+                self.refresh_find_matches();
+            }
             self.invalidate();
         }
     }
@@ -1183,7 +1203,17 @@ impl App {
             }
             return;
         }
-        let bytes = self.tabs[idx].doc.encoded_bytes();
+        // 编码无法表示的字符（GBK 里的 emoji/生僻字等）拒绝静默替换为 `?`。
+        let text = self.tabs[idx].doc.text();
+        let encoding = self.tabs[idx].doc.encoding;
+        let (bytes, lossy) = feather_core::encode_checked(&text, encoding);
+        if lossy {
+            self.toast(format!(
+                "存在 {} 无法表示的字符，已取消保存（可先「转码为 UTF-8」）",
+                encoding.label()
+            ));
+            return;
+        }
         match feather_win::atomic_write(&path, &bytes) {
             Ok(()) => {
                 let meta = std::fs::metadata(&path).ok();
@@ -1221,7 +1251,26 @@ impl App {
     }
 
     fn reload_settings(&mut self) {
-        self.settings = Settings::from_file(&self.settings_path);
+        // 严格解析：失败时保留当前设置并标记，绝不用默认值覆盖原文件。
+        match std::fs::read_to_string(&self.settings_path) {
+            Ok(text) => match Settings::try_from_str(&text) {
+                Ok(settings) => {
+                    self.settings = settings;
+                    self.settings_broken = None;
+                }
+                Err(e) => {
+                    self.settings_broken = Some(format!(
+                        "settings.jsonc 解析失败：{e}\n\n已保留原文件与当前设置，且不会覆盖该文件。\n修复后重新保存即可生效。"
+                    ));
+                    self.toast("settings.jsonc 解析失败，保留当前设置");
+                }
+            },
+            Err(e) => {
+                self.settings_broken = Some(format!(
+                    "settings.jsonc 读取失败：{e}\n\n本次运行不会覆盖该文件。"
+                ));
+            }
+        }
         self.config_watch.note(&self.settings_path);
         self.theme = Theme::load(&self.settings.theme, &self.theme_dirs);
         self.renderer
@@ -1235,6 +1284,10 @@ impl App {
 
     /// 应用自写设置并记入轮询基线，避免热重载重复应用。
     fn save_settings_file(&mut self) {
+        if self.settings_broken.is_some() {
+            self.toast("settings.jsonc 解析失败，已暂停写入；请修复文件后重试");
+            return;
+        }
         let _ = self.settings.save(&self.settings_path);
         self.config_watch.note(&self.settings_path);
     }
@@ -1354,6 +1407,7 @@ impl App {
                 Ok(text) => match Settings::try_from_str(&text) {
                     Ok(settings) => {
                         self.settings = settings;
+                        self.settings_broken = None;
                         settings_applied = true;
                     }
                     Err(_) => failures.push(file_label(&self.settings_path)),
@@ -1476,7 +1530,10 @@ impl App {
         }
         self.closing = true;
         self.save_snapshot();
-        let _ = self.settings.save(&self.settings_path);
+        // 设置文件解析失败时绝不回写，避免把用户可修复的配置覆盖成默认值。
+        if self.settings_broken.is_none() {
+            let _ = self.settings.save(&self.settings_path);
+        }
         self.destroy_preview();
         self.close_settings();
         unsafe {
@@ -1834,6 +1891,8 @@ impl App {
             encoding: tab.doc.encoding.label().to_string(),
             language: tab.doc.language.clone(),
             storage: serde_json::Value::Null,
+            tab: index,
+            generation: tab.doc.buffer.generation(),
         })
     }
 
@@ -2788,6 +2847,9 @@ impl App {
             Self::reparse_tab(tab);
             self.scroll_to_caret();
             self.update_title();
+            if self.find.active && !self.find.query.is_empty() {
+                self.refresh_find_matches();
+            }
             self.invalidate();
         }
     }
@@ -2803,6 +2865,9 @@ impl App {
             Self::reparse_tab(tab);
             self.scroll_to_caret();
             self.update_title();
+            if self.find.active && !self.find.query.is_empty() {
+                self.refresh_find_matches();
+            }
             self.invalidate();
         }
     }
@@ -3100,6 +3165,7 @@ impl App {
     }
 
     pub fn refresh_find_matches(&mut self) {
+        let generation = self.tab().map(|t| t.doc.buffer.generation()).unwrap_or(0);
         let text = self.tab().map(|t| t.doc.text()).unwrap_or_default();
         let matches = feather_core::search_all(
             &text,
@@ -3111,6 +3177,7 @@ impl App {
             tab.matches = matches.clone();
         }
         self.find.matches = matches;
+        self.find.matches_generation = generation;
         if self.find.current >= self.find.matches.len() {
             self.find.current = 0;
         }
@@ -3154,6 +3221,12 @@ impl App {
     }
 
     pub fn replace_current(&mut self) {
+        // 匹配列表可能来自旧代际（切换标签/撤销/自动重载后未刷新）：
+        // 直接套用会把偏移应用到错误位置，先按代际判断并刷新。
+        let generation = self.tab().map(|t| t.doc.buffer.generation()).unwrap_or(0);
+        if generation != self.find.matches_generation {
+            self.refresh_find_matches();
+        }
         if self.find.matches.is_empty() {
             return;
         }
@@ -3693,6 +3766,26 @@ impl App {
             self.toast("仅已保存到磁盘的文件可切换编码");
             return;
         };
+        // 重新解码会丢弃未保存修改且清空撤销栈：dirty 时先确认。
+        if self.tabs[idx].doc.is_dirty() {
+            let name = self.tabs[idx].doc.display_name();
+            self.modal_prompt_open = true;
+            let result = unsafe {
+                let msg = wide(&format!(
+                    "{name} 有未保存的修改，以其他编码重新打开将丢弃这些修改。是否继续？"
+                ));
+                MessageBoxW(
+                    self.hwnd,
+                    PCWSTR(msg.as_ptr()),
+                    w!("Feather"),
+                    windows::Win32::UI::WindowsAndMessaging::MB_YESNO,
+                )
+            };
+            self.modal_prompt_open = false;
+            if result != IDYES {
+                return;
+            }
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             self.toast("读取文件失败");
             return;
@@ -3712,6 +3805,9 @@ impl App {
             meta.map(|m| m.len()).unwrap_or(bytes.len() as u64),
         );
         Self::reparse_tab(&mut self.tabs[idx]);
+        if self.find.active && !self.find.query.is_empty() {
+            self.refresh_find_matches();
+        }
         self.toast(format!("已按 {} 重新解码", encoding.label()));
         self.update_title();
         self.invalidate();
@@ -5871,9 +5967,14 @@ impl App {
                         }
                     }
                 }
-                HostEvent::Ops { plugin, ops } => {
+                HostEvent::Ops {
+                    plugin,
+                    ops,
+                    tab,
+                    generation,
+                } => {
                     if self.plugin_enabled(&plugin) {
-                        self.apply_plugin_ops(&plugin, ops);
+                        self.apply_plugin_ops(&plugin, ops, tab, generation);
                     }
                 }
                 HostEvent::Error { plugin, message } => {
@@ -5936,7 +6037,48 @@ impl App {
         self.toast(format!("执行插件命令: {command}"));
     }
 
-    fn apply_plugin_ops(&mut self, plugin: &str, ops: Vec<PluginOp>) {
+    fn apply_plugin_ops(
+        &mut self,
+        plugin: &str,
+        ops: Vec<PluginOp>,
+        tab: usize,
+        generation: u64,
+    ) {
+        // 快照与回传之间用户可能继续编辑或切换标签（change 事件最长 5s、
+        // ui.input 最长 60s）：目标已变化时丢弃位置类 op，避免把旧偏移
+        // 写进新文本/新标签页；通知、状态栏等与位置无关的 op 照常生效。
+        let target_changed = tab != self.active
+            || self
+                .tabs
+                .get(self.active)
+                .map(|t| t.doc.buffer.generation())
+                != Some(generation);
+        let ops: Vec<PluginOp> = if target_changed {
+            let dropped = ops
+                .into_iter()
+                .filter(|op| {
+                    !matches!(
+                        op,
+                        PluginOp::Replace { .. }
+                            | PluginOp::Insert { .. }
+                            | PluginOp::SetSelection { .. }
+                            | PluginOp::Decorate { .. }
+                            | PluginOp::ClearDecorations
+                            | PluginOp::Format
+                    )
+                })
+                .collect();
+            self.console.push(format!(
+                "[{plugin}] 文档已变化，本次位置类插件操作已丢弃（过期偏移）"
+            ));
+            if self.console.len() > 200 {
+                self.console.remove(0);
+            }
+            dropped
+        } else {
+            ops
+        };
+
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         let mut inserts: Vec<String> = Vec::new();
         let mut selection: Option<(usize, usize)> = None;
@@ -5965,6 +6107,10 @@ impl App {
                     }
                 }
                 PluginOp::StorageSet { .. } | PluginOp::RegisterFormatter { .. } => {}
+                PluginOp::Format => {
+                    // 与「格式化文档」菜单一致（docs/plugin-api.md 承诺的行为）。
+                    self.format_active(false);
+                }
                 PluginOp::Panel { id, text } => {
                     let line = if text.is_empty() {
                         format!("[{plugin}] {id}: （已清空）")
@@ -6004,13 +6150,21 @@ impl App {
             return;
         }
 
-        // 从后往前应用替换，避免偏移失效
+        // 从后往前应用替换，合并为单个撤销事务（避免逐条 apply_edit
+        // 产生多步撤销并把光标拖到每处替换末尾）。
         replacements.sort_by(|a, b| b.0.cmp(&a.0));
-        for (a, b, text) in replacements {
-            let len = self.tabs[self.active].doc.buffer.len();
-            let a = a.min(len);
-            let b = b.min(len).max(a);
-            self.apply_edit((a, b), &text);
+        let len = self.tabs[self.active].doc.buffer.len();
+        let edits: Vec<(usize, usize, String)> = replacements
+            .into_iter()
+            .map(|(a, b, text)| {
+                let a = a.min(len);
+                let b = b.min(len).max(a);
+                (a, b, text)
+            })
+            .collect();
+        if !edits.is_empty() {
+            let sel = self.tabs[self.active].sel;
+            self.apply_edits(edits, sel);
         }
         for text in inserts {
             self.insert_text(&text);
@@ -6181,6 +6335,9 @@ impl App {
                 unsafe {
                     let _ = KillTimer(self.hwnd, 1);
                 }
+                if let Some(err) = self.settings_broken.clone() {
+                    self.message("设置文件解析失败", &err);
+                }
                 self.restore_session();
                 if let Some(page) = self.open_settings_page.take() {
                     self.open_settings();
@@ -6323,6 +6480,9 @@ impl App {
             self.toast("已重新加载");
         } else {
             self.toast("文件已更新，已自动重载");
+        }
+        if self.find.active && !self.find.query.is_empty() {
+            self.refresh_find_matches();
         }
         self.update_title();
         self.invalidate();

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use rquickjs::{Context, Runtime};
@@ -30,6 +30,10 @@ pub struct PluginSnapshot {
     pub encoding: String,
     pub language: String,
     pub storage: serde_json::Value,
+    /// 产生快照时的目标标签页下标（回传 ops 时校验目标未变）。
+    pub tab: usize,
+    /// 产生快照时的缓冲代际（回传 ops 时校验文档未变）。
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +54,8 @@ pub enum PluginOp {
     Status { id: String, text: String },
     /// `status.clearAll()`：移除当前插件写入的全部状态栏文本段。
     StatusClearAll,
+    /// `editor.format()`：请求宿主执行整篇格式化（与「格式化文档」菜单一致）。
+    Format,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +90,14 @@ pub enum HostEvent {
         removed: Vec<String>,
         started: Vec<String>,
     },
-    Ops { plugin: String, ops: Vec<PluginOp> },
+    Ops {
+        plugin: String,
+        ops: Vec<PluginOp>,
+        /// 产生 ops 时的目标标签页下标，供 UI 侧校验。
+        tab: usize,
+        /// 产生 ops 时的缓冲代际，供 UI 侧校验。
+        generation: u64,
+    },
     Error { plugin: String, message: String },
     Console { plugin: String, message: String },
     /// 插件调用 `ui.input` / `ui.pick`，需要 UI 线程弹层并把结果回传。
@@ -144,6 +157,7 @@ pub struct PluginHost {
     tx: Sender<Request>,
     rx: Receiver<HostEvent>,
     join: Option<JoinHandle<()>>,
+    command_timeout_ms: u64,
 }
 
 impl PluginHost {
@@ -172,6 +186,7 @@ impl PluginHost {
             tx: req_tx,
             rx: ev_rx,
             join,
+            command_timeout_ms,
         }
     }
 
@@ -220,7 +235,10 @@ impl PluginHost {
         });
     }
 
-    /// 同步事件：用于保存前等需要「否决」的场合。超时视为不否决。
+    /// 同步事件：用于保存前等需要「否决」的场合。
+    ///
+    /// 等待时间与插件命令超时一致（并留少量余量）：
+    /// 之前固定 800ms 会导致插件超时（默认 5s）内的合法否决被忽略（fail-open）。
     pub fn emit_event(
         &self,
         name: &str,
@@ -240,7 +258,8 @@ impl PluginHost {
         {
             return EventOutcome::default();
         }
-        rx.recv_timeout(Duration::from_millis(800))
+        let wait = self.command_timeout_ms.max(800).saturating_add(500);
+        rx.recv_timeout(Duration::from_millis(wait))
             .unwrap_or_default()
     }
 
@@ -275,6 +294,8 @@ struct Instance {
     storage: serde_json::Map<String, serde_json::Value>,
     storage_dirty: bool,
     deadline: Arc<AtomicU64>,
+    /// 插件加载时刻：deadline 的时间基准必须与中断处理程序一致。
+    started: Instant,
     crashes: u32,
 }
 
@@ -294,6 +315,7 @@ fn host_loop(
         &dirs,
         &storage_dir,
         memory_mb,
+        command_timeout_ms,
         &ev_tx,
     );
 
@@ -303,7 +325,14 @@ fn host_loop(
             Request::Reload { dirs: new_dirs } => {
                 dirs = new_dirs;
                 instances.clear();
-                reload(&mut instances, &dirs, &storage_dir, memory_mb, &ev_tx);
+                reload(
+                    &mut instances,
+                    &dirs,
+                    &storage_dir,
+                    memory_mb,
+                    command_timeout_ms,
+                    &ev_tx,
+                );
             }
             Request::ReloadPlugins {
                 dirs: new_dirs,
@@ -316,6 +345,7 @@ fn host_loop(
                     &ids,
                     &storage_dir,
                     memory_mb,
+                    command_timeout_ms,
                     &ev_tx,
                 );
             }
@@ -339,7 +369,7 @@ fn host_loop(
                     continue;
                 }
                 let (ops, error) = execute_command(inst, &command, &snapshot, command_timeout_ms);
-                finish_run(inst, &storage_dir, &ev_tx, &plugin, ops, error);
+                finish_run(inst, &storage_dir, &ev_tx, &plugin, ops, error, &snapshot);
             }
             Request::PostEvent {
                 name,
@@ -358,7 +388,12 @@ fn host_loop(
                 );
                 for (plugin, ops) in outcome.plugins {
                     if !ops.is_empty() {
-                        let _ = ev_tx.send(HostEvent::Ops { plugin, ops });
+                        let _ = ev_tx.send(HostEvent::Ops {
+                            plugin,
+                            ops,
+                            tab: snapshot.tab,
+                            generation: snapshot.generation,
+                        });
                     }
                 }
             }
@@ -380,7 +415,12 @@ fn host_loop(
                 );
                 for (plugin, ops) in outcome.plugins {
                     if !ops.is_empty() {
-                        let _ = ev_tx.send(HostEvent::Ops { plugin, ops });
+                        let _ = ev_tx.send(HostEvent::Ops {
+                            plugin,
+                            ops,
+                            tab: snapshot.tab,
+                            generation: snapshot.generation,
+                        });
                     }
                 }
             }
@@ -405,6 +445,8 @@ fn host_loop(
                         let _ = ev_tx.send(HostEvent::Ops {
                             plugin: plugin.clone(),
                             ops: ops.clone(),
+                            tab: snapshot.tab,
+                            generation: snapshot.generation,
                         });
                     }
                 }
@@ -421,6 +463,7 @@ fn finish_run(
     plugin: &str,
     ops: Vec<PluginOp>,
     error: Option<String>,
+    snapshot: &PluginSnapshot,
 ) {
     if let Some(err) = error {
         inst.crashes += 1;
@@ -435,6 +478,8 @@ fn finish_run(
     let _ = ev_tx.send(HostEvent::Ops {
         plugin: plugin.to_string(),
         ops,
+        tab: snapshot.tab,
+        generation: snapshot.generation,
     });
 }
 
@@ -521,6 +566,7 @@ fn reload(
     dirs: &[PathBuf],
     storage_dir: &PathBuf,
     memory_mb: u32,
+    command_timeout_ms: u64,
     ev_tx: &Sender<HostEvent>,
 ) {
     let manifests = collect_manifests(dirs);
@@ -533,7 +579,7 @@ fn reload(
             infos.push(info_with_error(&manifest, problem));
             continue;
         }
-        match load_instance(manifest, storage_dir, memory_mb, ev_tx) {
+        match load_instance(manifest, storage_dir, memory_mb, command_timeout_ms, ev_tx) {
             Ok((inst, info)) => {
                 infos.push(info);
                 instances.push(inst);
@@ -569,6 +615,7 @@ fn reload_selected(
     ids: &[String],
     storage_dir: &PathBuf,
     memory_mb: u32,
+    command_timeout_ms: u64,
     ev_tx: &Sender<HostEvent>,
 ) {
     let mut manifests = collect_manifests(dirs);
@@ -588,7 +635,7 @@ fn reload_selected(
             continue;
         }
         let id = manifest.id.clone();
-        match load_instance(manifest, storage_dir, memory_mb, ev_tx) {
+        match load_instance(manifest, storage_dir, memory_mb, command_timeout_ms, ev_tx) {
             Ok((inst, info)) => {
                 if info.events.iter().any(|event| event == "start") {
                     started.push(id);
@@ -632,6 +679,7 @@ fn load_instance(
     manifest: PluginManifest,
     storage_dir: &PathBuf,
     memory_mb: u32,
+    command_timeout_ms: u64,
     ev_tx: &Sender<HostEvent>,
 ) -> Result<(Instance, PluginInfo), (PluginManifest, String)> {
     let source = std::fs::read_to_string(&manifest.main)
@@ -642,9 +690,9 @@ fn load_instance(
     runtime.set_memory_limit(memory_mb as usize * 1024 * 1024);
     runtime.set_max_stack_size(1024 * 1024);
 
+    let start = std::time::Instant::now();
     let deadline = Arc::new(AtomicU64::new(u64::MAX));
     let watchdog = deadline.clone();
-    let start = std::time::Instant::now();
     runtime.set_interrupt_handler(Some(Box::new(move || {
         let d = watchdog.load(Ordering::Relaxed);
         d != u64::MAX && start.elapsed().as_millis() as u64 > d
@@ -657,6 +705,13 @@ fn load_instance(
         .replace("__GRANTS__", &grants_json)
         .replace("__API_VERSION__", API_VERSION)
         .replace("__APP_VERSION__", env!("CARGO_PKG_VERSION"));
+
+    // 加载阶段同样限时：顶层死循环不应卡死宿主线程（否则 shutdown 的 join 永久阻塞）。
+    let load_budget = command_timeout_ms.max(10_000);
+    deadline.store(
+        start.elapsed().as_millis() as u64 + load_budget,
+        Ordering::Relaxed,
+    );
 
     let mut commands: Vec<String> = Vec::new();
     let mut error = None;
@@ -718,14 +773,19 @@ fn load_instance(
         while guard < 1000 && ctx.execute_pending_job() {
             guard += 1;
         }
-        if let Ok(json) =
-            ctx.eval::<String, _>("JSON.stringify(Object.keys(globalThis.__feather_commands))")
-        {
-            if let Ok(list) = serde_json::from_str::<Vec<String>>(&json) {
-                commands = list;
+        // 命令表在 prelude 闭包内，通过不可替换的运行入口读取。
+        let run: Result<rquickjs::Function, _> = ctx.globals().get("__feather_run");
+        if let Ok(run) = run {
+            let json: Result<String, _> = run.call(("list", "", "", ""));
+            if let Ok(json) = json {
+                if let Ok(list) = serde_json::from_str::<Vec<String>>(&json) {
+                    commands = list;
+                }
             }
         }
     });
+
+    deadline.store(u64::MAX, Ordering::Relaxed);
 
     let info = PluginInfo {
         id: manifest.id.clone(),
@@ -750,6 +810,7 @@ fn load_instance(
         storage,
         storage_dirty: false,
         deadline,
+        started: start,
         crashes: 0,
     };
     Ok((instance, info))
@@ -772,24 +833,8 @@ fn execute_command(
     snapshot: &PluginSnapshot,
     timeout_ms: u64,
 ) -> (Vec<PluginOp>, Option<String>) {
-    let snapshot_json = snapshot_json(inst, snapshot);
     let cmd_json = serde_json::to_string(command).unwrap_or_else(|_| "\"\"".to_string());
-    let setup = format!(
-        "globalThis.__snap = {snapshot_json}; globalThis.__feather_ops = []; globalThis.__feather_error = null; globalThis.__feather_storage = __snap.storage || {{}};"
-    );
-    let run = format!(
-        r#"(function(){{
-            try {{
-                const id = {cmd_json};
-                const f = globalThis.__feather_commands[id];
-                if (typeof f !== "function") throw new Error("未找到命令: " + id);
-                f();
-            }} catch (e) {{
-                globalThis.__feather_error = String((e && e.stack) || e);
-            }}
-        }})();"#
-    );
-    let (ops, _, error) = run_js(inst, &setup, &run, timeout_ms, false);
+    let (ops, _, error) = run_js(inst, "command", &cmd_json, "", snapshot, timeout_ms);
     (ops, error)
 }
 
@@ -800,28 +845,9 @@ fn execute_event(
     snapshot: &PluginSnapshot,
     timeout_ms: u64,
 ) -> (Vec<PluginOp>, bool, Option<String>) {
-    let snapshot_json = snapshot_json(inst, snapshot);
     let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
     let payload_json = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_string());
-    let setup = format!(
-        "globalThis.__snap = {snapshot_json}; globalThis.__event = {payload_json}; globalThis.__feather_ops = []; globalThis.__feather_error = null; globalThis.__event_veto = false; globalThis.__feather_storage = __snap.storage || {{}};"
-    );
-    let run = format!(
-        r#"(function(){{
-            try {{
-                const name = {name_json};
-                const list = globalThis.__feather_events[name] || [];
-                for (const f of list) {{
-                    const r = f(globalThis.__event);
-                    if (r === false) globalThis.__event_veto = true;
-                }}
-            }} catch (e) {{
-                globalThis.__feather_error = String((e && e.stack) || e);
-            }}
-        }})();"#
-    );
-    let (ops, veto, error) = run_js(inst, &setup, &run, timeout_ms, true);
-    (ops, veto, error)
+    run_js(inst, "event", &name_json, &payload_json, snapshot, timeout_ms)
 }
 
 fn snapshot_json(inst: &mut Instance, snapshot: &PluginSnapshot) -> String {
@@ -830,223 +856,287 @@ fn snapshot_json(inst: &mut Instance, snapshot: &PluginSnapshot) -> String {
     serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// `__feather_run` 的返回结构（JSON）。
+#[derive(serde::Deserialize, Default)]
+struct RunResult {
+    #[serde(default)]
+    ops: Vec<PluginOp>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    veto: bool,
+}
+
+/// 在插件实例里执行一段模式化调用。
+///
+/// 快照、ops、命令表、事件表全部封装在 prelude 闭包内，插件代码无法直接
+/// 读写 `__feather_ops` 之类的内部状态绕过 `@grant` 权限检查；宿主只通过
+/// 属性不可写的 `__feather_run` 入口交互。
 fn run_js(
     inst: &mut Instance,
-    setup: &str,
-    run: &str,
+    mode: &str,
+    arg_json: &str,
+    payload_json: &str,
+    snapshot: &PluginSnapshot,
     timeout_ms: u64,
-    want_veto: bool,
 ) -> (Vec<PluginOp>, bool, Option<String>) {
-    let start = std::time::Instant::now();
-    inst.deadline
-        .store(start.elapsed().as_millis() as u64 + timeout_ms, Ordering::Relaxed);
+    let snapshot_json = snapshot_json(inst, snapshot);
+    // deadline 必须与中断处理程序共用同一时间基准（插件加载时刻），
+    // 之前用「本次运行起始」计算会导致加载超过 timeout 后任何命令都被立即中断。
+    let deadline_ms = inst.started.elapsed().as_millis() as u64 + timeout_ms;
+    inst.deadline.store(deadline_ms, Ordering::Relaxed);
 
-    let mut ops_json = "[]".to_string();
-    let mut veto = false;
-    let mut error: Option<String> = None;
+    let mut result = RunResult::default();
+    let mut hard_error: Option<String> = None;
     inst.context.with(|ctx| {
-        if let Err(e) = ctx.eval::<(), _>(setup.as_bytes()) {
-            error = Some(format!("注入快照失败: {e}"));
+        let run: Result<rquickjs::Function, _> = ctx.globals().get("__feather_run");
+        let Ok(run) = run else {
+            hard_error = Some("插件 API 未初始化".to_string());
             return;
-        }
-        if let Err(e) = ctx.eval::<(), _>(run.as_bytes()) {
-            error = Some(format!("执行失败: {e}"));
-        }
-        // 让 `await ui.input(...)`、`.then(...)` 等微任务继续执行。
-        let mut guard = 0;
-        while error.is_none() && guard < 1000 && ctx.execute_pending_job() {
-            guard += 1;
-        }
-        if error.is_none() {
-            if let Ok(Some(js_err)) = ctx.eval::<Option<String>, _>("globalThis.__feather_error") {
-                if !js_err.is_empty() {
-                    error = Some(js_err);
+        };
+        let first: Result<String, _> =
+            run.call((mode, arg_json, snapshot_json.as_str(), payload_json));
+        let mut failed = false;
+        match first {
+            Ok(text) => match serde_json::from_str::<RunResult>(&text) {
+                Ok(parsed) => result = parsed,
+                Err(e) => {
+                    failed = true;
+                    hard_error = Some(format!("插件返回解析失败: {e}"));
                 }
+            },
+            Err(e) => {
+                failed = true;
+                hard_error = Some(format!("执行失败: {e}"));
             }
         }
-        if error.is_none() {
-            if let Ok(json) = ctx.eval::<String, _>("JSON.stringify(globalThis.__feather_ops)") {
-                ops_json = json;
+        if !failed {
+            // 让 `await ui.input(...)`、`.then(...)` 等微任务继续执行，再收集最终结果。
+            let mut guard = 0;
+            while guard < 1000 && ctx.execute_pending_job() {
+                guard += 1;
             }
-            if want_veto {
-                veto = ctx
-                    .eval::<bool, _>("globalThis.__event_veto === true")
-                    .unwrap_or(false);
+            if let Ok(text) = run.call::<_, String>(("collect", "", "", "")) {
+                if let Ok(parsed) = serde_json::from_str::<RunResult>(&text) {
+                    result = parsed;
+                }
             }
         }
     });
     inst.deadline.store(u64::MAX, Ordering::Relaxed);
 
-    if let Some(err) = error {
+    if let Some(err) = hard_error {
         return (Vec::new(), false, Some(err));
     }
-    let ops: Vec<PluginOp> = serde_json::from_str(&ops_json).unwrap_or_default();
-    for op in &ops {
+    if let Some(err) = result.error.filter(|e| !e.is_empty()) {
+        return (Vec::new(), false, Some(err));
+    }
+    for op in &result.ops {
         if let PluginOp::StorageSet { key, value } = op {
             inst.storage.insert(key.clone(), value.clone());
             inst.storage_dirty = true;
         }
     }
-    (ops, veto, None)
+    (result.ops, result.veto, None)
 }
 
 const PRELUDE: &str = r#"
-globalThis.__snap = {text:"",lines:[],sel:null,cursor:0,path:null,eol:"\r\n",encoding:"UTF-8",language:"plain",storage:{}};
-globalThis.__feather_ops = [];
-globalThis.__feather_commands = {};
-globalThis.__feather_events = {};
-globalThis.__feather_storage = {};
-globalThis.feather = { apiVersion: "__API_VERSION__", version: "__APP_VERSION__" };
-globalThis.__grant = new Set(__GRANTS__);
-globalThis.__perm = function (cond, name) { if (!cond) throw new Error("PermissionError: " + name); };
+(function () {
+  var __snap = {text:"",lines:[],sel:null,cursor:0,path:null,eol:"\r\n",encoding:"UTF-8",language:"plain",storage:{}};
+  var __ops = [];
+  var __commands = {};
+  var __events = {};
+  var __storage = {};
+  var __error = null;
+  var __veto = false;
+  var __event = null;
+  var __grant = new Set(__GRANTS__);
+  var __perm = function (cond, name) { if (!cond) throw new Error("PermissionError: " + name); };
 
-globalThis.editor = {
-  getText: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.text; },
-  getLine: function (n) { __perm(__grant.has("editor.read"), "editor.read"); return __snap.lines[n] || ""; },
-  lineCount: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.lines.length; },
-  getSelection: function () {
-    __perm(__grant.has("editor.read"), "editor.read");
-    return __snap.sel ? { start: __snap.sel.start, end: __snap.sel.end, empty: __snap.sel.empty } : null;
-  },
-  getCursor: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.cursor; },
-  activeFile: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.path; },
-  eol: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.eol; },
-  encoding: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.encoding; },
-  language: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.language; },
-  setSelection: function (a, b) {
-    __perm(__grant.has("editor.write"), "editor.write");
-    __feather_ops.push({ op: "setSelection", a: a|0, b: (b === undefined ? a : b)|0 });
-    return Promise.resolve();
-  },
-  insertText: function (s) {
-    __perm(__grant.has("editor.write"), "editor.write");
-    __feather_ops.push({ op: "insert", text: String(s) });
-    return Promise.resolve();
-  },
-  replaceRange: function (a, b, s) {
-    __perm(__grant.has("editor.write"), "editor.write");
-    __feather_ops.push({ op: "replace", a: a|0, b: b|0, text: String(s) });
-    return Promise.resolve();
-  },
-  applyEdits: function (list) {
-    __perm(__grant.has("editor.write"), "editor.write");
-    (list || []).forEach(function (e) { __feather_ops.push({ op: "replace", a: e.from|0, b: e.to|0, text: String(e.text) }); });
-    return Promise.resolve();
-  },
-  format: function () {
-    __perm(__grant.has("editor.write"), "editor.write");
-    __feather_ops.push({ op: "format" });
-    return Promise.resolve();
-  }
-};
+  globalThis.feather = { apiVersion: "__API_VERSION__", version: "__APP_VERSION__" };
 
-globalThis.decorations = {
-  add: function (d) {
-    __perm(__grant.has("editor.decorate"), "editor.decorate");
-    __feather_ops.push({ op: "decorate", from: d.from|0, to: d.to|0, style: String(d.style || "underline") });
-    return { id: __feather_ops.length, dispose: function () {} };
-  },
-  clear: function () {},
-  clearAll: function () { __feather_ops.push({ op: "clearDecorations" }); }
-};
+  globalThis.editor = {
+    getText: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.text; },
+    getLine: function (n) { __perm(__grant.has("editor.read"), "editor.read"); return __snap.lines[n] || ""; },
+    lineCount: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.lines.length; },
+    getSelection: function () {
+      __perm(__grant.has("editor.read"), "editor.read");
+      return __snap.sel ? { start: __snap.sel.start, end: __snap.sel.end, empty: __snap.sel.empty } : null;
+    },
+    getCursor: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.cursor; },
+    activeFile: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.path; },
+    eol: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.eol; },
+    encoding: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.encoding; },
+    language: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.language; },
+    setSelection: function (a, b) {
+      __perm(__grant.has("editor.write"), "editor.write");
+      __ops.push({ op: "setSelection", a: a|0, b: (b === undefined ? a : b)|0 });
+      return Promise.resolve();
+    },
+    insertText: function (s) {
+      __perm(__grant.has("editor.write"), "editor.write");
+      __ops.push({ op: "insert", text: String(s) });
+      return Promise.resolve();
+    },
+    replaceRange: function (a, b, s) {
+      __perm(__grant.has("editor.write"), "editor.write");
+      __ops.push({ op: "replace", a: a|0, b: b|0, text: String(s) });
+      return Promise.resolve();
+    },
+    applyEdits: function (list) {
+      __perm(__grant.has("editor.write"), "editor.write");
+      (list || []).forEach(function (e) { __ops.push({ op: "replace", a: e.from|0, b: e.to|0, text: String(e.text) }); });
+      return Promise.resolve();
+    },
+    format: function () {
+      __perm(__grant.has("editor.write"), "editor.write");
+      __ops.push({ op: "format" });
+      return Promise.resolve();
+    }
+  };
 
-globalThis.commands = {
-  register: function (id, fn) { __feather_commands[id] = fn; },
-  execute: function (id) {
-    const f = __feather_commands[id];
-    if (typeof f === "function") return f.apply(null, Array.prototype.slice.call(arguments, 1));
-  },
-  getAll: function () { return Object.keys(__feather_commands); }
-};
+  globalThis.decorations = {
+    add: function (d) {
+      __perm(__grant.has("editor.decorate"), "editor.decorate");
+      __ops.push({ op: "decorate", from: d.from|0, to: d.to|0, style: String(d.style || "underline") });
+      return { id: __ops.length, dispose: function () {} };
+    },
+    clear: function () {},
+    clearAll: function () { __ops.push({ op: "clearDecorations" }); }
+  };
 
-globalThis.ui = {
-  notify: function (msg, level) {
-    __perm(__grant.has("ui.notify"), "ui.notify");
-    __feather_ops.push({ op: "notify", msg: String(msg), level: level || "info" });
-    return Promise.resolve();
-  },
-  panel: function (id, spec) {
-    const pid = String(id || "panel");
-    const initial = spec && (spec.text || spec.value) ? String(spec.text || spec.value) : "";
-    const push = function (t) { __feather_ops.push({ op: "panel", id: pid, text: String(t) }); };
-    push(initial);
-    return {
-      id: pid,
-      setText: push,
-      append: function (t) { push(t); },
-      clear: function () { push(""); }
-    };
-  },
-  input: function (prompt) {
-    const r = typeof __feather_ui_input === "function" ? __feather_ui_input(String(prompt || "")) : null;
-    return Promise.resolve(r === undefined ? null : r);
-  },
-  pick: function (items) {
-    const list = Array.prototype.map.call(items || [], String);
-    const r = typeof __feather_ui_pick === "function" ? __feather_ui_pick(list) : (list.length ? list[0] : null);
-    return Promise.resolve(r === undefined ? null : r);
-  }
-};
+  globalThis.commands = {
+    register: function (id, fn) { __commands[id] = fn; },
+    execute: function (id) {
+      const f = __commands[id];
+      if (typeof f === "function") return f.apply(null, Array.prototype.slice.call(arguments, 1));
+    },
+    getAll: function () { return Object.keys(__commands); }
+  };
 
-globalThis.status = {
-  set: function (id, text) {
-    __perm(__grant.has("ui.status"), "ui.status");
-    __feather_ops.push({
-      op: "status",
-      id: String(id || "status"),
-      text: text === null || text === undefined ? "" : String(text)
-    });
-  },
-  clear: function (id) {
-    __perm(__grant.has("ui.status"), "ui.status");
-    __feather_ops.push({ op: "status", id: String(id || "status"), text: "" });
-  },
-  clearAll: function () {
-    __perm(__grant.has("ui.status"), "ui.status");
-    __feather_ops.push({ op: "statusClearAll" });
-  }
-};
+  globalThis.ui = {
+    notify: function (msg, level) {
+      __perm(__grant.has("ui.notify"), "ui.notify");
+      __ops.push({ op: "notify", msg: String(msg), level: level || "info" });
+      return Promise.resolve();
+    },
+    panel: function (id, spec) {
+      const pid = String(id || "panel");
+      const initial = spec && (spec.text || spec.value) ? String(spec.text || spec.value) : "";
+      const push = function (t) { __ops.push({ op: "panel", id: pid, text: String(t) }); };
+      push(initial);
+      return {
+        id: pid,
+        setText: push,
+        append: function (t) { push(t); },
+        clear: function () { push(""); }
+      };
+    },
+    input: function (prompt) {
+      const r = typeof __feather_ui_input === "function" ? __feather_ui_input(String(prompt || "")) : null;
+      return Promise.resolve(r === undefined ? null : r);
+    },
+    pick: function (items) {
+      const list = Array.prototype.map.call(items || [], String);
+      const r = typeof __feather_ui_pick === "function" ? __feather_ui_pick(list) : (list.length ? list[0] : null);
+      return Promise.resolve(r === undefined ? null : r);
+    }
+  };
 
-globalThis.formatters = {
-  register: function (spec) { __feather_ops.push({ op: "registerFormatter", spec: spec }); },
-  unregister: function () {}
-};
+  globalThis.status = {
+    set: function (id, text) {
+      __perm(__grant.has("ui.status"), "ui.status");
+      __ops.push({ op: "status", id: String(id || "status"), text: text === null || text === undefined ? "" : String(text) });
+    },
+    clear: function (id) {
+      __perm(__grant.has("ui.status"), "ui.status");
+      __ops.push({ op: "status", id: String(id || "status"), text: "" });
+    },
+    clearAll: function () {
+      __perm(__grant.has("ui.status"), "ui.status");
+      __ops.push({ op: "statusClearAll" });
+    }
+  };
 
-globalThis.storage = {
-  get: function (k) { return __feather_storage[k]; },
-  set: function (k, v) { __feather_storage[k] = v; __feather_ops.push({ op: "storageSet", key: String(k), value: v }); }
-};
+  globalThis.formatters = {
+    register: function (spec) { __ops.push({ op: "registerFormatter", spec: spec }); },
+    unregister: function () {}
+  };
 
-globalThis.console = {
-  log: function () { __feather_ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); },
-  info: function () { __feather_ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); },
-  warn: function () { __feather_ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); },
-  error: function () { __feather_ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); }
-};
+  globalThis.storage = {
+    get: function (k) { return __storage[k]; },
+    set: function (k, v) { __storage[k] = v; __ops.push({ op: "storageSet", key: String(k), value: v }); }
+  };
 
-globalThis.events = {
-  on: function (name, fn) { (__feather_events[name] = __feather_events[name] || []).push(fn); },
-  off: function (name, fn) {
-    const list = __feather_events[name] || [];
-    __feather_events[name] = list.filter(function (f) { return f !== fn; });
-  }
-};
+  globalThis.console = {
+    log: function () { __ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); },
+    info: function () { __ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); },
+    warn: function () { __ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); },
+    error: function () { __ops.push({ op: "log", msg: Array.prototype.map.call(arguments, String).join(" ") }); }
+  };
 
-globalThis.pos = function (line, col) {
-  let off = 0;
-  for (let i = 0; i < line && i < __snap.lines.length; i++) off += __snap.lines[i].length + (__snap.eol || "\n").length;
-  return off + (col || 0);
-};
-globalThis.lineOf = function (offset) {
-  let acc = 0;
-  const eol = (__snap.eol || "\n").length;
-  for (let i = 0; i < __snap.lines.length; i++) {
-    const next = acc + __snap.lines[i].length + eol;
-    if (offset < next) return i;
-    acc = next;
-  }
-  return Math.max(0, __snap.lines.length - 1);
-};
+  globalThis.events = {
+    on: function (name, fn) { (__events[name] = __events[name] || []).push(fn); },
+    off: function (name, fn) {
+      const list = __events[name] || [];
+      __events[name] = list.filter(function (f) { return f !== fn; });
+    }
+  };
+
+  globalThis.pos = function (line, col) {
+    let off = 0;
+    for (let i = 0; i < line && i < __snap.lines.length; i++) off += __snap.lines[i].length + (__snap.eol || "\n").length;
+    return off + (col || 0);
+  };
+  globalThis.lineOf = function (offset) {
+    let acc = 0;
+    const eol = (__snap.eol || "\n").length;
+    for (let i = 0; i < __snap.lines.length; i++) {
+      const next = acc + __snap.lines[i].length + eol;
+      if (offset < next) return i;
+      acc = next;
+    }
+    return Math.max(0, __snap.lines.length - 1);
+  };
+
+  // 唯一运行入口：属性不可写、不可配置，插件无法替换宿主的调用路径。
+  // 快照 / ops / 命令表 / 事件表均为闭包私有，@grant 权限检查因此不可绕过。
+  Object.defineProperty(globalThis, "__feather_run", {
+    value: function (mode, argJson, snapJson, payloadJson) {
+      if (mode === "collect") {
+        return JSON.stringify({ ops: __ops, error: __error, veto: __veto });
+      }
+      if (mode === "list") {
+        return JSON.stringify(Object.keys(__commands));
+      }
+      try { __snap = JSON.parse(snapJson); } catch (e) { __snap = {text:"",lines:[],sel:null,cursor:0,path:null,eol:"\r\n",encoding:"UTF-8",language:"plain",storage:{}}; }
+      __storage = __snap.storage || {};
+      __ops = [];
+      __error = null;
+      __veto = false;
+      try { __event = payloadJson ? JSON.parse(payloadJson) : null; } catch (e) { __event = null; }
+      try {
+        if (mode === "command") {
+          const id = JSON.parse(argJson);
+          const f = __commands[id];
+          if (typeof f !== "function") throw new Error("未找到命令: " + id);
+          f();
+        } else if (mode === "event") {
+          const name = JSON.parse(argJson);
+          const list = __events[name] || [];
+          for (const f of list) {
+            if (f(__event) === false) __veto = true;
+          }
+        }
+      } catch (e) {
+        __error = String((e && e.stack) || e);
+      }
+      return JSON.stringify({ ops: __ops, error: __error, veto: __veto });
+    },
+    writable: false,
+    configurable: false
+  });
+})();
 "#;
 
 #[cfg(test)]

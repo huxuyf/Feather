@@ -77,6 +77,12 @@ impl PluginManifest {
         if self.id.trim().is_empty() {
             return Some("缺少 @id".to_string());
         }
+        if !valid_plugin_id(&self.id) {
+            return Some(format!(
+                "非法 @id: {id}（只允许字母、数字、点、下划线、连字符）",
+                id = self.id
+            ));
+        }
         if !self.api_supported() {
             return Some(format!(
                 "需要 Feather API {}，当前为 {}",
@@ -86,6 +92,18 @@ impl PluginManifest {
         }
         None
     }
+}
+
+/// 插件 id 用于拼存储文件名（`plugin-data/<id>.json`）与安装目录
+/// （`plugins/<id>`），必须禁止路径分隔符，防止越出这两个目录。
+pub fn valid_plugin_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// 判断插件要求的版本是否不高于当前 API。
@@ -353,5 +371,25 @@ mod tests {
         assert!(api_supported("1.0.448"));
         assert!(!api_supported("2.0"));
         assert!(!api_supported("bad"));
+    }
+
+    #[test]
+    fn plugin_id_must_not_escape_directories() {
+        assert!(valid_plugin_id("sort-lines"));
+        assert!(valid_plugin_id("com.example.plugin_1"));
+        assert!(!valid_plugin_id(""));
+        assert!(!valid_plugin_id(".."));
+        assert!(!valid_plugin_id("."));
+        assert!(!valid_plugin_id("../evil"));
+        assert!(!valid_plugin_id("..\\evil"));
+        assert!(!valid_plugin_id("a/b"));
+        assert!(!valid_plugin_id("a\\b"));
+        assert!(!valid_plugin_id("a:b"));
+        assert!(!valid_plugin_id("中文"));
+        let dir = std::env::temp_dir().join("feather-manifest-test3");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_plugin(&dir, "// @id ../evil\n");
+        let m = parse_manifest(&path).unwrap();
+        assert!(m.problem().is_some());
     }
 }

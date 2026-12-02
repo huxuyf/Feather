@@ -129,6 +129,9 @@ pub struct FindState {
     pub current: usize,
     pub focus_replace: bool,
     pub error: Option<String>,
+    /// 匹配列表对应的缓冲代际：切换标签/撤销/自动重载后偏移会过期，
+    /// 替换前据此判断是否需要先刷新。
+    pub matches_generation: u64,
 }
 
 impl Default for FindState {
@@ -143,6 +146,7 @@ impl Default for FindState {
             current: 0,
             focus_replace: false,
             error: None,
+            matches_generation: 0,
         }
     }
 }

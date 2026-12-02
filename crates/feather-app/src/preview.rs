@@ -1110,6 +1110,12 @@ fn resolve_image(src: &str, base: Option<&Path>) -> Option<PathBuf> {
     let decoded = decoded.strip_prefix("file:///").unwrap_or(&decoded);
     let path = PathBuf::from(decoded);
     if path.is_absolute() {
+        // 拒绝 UNC / 设备路径（//server/share、\\server\share、\\?\...）：
+        // 预览不可信文档时不应向外部主机发起 SMB 认证（NTLM 凭据外泄面）。
+        let raw = path.as_os_str().to_string_lossy();
+        if raw.starts_with("\\\\") || raw.starts_with("//") {
+            return None;
+        }
         Some(path)
     } else {
         base.map(|dir| dir.join(path))
