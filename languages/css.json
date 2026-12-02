@@ -1,0 +1,19 @@
+{
+  "id": "css",
+  "name": "CSS",
+  "extensions": ["css", "scss", "less"],
+  "aliases": ["scss", "sass"],
+  "grammar": "css",
+  "kind": "code",
+  "line_comments": [],
+  "block_comment": ["/*", "*/"],
+  "strings": ["\"", "'"],
+  "numbers": true,
+  "keywords": [
+    "@media", "@import", "@font-face", "@keyframes", "@supports", "important", "inherit",
+    "initial", "unset", "none", "auto", "flex", "grid", "block", "inline", "absolute",
+    "relative", "fixed", "solid", "transparent"
+  ],
+  "constants": [],
+  "sample": ".card {\n  display: flex;\n  color: #333;\n}\n"
+}

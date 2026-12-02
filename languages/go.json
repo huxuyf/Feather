@@ -1,0 +1,18 @@
+{
+  "id": "go",
+  "name": "Go",
+  "extensions": ["go"],
+  "kind": "code",
+  "line_comments": ["//"],
+  "block_comment": ["/*", "*/"],
+  "strings": ["\"", "`"],
+  "numbers": true,
+  "keywords": [
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",
+    "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range",
+    "return", "select", "struct", "switch", "type", "var"
+  ],
+  "constants": ["true", "false", "nil", "iota"],
+  "type_keywords": ["bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr"],
+  "format": { "command": "gofmt", "args": [], "label": "gofmt" }
+}

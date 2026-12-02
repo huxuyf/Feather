@@ -1,0 +1,390 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use feather_core::{Document, SearchOptions, Selection};
+use feather_syntax::{HighlightSpan, LangSpec, Syntax};
+
+/// 软换行布局缓存：按行缓存折行后的字节区间。
+pub struct WrapCache {
+    pub generation: u64,
+    pub width: f32,
+    pub segments: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+impl WrapCache {
+    pub fn new(generation: u64, width: f32) -> Self {
+        Self {
+            generation,
+            width,
+            segments: HashMap::new(),
+        }
+    }
+}
+
+/// 一个标签页：文档 + 语法树 + 视图状态。
+pub struct Tab {
+    pub doc: Document,
+    pub syntax: Syntax,
+    pub sel: Selection,
+    pub scroll_y: f32,
+    pub scroll_x: f32,
+    pub highlights: Vec<HighlightSpan>,
+    pub hl_generation: u64,
+    pub hl_window: (usize, usize),
+    pub matches: Vec<(usize, usize)>,
+    pub readonly_reason: Option<String>,
+    pub external_conflict: bool,
+    pub last_click: Option<(std::time::Instant, usize, usize)>,
+    /// 当前代际的全文快照，供高亮/插件复用，避免每帧克隆。
+    pub text_cache: Option<(u64, String)>,
+    /// 插件装饰：字节区间 + 样式名。
+    pub decorations: Vec<(usize, usize, String)>,
+    /// 软换行视图：顶部行号与行内像素偏移。
+    pub wrap_top: usize,
+    pub wrap_off: f32,
+    pub wrap_cache: Option<WrapCache>,
+    /// 上次写入临时快照时的缓冲代际。
+    pub snap_generation: u64,
+    /// Markdown 标题折叠区间：`(起始行, 结束行)`，结束行不显示。
+    pub folds: Vec<(usize, usize)>,
+    /// 按缓冲代际缓存的全文统计。
+    pub stats: Option<(u64, feather_core::TextStats)>,
+    /// 按缓冲代际缓存的可折叠标题区间。
+    pub fold_cache: Option<(u64, Vec<(usize, usize)>)>,
+    /// 软换行下的内容总高度缓存：(缓冲代际, 宽度, 折叠数, 总高度)。
+    pub wrap_total: Option<(u64, f32, usize, f32)>,
+}
+
+impl Tab {
+    pub fn new(doc: Document, spec: Arc<LangSpec>) -> Self {
+        let mut syntax = Syntax::new(spec.clone());
+        if doc.buffer.len() <= 256 * 1024 {
+            let text = doc.text();
+            syntax.parse(&text);
+        }
+        let mut doc = doc;
+        doc.language = spec.id.clone();
+        Self {
+            doc,
+            syntax,
+            sel: Selection::default(),
+            scroll_y: 0.0,
+            scroll_x: 0.0,
+            highlights: Vec::new(),
+            hl_generation: 0,
+            hl_window: (usize::MAX, usize::MAX),
+            matches: Vec::new(),
+            readonly_reason: None,
+            external_conflict: false,
+            last_click: None,
+            text_cache: None,
+            decorations: Vec::new(),
+            wrap_top: 0,
+            wrap_off: 0.0,
+            wrap_cache: None,
+            snap_generation: 0,
+            folds: Vec::new(),
+            stats: None,
+            fold_cache: None,
+            wrap_total: None,
+        }
+    }
+
+    pub fn cursor_line(&self) -> usize {
+        self.doc.buffer.line_of_byte(self.sel.head)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    FindQuery,
+    FindReplace,
+    Palette,
+    Settings,
+}
+
+pub struct FindState {
+    pub active: bool,
+    pub replace_mode: bool,
+    pub query: String,
+    pub replacement: String,
+    pub options: SearchOptions,
+    pub matches: Vec<(usize, usize)>,
+    pub current: usize,
+    pub focus_replace: bool,
+    pub error: Option<String>,
+}
+
+impl Default for FindState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            replace_mode: false,
+            query: String::new(),
+            replacement: String::new(),
+            options: SearchOptions::default(),
+            matches: Vec::new(),
+            current: 0,
+            focus_replace: false,
+            error: None,
+        }
+    }
+}
+
+/// 命令面板中一个条目要做的事。
+#[derive(Clone)]
+pub enum PaletteAction {
+    /// 内置命令。
+    Command(u16),
+    /// 插件命令。
+    Plugin { plugin: String, command: String },
+    /// 跳转到指定行（1-based）。
+    GotoLine(usize),
+    /// 跳转到符号（字节偏移）。
+    Symbol { offset: usize },
+    /// 打开文件。
+    File(std::path::PathBuf),
+    /// 从模板新建。
+    Template(usize),
+    /// 插入代码片段。
+    Snippet(usize),
+    /// 卸载插件。
+    PluginUninstall(String),
+}
+
+#[derive(Clone)]
+pub struct CommandItem {
+    pub label: String,
+    pub action: PaletteAction,
+}
+
+/// 命令面板的工作模式，由输入前缀决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaletteMode {
+    /// 默认：命令 + 最近文件。
+    #[default]
+    Commands,
+    /// `>`：仅命令。
+    OnlyCommands,
+    /// `@`：当前文件符号。
+    Symbols,
+    /// `:`：跳转到行。
+    Lines,
+    /// 外部调用（ui.pick / 模板 / 片段等）的纯列表选择。
+    Picker,
+}
+
+pub struct PaletteState {
+    pub active: bool,
+    pub query: String,
+    pub items: Vec<CommandItem>,
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+    pub mode: PaletteMode,
+    /// 面板顶部提示（Picker 模式使用）。
+    pub title: Option<String>,
+}
+
+impl Default for PaletteState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            query: String::new(),
+            items: Vec::new(),
+            filtered: Vec::new(),
+            selected: 0,
+            mode: PaletteMode::Commands,
+            title: None,
+        }
+    }
+}
+
+/// 新建模板 / 代码片段：`templates/` 与 `snippets/` 下的 JSON 数据。
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct TemplateEntry {
+    pub name: String,
+    pub language: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct TemplatePack {
+    pub templates: Vec<TemplateEntry>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct SnippetEntry {
+    pub name: String,
+    pub language: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct SnippetPack {
+    pub snippets: Vec<SnippetEntry>,
+}
+
+/// 图形化设置界面的条目标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingId {
+    Theme,
+    FontFamily,
+    FontSize,
+    LineHeight,
+    TabWidth,
+    UseSpaces,
+    WordWrap,
+    LineNumbers,
+    HighlightCurrent,
+    AutoIndent,
+    FocusMode,
+    TypewriterMode,
+    CloseTabClick,
+    RestoreSession,
+    FormatOnSave,
+    PreviewZoom,
+    Ligatures,
+    PluginEnabled,
+    PluginInstall,
+    PluginUpdate,
+    PluginUninstall,
+    PluginOpenDir,
+    LanguageDir,
+    ResetKeybindings,
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingControl {
+    /// 开关。
+    Toggle { on: bool },
+    /// 少量选项并排（如主题），点击直接选中。
+    Choice { options: Vec<(&'static str, bool)> },
+    /// 数值步进器：减 / 值 / 加。
+    Stepper { value: String },
+    /// 当前值 + 下拉箭头，点击循环切换（如字体）。
+    Select { value: String },
+    /// 数值滑块，附带一个数值胶囊。
+    Slider {
+        text: String,
+        value: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+    },
+    /// 文字按钮（如打开目录、恢复默认）。
+    Action { text: String },
+    /// 快捷键绑定；点击进入捕获状态。
+    Shortcut {
+        key: String,
+        plugin: Option<(String, String)>,
+        value: String,
+    },
+    /// 单个已安装插件的启用开关。
+    Plugin { id: String, on: bool },
+    /// 文件关联：格式 id + 开关 + 图标文件名。
+    Assoc {
+        id: String,
+        enabled: bool,
+        icon: String,
+    },
+    /// 仅展示说明，没有右侧控件（如加载失败、空列表）。
+    Note,
+}
+
+/// 设置页中的一行：标题、可选说明，右侧控件。
+#[derive(Debug, Clone)]
+pub struct SettingRow {
+    pub label: String,
+    pub description: Option<String>,
+    /// 普通设置项对应的设置键；快捷键行没有。
+    pub id: Option<SettingId>,
+    pub control: SettingControl,
+}
+
+/// 一组设置：标题 + 一张卡片（行之间由细分隔线相连）。
+#[derive(Debug, Clone)]
+pub struct SettingsGroup {
+    pub title: String,
+    pub rows: Vec<SettingRow>,
+}
+
+/// 设置界面左侧导航的分页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    General,
+    Appearance,
+    Editor,
+    Files,
+    Plugins,
+    Associations,
+    Shortcuts,
+}
+
+impl SettingsPage {
+    /// 侧栏分组：组与组之间留出间距，而不是用标题分隔。
+    pub const SIDEBAR_GROUPS: &'static [&'static [SettingsPage]] = &[
+        &[SettingsPage::General, SettingsPage::Appearance],
+        &[
+            SettingsPage::Editor,
+            SettingsPage::Files,
+            SettingsPage::Plugins,
+        ],
+        &[SettingsPage::Associations],
+        &[SettingsPage::Shortcuts],
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsPage::General => "通用",
+            SettingsPage::Appearance => "外观",
+            SettingsPage::Editor => "编辑器",
+            SettingsPage::Files => "文件与预览",
+            SettingsPage::Plugins => "插件",
+            SettingsPage::Associations => "文件关联",
+            SettingsPage::Shortcuts => "快捷键",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureTarget {
+    Builtin(String),
+    Plugin(String, String),
+}
+
+pub struct SettingsState {
+    pub active: bool,
+    pub page: SettingsPage,
+    pub groups: Vec<SettingsGroup>,
+    /// 当前页所有行（跨组连续编号）的选中下标。
+    pub selected: usize,
+    pub scroll: f32,
+    pub capturing: Option<CaptureTarget>,
+    /// 正在拖动滑块的行的下标。
+    pub drag_slider: Option<usize>,
+    /// 字体下拉列表是否展开。
+    pub dropdown_open: bool,
+    /// 字体下拉列表的滚动偏移。
+    pub dropdown_scroll: f32,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            page: SettingsPage::General,
+            groups: Vec::new(),
+            selected: 0,
+            scroll: 0.0,
+            capturing: None,
+            drag_slider: None,
+            dropdown_open: false,
+            dropdown_scroll: 0.0,
+        }
+    }
+}

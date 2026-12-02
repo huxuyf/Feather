@@ -1,0 +1,11 @@
+{
+  "id": "yaml",
+  "name": "YAML",
+  "extensions": ["yaml", "yml"],
+  "kind": "code",
+  "line_comments": ["#"],
+  "strings": ["\"", "'"],
+  "numbers": true,
+  "keywords": [],
+  "constants": ["true", "false", "null", "yes", "no", "on", "off"]
+}

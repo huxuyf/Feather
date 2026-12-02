@@ -1,0 +1,41 @@
+{
+  "id": "powershell",
+  "name": "PowerShell",
+  "extensions": ["ps1", "psm1", "psd1"],
+  "aliases": ["pwsh", "powershell"],
+  "sample": "# 列出当前目录下的文件\nparam([string]$Path = \".\")\nGet-ChildItem -Path $Path | Where-Object { $_.Length -gt 0 }\n",
+  "kind": "code",
+  "line_comments": ["#"],
+  "block_comment": ["<#", "#>"],
+  "strings": ["\"", "'"],
+  "numbers": true,
+  "ignore_case": true,
+  "keywords": [
+    "begin", "break", "catch", "class", "configuration", "continue", "data", "default", "do",
+    "dynamicparam", "else", "elseif", "end", "enum", "exit", "filter", "finally", "for",
+    "foreach", "from", "function", "hidden", "if", "in", "inlinescript", "parallel", "param",
+    "process", "return", "sequence", "static", "switch", "throw", "trap", "try", "until",
+    "using", "var", "while", "workflow",
+    "and", "or", "not", "xor", "band", "bor", "bxor", "shl", "shr",
+    "eq", "ne", "gt", "ge", "lt", "le", "like", "notlike", "match", "notmatch",
+    "contains", "notcontains", "notin", "replace", "split", "join", "is", "isnot", "as"
+  ],
+  "constants": ["$true", "$false", "$null", "$_", "$psitem", "$args", "$input", "$this", "$error", "$host", "$pwd"],
+  "type_keywords": [
+    "array", "bool", "byte", "char", "datetime", "decimal", "double", "float", "guid",
+    "hashtable", "int", "int16", "int32", "int64", "long", "object", "psobject",
+    "pscustomobject", "regex", "scriptblock", "single", "string", "timespan", "uri",
+    "version", "void", "xml", "securestring", "pscredential", "switchparameter"
+  ],
+  "rules": [
+    { "pattern": "\\b[A-Z][a-z]+-[A-Z][A-Za-z0-9]+\\b", "style": "function" },
+    { "pattern": "\\$(true|false|null)\\b", "style": "constant" },
+    { "pattern": "\\$(_|psitem|args|input|this|error|host|pwd)\\b", "style": "constant" },
+    { "pattern": "\\$\\{?[A-Za-z_][A-Za-z0-9_:]*\\}?", "style": "property" },
+    { "pattern": "\\.[A-Za-z_][A-Za-z0-9_]*", "style": "property" },
+    { "pattern": "-[A-Za-z][A-Za-z0-9]*\\b", "style": "attribute" },
+    { "pattern": "\\[[A-Za-z_][A-Za-z0-9_.]*", "style": "type" },
+    { "pattern": "\\|", "style": "operator" }
+  ],
+  "format": { "command": "pwsh", "args": ["-NoProfile", "-Command", "Invoke-Formatter -ScriptDefinition ([Console]::In.ReadToEnd())"], "label": "PSScriptAnalyzer" }
+}

@@ -1,0 +1,14 @@
+{
+  "id": "json",
+  "name": "JSON",
+  "extensions": ["json", "jsonc"],
+  "aliases": ["json5", "geojson"],
+  "grammar": "json",
+  "kind": "code",
+  "line_comments": ["//"],
+  "block_comment": ["/*", "*/"],
+  "strings": ["\""],
+  "numbers": true,
+  "keywords": [],
+  "constants": ["true", "false", "null"]
+}

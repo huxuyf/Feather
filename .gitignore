@@ -1,0 +1,17 @@
+# Rust 构建目录
+/target/
+
+# 本地打包输出（CI 构建产物见 Actions → Artifacts）
+/dist/
+
+# IDE 生成的预览插件包 / 截图草稿
+/.trae-html-share-packages/
+/.screenshots/
+
+# 程序运行时在 exe 同级生成的数据（见 README「数据目录」）
+/settings.jsonc
+/session.json
+/recent_commands.json
+/bench.json
+/crash/
+/plugin-data/

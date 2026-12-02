@@ -1,0 +1,16 @@
+{
+  "id": "log",
+  "name": "Log",
+  "extensions": ["log", "out", "err"],
+  "aliases": ["logs"],
+  "kind": "regex",
+  "sample": "2024-01-01 10:00:00 INFO  build success\n2024-01-01 10:00:01 WARN  retry 2/3\n2024-01-01 10:00:02 ERROR connection failed\n",
+  "ignore_case": true,
+  "rules": [
+    { "pattern": "\\b(ERROR|EXCEPTION|FAILED|FAIL|FATAL|CRASH|PANIC)\\b", "style": "keyword" },
+    { "pattern": "\\b(WARN|WARNING|RETRY|DEPRECATED)\\b", "style": "number" },
+    { "pattern": "\\b(SUCCESS|SUCCEEDED|OK|DONE|PASSED)\\b", "style": "constant" },
+    { "pattern": "\\b\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}\\b", "style": "comment" },
+    { "pattern": "\\b\\d+(\\.\\d+)?(ms|s|MB|KB|GB)?\\b", "style": "number" }
+  ]
+}

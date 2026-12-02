@@ -1,0 +1,11 @@
+{
+  "id": "xml",
+  "name": "XML",
+  "extensions": ["xml", "plist", "resx", "csproj", "svg", "xaml"],
+  "kind": "markup",
+  "block_comment": ["<!--", "-->"],
+  "strings": ["\"", "'"],
+  "numbers": false,
+  "keywords": ["DOCTYPE", "doctype"],
+  "constants": []
+}

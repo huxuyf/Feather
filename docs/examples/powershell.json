@@ -1,0 +1,42 @@
+{
+  "id": "powershell",
+  "name": "PowerShell",
+  "extensions": ["ps1", "psm1", "psd1"],
+  "aliases": ["pwsh", "powershell"],
+  "kind": "code",
+  "sample": "# 列出当前目录下的文件\nparam([string]$Path = \".\")\nGet-ChildItem -Path $Path | Where-Object { $_.Length -gt 0 }\n",
+  "settings": { "tab_width": 4, "use_spaces": true, "auto_indent": true },
+  "line_comments": ["#"],
+  "block_comment": ["<#", "#>"],
+  "strings": ["\"", "'"],
+  "numbers": true,
+  "ignore_case": true,
+  "keywords": [
+    "begin", "break", "catch", "class", "configuration", "continue", "data", "default", "do",
+    "dynamicparam", "else", "elseif", "end", "enum", "exit", "filter", "finally", "for",
+    "foreach", "from", "function", "hidden", "if", "in", "inlinescript", "parallel", "param",
+    "process", "return", "sequence", "static", "switch", "throw", "trap", "try", "until",
+    "using", "var", "while", "workflow"
+  ],
+  "constants": ["$true", "$false", "$null"],
+  "type_keywords": [
+    "array", "bool", "byte", "char", "datetime", "decimal", "double", "float", "guid",
+    "hashtable", "int", "int16", "int32", "int64", "long", "object", "psobject",
+    "pscustomobject", "regex", "scriptblock", "single", "string", "timespan", "uri",
+    "version", "void", "xml"
+  ],
+  "format": {
+    "command": "pwsh",
+    "args": [
+      "-NoProfile",
+      "-Command",
+      "Invoke-Formatter -ScriptDefinition ([Console]::In.ReadToEnd())"
+    ],
+    "label": "PSScriptAnalyzer"
+  },
+  "association": {
+    "label": "PowerShell",
+    "icon": "powershell.ico",
+    "default_open": false
+  }
+}

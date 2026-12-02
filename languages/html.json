@@ -1,0 +1,14 @@
+{
+  "id": "html",
+  "name": "HTML",
+  "extensions": ["html", "htm", "xhtml", "vue", "svelte"],
+  "aliases": ["html5"],
+  "grammar": "html",
+  "kind": "markup",
+  "block_comment": ["<!--", "-->"],
+  "strings": ["\"", "'"],
+  "numbers": false,
+  "keywords": [],
+  "constants": [],
+  "sample": "<div class=\"card\">\n  <h1>Hello</h1>\n</div>\n"
+}

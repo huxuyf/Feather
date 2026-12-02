@@ -1,0 +1,2091 @@
+use std::time::Instant;
+
+use feather_render::renderer::rect;
+use feather_render::Theme;
+use feather_syntax::Style;
+
+use crate::app::{inside, App, PaintRow, SettingsGeom, SettingsRowGeom};
+use crate::types::{CaptureTarget, Focus, SettingControl, SettingRow, SettingsPage};
+
+// 设置界面固定采用浅色，与 fly-island 设置窗口的视觉语言保持一致。
+const SETTINGS_WINDOW: u32 = 0xFFF3F3F6;
+const SETTINGS_SIDEBAR: u32 = 0xFFE8E8ED;
+const SETTINGS_TEXT: u32 = 0xFF1A1A20;
+/// 文本次级色：rgba(24, 24, 32, 0.72)。
+const SETTINGS_TEXT_MUTED: u32 = 0xB8181820;
+/// 文本弱化色：rgba(24, 24, 32, 0.52)。
+const SETTINGS_TEXT_SUBTLE: u32 = 0x85181820;
+/// 卡片底色：rgba(24, 24, 32, 0.04)。
+const SETTINGS_CARD: u32 = 0x0A181820;
+/// 边框与细分隔线：rgba(24, 24, 32, 0.06)。
+const SETTINGS_BORDER: u32 = 0x0F181820;
+const SETTINGS_HOVER: u32 = 0x0F181820;
+const SETTINGS_ACCENT: u32 = 0xFF0071B8;
+/// 侧栏当前项：rgba(116, 214, 255, 0.14)。
+const SETTINGS_ACCENT_TINT: u32 = 0x2474D6FF;
+/// 开关 / 滑轨的未选中底色：rgba(24, 24, 32, 0.16)。
+const SETTINGS_SWITCH_OFF: u32 = 0x29181820;
+/// 控件描边：rgba(24, 24, 32, 0.12)。
+const SETTINGS_CONTROL_BORDER: u32 = 0x1F181820;
+/// 控件底色：rgba(24, 24, 32, 0.06)。
+const SETTINGS_CONTROL_BG: u32 = 0x0F181820;
+const SETTINGS_THUMB_SHADOW: u32 = 0x1F000000;
+/// 危险操作文字（卸载）：#C7354B。
+const SETTINGS_DANGER: u32 = 0xFFC7354B;
+
+fn style_color(theme: &Theme, style: Style) -> u32 {
+    match style {
+        Style::Plain => theme.fg,
+        Style::Keyword => theme.keyword,
+        Style::StringLit => theme.string,
+        Style::Comment => theme.comment,
+        Style::Number => theme.number,
+        Style::Type => theme.type_color,
+        Style::Function => theme.function,
+        Style::Property => theme.property,
+        Style::Constant => theme.constant,
+        Style::Tag => theme.tag,
+        Style::Attribute => theme.attribute,
+        Style::Operator => theme.operator,
+        Style::Heading => theme.heading,
+        Style::Link => theme.link,
+        Style::Emphasis => theme.emphasis,
+        Style::CodeBlock => theme.code,
+        Style::Escape => theme.escape,
+    }
+}
+
+fn utf16_prefix(text: &str, units: u32) -> String {
+    let mut out = String::new();
+    let mut used = 0u32;
+    for ch in text.chars() {
+        if used >= units {
+            break;
+        }
+        out.push(ch);
+        used += ch.len_utf16() as u32;
+    }
+    out
+}
+
+fn display_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+impl App {
+    pub fn paint(&mut self) {
+        self.poll_plugins();
+        let (w, h) = self.renderer.size();
+        let theme = self.theme.clone();
+        self.renderer.begin(theme.bg);
+        self.paint_tabs(&theme, w as f32);
+        self.paint_editor(&theme, w as f32, h as f32);
+        self.paint_find_bar(&theme);
+        self.paint_status(&theme, w as f32, h as f32);
+        self.paint_palette(&theme, w as f32, h as f32);
+        let _ = self.renderer.end();
+
+        if self.first_paint.is_none() {
+            self.first_paint = Some(Instant::now());
+            if self.bench {
+                let ms = self.start_time.elapsed().as_secs_f64() * 1000.0;
+                let json = format!(
+                    "{{\"scenario\":\"cold_empty\",\"startup_ms\":{:.1},\"first_paint_ms\":{:.1}}}",
+                    ms, ms
+                );
+                let path = self.exe_dir.join("bench.json");
+                let _ = std::fs::write(&path, &json);
+                println!("{json}");
+                std::process::exit(0);
+            }
+        }
+    }
+
+    fn paint_tabs(&mut self, theme: &Theme, w: f32) {
+        let h = self.tab_bar_height();
+        let _ = self.renderer.fill_rect(rect(0.0, 0.0, w, h), theme.tab_bar_bg);
+        let metrics = self.tab_layout();
+        let labels: Vec<(String, bool)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let name = tab.doc.display_name();
+                let label = if tab.doc.is_dirty() {
+                    format!("{name} ●")
+                } else {
+                    name
+                };
+                (label, i == self.active)
+            })
+            .collect();
+        let font = 12.5 * self.scale;
+        let pad = 12.0 * self.scale;
+        for (i, (left, right, active)) in metrics.iter().enumerate() {
+            let label = labels.get(i).map(|(l, _)| l.clone()).unwrap_or_default();
+            let bg = if *active {
+                theme.tab_active_bg
+            } else {
+                theme.tab_bg
+            };
+            let _ = self.renderer.fill_rect(rect(*left, 0.0, *right, h), bg);
+            let color = if *active {
+                theme.tab_active_fg
+            } else {
+                theme.tab_fg
+            };
+            let ty = (h - font * 1.3) * 0.5;
+            let _ = self.renderer.draw_text(
+                &label,
+                left + pad,
+                ty,
+                font,
+                Some("Segoe UI"),
+                false,
+                color,
+                &[],
+                (right - left - pad * 2.0).max(10.0),
+            );
+            // 关闭按钮
+            let cx = right - 14.0 * self.scale;
+            let _ = self.renderer.draw_text(
+                "×",
+                cx,
+                ty,
+                13.0 * self.scale,
+                Some("Segoe UI"),
+                false,
+                theme.dim,
+                &[],
+                20.0,
+            );
+            if *active {
+                let _ = self.renderer.fill_rect(
+                    rect(*left, h - 2.0 * self.scale, *right, h),
+                    theme.accent,
+                );
+            }
+            let _ = self.renderer.fill_rect(rect(*right - 1.0, 4.0, *right, h - 4.0), theme.border);
+        }
+        if let Some((x0, x1)) = self.plus_button_pos() {
+            let ty = (h - 14.0 * self.scale) * 0.5;
+            let _ = self.renderer.draw_text(
+                "+",
+                x0 + 8.0 * self.scale,
+                ty,
+                15.0 * self.scale,
+                Some("Segoe UI"),
+                false,
+                theme.dim,
+                &[],
+                24.0,
+            );
+            let _ = x1;
+        }
+        let _ = self
+            .renderer
+            .fill_rect(rect(0.0, h - 1.0, w, h), theme.border);
+    }
+
+    fn paint_editor(&mut self, theme: &Theme, _w: f32, h: f32) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let active = self.active;
+        let layout = self.editor_layout();
+        let font = self.font_px();
+        let line_h = self.line_height();
+        let pad = self.edge_padding();
+        let family = self.settings.font.family.clone();
+        let show_ln = self.settings.editor.show_line_numbers;
+        let hl_current = self.settings.editor.highlight_current_line;
+        let focus_editor = self.focus == Focus::Editor;
+        let caret_on = self.caret_on;
+        let word_wrap = self.settings.editor.word_wrap;
+        let current_match = self.find.current;
+        let width = (layout.editor_right - layout.text_left - pad).max(40.0);
+
+        let markdown = self.tabs[active].doc.language == "markdown";
+        let folds = self.tabs[active].folds.clone();
+        let fold_ranges = if markdown && self.tabs[active].doc.buffer.len() <= 2 * 1024 * 1024 {
+            self.fold_ranges()
+        } else {
+            Vec::new()
+        };
+        self.bubble_hits.clear();
+        self.fold_hits.clear();
+
+        let rows: Vec<PaintRow> = self.build_paint_rows(width);
+        let caret_info = if word_wrap && focus_editor {
+            Some(self.caret_visual(active, width))
+        } else {
+            None
+        };
+
+        // 更新可见区高亮缓存
+        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+            let len = self.tabs[active].doc.buffer.len();
+            if len <= 8 * 1024 * 1024 {
+                let start = self.tabs[active].doc.buffer.line_start(first.line);
+                let end = self.tabs[active].doc.buffer.line_end(last.line);
+                let generation = self.tabs[active].doc.buffer.generation();
+                let need = {
+                    let tab = &self.tabs[active];
+                    tab.hl_window != (start, end) || tab.hl_generation != generation
+                };
+                if need {
+                    {
+                        let tab = &mut self.tabs[active];
+                        if tab.text_cache.as_ref().map(|(g, _)| *g) != Some(generation) {
+                            let text = tab.doc.text();
+                            tab.text_cache = Some((generation, text));
+                        }
+                    }
+                    let spans = {
+                        let tab = &self.tabs[active];
+                        let text = tab
+                            .text_cache
+                            .as_ref()
+                            .map(|(_, t)| t.as_str())
+                            .unwrap_or("");
+                        tab.syntax.spans(text, start, end)
+                    };
+                    let tab = &mut self.tabs[active];
+                    tab.highlights = spans;
+                    tab.hl_window = (start, end);
+                    tab.hl_generation = generation;
+                }
+            }
+        }
+
+        // 背景与行号槽
+        let _ = self.renderer.fill_rect(
+            rect(
+                layout.editor_left,
+                layout.editor_top,
+                layout.editor_right,
+                layout.editor_bottom,
+            ),
+            theme.bg,
+        );
+        if show_ln {
+            let _ = self.renderer.fill_rect(
+                rect(
+                    layout.gutter_left,
+                    layout.editor_top,
+                    layout.gutter_w,
+                    layout.editor_bottom,
+                ),
+                theme.gutter_bg,
+            );
+        }
+
+        let tab = &self.tabs[active];
+        let sel_range = tab.sel.range();
+        let cursor_head = tab.sel.head;
+        let cursor_line = tab.cursor_line();
+        let scroll_x = if word_wrap { 0.0 } else { tab.scroll_x };
+        let text_x_base = layout.text_left - scroll_x;
+
+        self.renderer.push_clip(rect(
+            layout.gutter_left,
+            layout.editor_top,
+            layout.editor_right,
+            layout.editor_bottom,
+        ));
+
+        for row in &rows {
+            let line = row.line;
+            let line_start = tab.doc.buffer.line_start(line);
+            let content_end = tab.doc.buffer.line_content_end(line);
+            let row_text = tab.doc.buffer.byte_slice(row.start, row.end);
+            let base_u = tab
+                .doc
+                .buffer
+                .utf16_col(line, row.start.saturating_sub(line_start));
+            let to_u = |byte: usize| -> u32 {
+                tab.doc
+                    .buffer
+                    .utf16_col(line, byte.saturating_sub(line_start))
+                    .saturating_sub(base_u)
+            };
+            let y = row.y;
+
+            if hl_current && line == cursor_line {
+                let _ = self.renderer.fill_rect(
+                    rect(layout.editor_left, y, layout.editor_right, y + line_h),
+                    theme.current_line,
+                );
+            }
+
+            // 查找命中
+            if !tab.matches.is_empty() && row.end > row.start {
+                let first = tab.matches.partition_point(|m| m.1 <= row.start);
+                for (i, (ms, me)) in tab.matches.iter().enumerate().skip(first) {
+                    if *ms >= row.end {
+                        break;
+                    }
+                    let s = (*ms).max(row.start);
+                    let e = (*me).min(row.end).min(content_end).max(s);
+                    if e <= s {
+                        continue;
+                    }
+                    let su = to_u(s);
+                    let eu = to_u(e);
+                    let x0 = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, su), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    let x1 = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, eu), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    let is_current = i == current_match && self.find.active;
+                    let color = if is_current { theme.match_active } else { theme.match_bg };
+                    if x1 > x0 {
+                        let _ = self
+                            .renderer
+                            .fill_rect(rect(x0, y + 1.0, x1, y + line_h - 1.0), color);
+                    }
+                }
+            }
+
+            // 选区
+            if sel_range.0 != sel_range.1
+                && sel_range.1 > row.start
+                && sel_range.0 < row.end.max(row.start + 1)
+            {
+                let s = sel_range.0.max(row.start);
+                let e = sel_range.1.min(row.end).min(content_end).max(s);
+                if e > s {
+                    let su = to_u(s);
+                    let eu = to_u(e);
+                    let x0 = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, su), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    let mut x1 = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, eu), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    if sel_range.1 > row.end
+                        && row.end >= content_end
+                        && !word_wrap
+                    {
+                        x1 += self.gutter_char_w;
+                    }
+                    if x1 > x0 {
+                        let _ = self
+                            .renderer
+                            .fill_rect(rect(x0, y, x1, y + line_h), theme.selection);
+                    }
+                }
+            }
+
+            // 行号（软换行时只画在第一行）
+            if show_ln && row.first {
+                let num = (line + 1).to_string();
+                let nw = self
+                    .renderer
+                    .measure_text(&num, font * 0.85, Some(&family), false)
+                    .unwrap_or(0.0);
+                let color = if line == cursor_line {
+                    theme.gutter_active
+                } else {
+                    theme.gutter_fg
+                };
+                let _ = self.renderer.draw_text(
+                    &num,
+                    layout.gutter_w - nw - pad * 0.8,
+                    y + line_h * 0.08,
+                    font * 0.85,
+                    Some(&family),
+                    false,
+                    color,
+                    &[],
+                    1000.0,
+                );
+            }
+
+            // 标题折叠三角（仅 Markdown，画在行号槽左侧）。
+            if markdown && row.first {
+                if let Some((_, _end)) = fold_ranges.iter().find(|(start, _)| *start == line) {
+                    let folded = folds.iter().any(|(start, _)| *start == line);
+                    let size = 9.0 * self.scale;
+                    let x = layout.gutter_left + 3.0 * self.scale;
+                    let cy = y + line_h * 0.5;
+                    let color = if line == cursor_line {
+                        theme.gutter_active
+                    } else {
+                        theme.gutter_fg
+                    };
+                    if folded {
+                        let _ = self.renderer.draw_line_seg(
+                            x,
+                            cy - size * 0.5,
+                            x + size * 0.7,
+                            cy,
+                            color,
+                            1.4 * self.scale,
+                        );
+                        let _ = self.renderer.draw_line_seg(
+                            x + size * 0.7,
+                            cy,
+                            x,
+                            cy + size * 0.5,
+                            color,
+                            1.4 * self.scale,
+                        );
+                    } else {
+                        let _ = self.renderer.draw_line_seg(
+                            x,
+                            cy - size * 0.45,
+                            x + size * 0.7,
+                            cy + size * 0.25,
+                            color,
+                            1.4 * self.scale,
+                        );
+                        let _ = self.renderer.draw_line_seg(
+                            x + size * 0.7,
+                            cy + size * 0.25,
+                            x,
+                            cy + size * 0.9,
+                            color,
+                            1.4 * self.scale,
+                        );
+                    }
+                    self.fold_hits.push((
+                        (
+                            x - 3.0 * self.scale,
+                            y,
+                            x + size + 5.0 * self.scale,
+                            y + line_h,
+                        ),
+                        line,
+                    ));
+                }
+            }
+
+            // 语法着色文本
+            let mut spans = Vec::new();
+            for span in tab.highlights.iter() {
+                if span.end as usize <= row.start {
+                    continue;
+                }
+                if span.start as usize >= row.end {
+                    break;
+                }
+                let s = (span.start as usize).max(row.start);
+                let e = (span.end as usize).min(row.end);
+                if e <= s {
+                    continue;
+                }
+                let su = to_u(s);
+                let eu = to_u(e);
+                if eu > su {
+                    spans.push(feather_render::TextSpan {
+                        start: su,
+                        len: eu - su,
+                        color: style_color(theme, span.style),
+                    });
+                }
+            }
+            let _ = self.renderer.draw_text(
+                &row_text,
+                text_x_base,
+                y,
+                font,
+                Some(&family),
+                false,
+                theme.fg,
+                &spans,
+                layout.editor_right - text_x_base + 2000.0,
+            );
+
+            // 插件装饰
+            for (ds, de, dstyle) in tab.decorations.iter() {
+                if *de <= row.start || *ds >= row.end {
+                    continue;
+                }
+                let s = (*ds).max(row.start);
+                let e = (*de).min(row.end).min(content_end).max(s);
+                if e <= s {
+                    continue;
+                }
+                let su = to_u(s);
+                let eu = to_u(e);
+                let x0 = text_x_base
+                    + self
+                        .renderer
+                        .measure_text(&utf16_prefix(&row_text, su), font, Some(&family), false)
+                        .unwrap_or(0.0);
+                let x1 = text_x_base
+                    + self
+                        .renderer
+                        .measure_text(&utf16_prefix(&row_text, eu), font, Some(&family), false)
+                        .unwrap_or(0.0);
+                if x1 > x0 {
+                    let color = match dstyle.as_str() {
+                        "error" => 0xFFFF6B6B,
+                        "warn" => 0xFFFFC857,
+                        "highlight" => 0x55FFD166,
+                        _ => theme.accent,
+                    };
+                    if dstyle == "highlight" {
+                        let _ = self
+                            .renderer
+                            .fill_rect(rect(x0, y + 1.0, x1, y + line_h - 1.0), color);
+                    } else {
+                        let _ = self.renderer.draw_line_seg(
+                            x0,
+                            y + line_h - 2.0 * self.scale,
+                            x1,
+                            y + line_h - 2.0 * self.scale,
+                            color,
+                            1.5 * self.scale,
+                        );
+                    }
+                }
+            }
+
+            // 光标
+            if focus_editor && caret_on && tab.sel.is_empty() && line == cursor_line {
+                let x = match &caret_info {
+                    Some((cl, cr, cx)) => {
+                        if *cl == line && *cr == row.row_index {
+                            Some(text_x_base + *cx)
+                        } else {
+                            None
+                        }
+                    }
+                    None => {
+                        let col = cursor_head
+                            .saturating_sub(line_start)
+                            .min(content_end.saturating_sub(line_start));
+                        let cu = tab.doc.buffer.utf16_col(line, col);
+                        Some(
+                            text_x_base
+                                + self
+                                    .renderer
+                                    .measure_text(
+                                        &utf16_prefix(&row_text, cu),
+                                        font,
+                                        Some(&family),
+                                        false,
+                                    )
+                                    .unwrap_or(0.0),
+                        )
+                    }
+                };
+                if let Some(x) = x {
+                    let _ = self.renderer.draw_line_seg(
+                        x,
+                        y + 2.0 * self.scale,
+                        x,
+                        y + line_h - 2.0 * self.scale,
+                        theme.caret,
+                        1.2 * self.scale,
+                    );
+                }
+            }
+        }
+
+        // 专注模式：淡化当前段落以外的行。
+        if self.settings.editor.focus_mode && markdown && focus_editor {
+            let (pstart, pend) = self.paragraph_lines(active);
+            let overlay = (theme.bg & 0x00FF_FFFF) | 0xC800_0000;
+            for row in &rows {
+                if row.line < pstart || row.line > pend {
+                    let _ = self.renderer.fill_rect(
+                        rect(layout.editor_left, row.y, layout.editor_right, row.y + line_h),
+                        overlay,
+                    );
+                }
+            }
+        }
+
+        // 选区浮动工具条：Markdown 文件选中文字后出现在选区上方。
+        if markdown && focus_editor && !self.mouse_down && sel_range.0 != sel_range.1 {
+            if let Some(anchor) = rows
+                .iter()
+                .find(|row| row.end >= sel_range.0)
+                .or_else(|| rows.first())
+            {
+                let buttons: [(u16, &str); 8] = [
+                    (crate::app::CMD_FMT_BOLD, "B"),
+                    (crate::app::CMD_FMT_ITALIC, "I"),
+                    (crate::app::CMD_FMT_STRIKE, "S"),
+                    (crate::app::CMD_FMT_CODE, "<>"),
+                    (crate::app::CMD_FMT_H1, "H1"),
+                    (crate::app::CMD_FMT_H2, "H2"),
+                    (crate::app::CMD_FMT_BULLET, "•"),
+                    (crate::app::CMD_FMT_TASK, "☐"),
+                ];
+                let btn_w = 26.0 * self.scale;
+                let gap = 2.0 * self.scale;
+                let inner_pad = 5.0 * self.scale;
+                let bubble_h = 26.0 * self.scale;
+                let count = buttons.len() as f32;
+                let bubble_w = btn_w * count + gap * (count - 1.0) + inner_pad * 2.0;
+                let mut x0 = layout.text_left;
+                if x0 + bubble_w > layout.editor_right - 8.0 * self.scale {
+                    x0 = (layout.editor_right - bubble_w - 8.0 * self.scale)
+                        .max(layout.gutter_w + 4.0);
+                }
+                let mut y0 = anchor.y - bubble_h - 6.0 * self.scale;
+                if y0 < layout.editor_top + 2.0 * self.scale {
+                    y0 = anchor.y + line_h + 6.0 * self.scale;
+                }
+                let _ = self.renderer.fill_round_rect(
+                    rect(x0, y0, x0 + bubble_w, y0 + bubble_h),
+                    7.0 * self.scale,
+                    theme.menu_bg,
+                );
+                let _ = self.renderer.draw_round_rect(
+                    rect(x0, y0, x0 + bubble_w, y0 + bubble_h),
+                    7.0 * self.scale,
+                    theme.border,
+                    1.0,
+                );
+                let btn_font = 11.5 * self.scale;
+                for (index, (cmd, label)) in buttons.iter().enumerate() {
+                    let bx = x0 + inner_pad + index as f32 * (btn_w + gap);
+                    let hit = (
+                        bx,
+                        y0 + 2.0 * self.scale,
+                        bx + btn_w,
+                        y0 + bubble_h - 2.0 * self.scale,
+                    );
+                    if inside(self.mouse_x, self.mouse_y, hit) {
+                        let _ = self.renderer.fill_round_rect(
+                            rect(hit.0, hit.1, hit.2, hit.3),
+                            5.0 * self.scale,
+                            theme.hover,
+                        );
+                    }
+                    let tw = self
+                        .renderer
+                        .measure_text(label, btn_font, Some("Segoe UI"), false)
+                        .unwrap_or(0.0);
+                    let _ = self.renderer.draw_text(
+                        label,
+                        bx + (btn_w - tw) * 0.5,
+                        y0 + (bubble_h - btn_font * 1.3) * 0.5,
+                        btn_font,
+                        Some("Segoe UI"),
+                        false,
+                        theme.fg,
+                        &[],
+                        btn_w,
+                    );
+                    self.bubble_hits.push((*cmd, hit));
+                }
+            }
+        }
+
+        self.renderer.pop_clip();
+
+        // 视图位置回写与钳制
+        if word_wrap {
+            let line_count = self.tabs[active].doc.buffer.line_count();
+            let max_line = line_count.saturating_sub(1);
+            let tab = &mut self.tabs[active];
+            tab.wrap_top = tab.wrap_top.min(max_line);
+            tab.wrap_off = tab.wrap_off.max(0.0);
+        } else {
+            let line_count = self.tabs[active].doc.buffer.line_count();
+            let visible = crate::app::visible_count(&self.tabs[active].folds, line_count);
+            let total = visible as f32 * line_h;
+            let editor_h = (layout.editor_bottom - layout.editor_top).max(1.0);
+            let max = (total - editor_h).max(0.0);
+            let clamped = self.tabs[active].scroll_y.clamp(0.0, max);
+            if (self.tabs[active].scroll_y - clamped).abs() > 0.1 {
+                self.tabs[active].scroll_y = clamped;
+            }
+        }
+
+        self.paint_scrollbar(theme);
+
+        // IME 组合串提示：跟随光标绘制，避免出现在编辑区底部。
+        if let Some(comp) = self.ime_composition.clone() {
+            if !comp.is_empty() {
+                let (cx, cy) = self
+                    .caret_client_point()
+                    .unwrap_or((layout.text_left, layout.editor_bottom - 24.0 * self.scale));
+                let _ = self.renderer.draw_text(
+                    &comp,
+                    cx,
+                    cy,
+                    font,
+                    Some("Segoe UI"),
+                    false,
+                    theme.dim,
+                    &[],
+                    800.0,
+                );
+            }
+        }
+        let _ = h;
+    }
+
+    /// 编辑器右侧竖向滚动条（覆盖层，不改变文本排版宽度）。
+    fn paint_scrollbar(&mut self, theme: &Theme) {
+        let Some(sb) = self.scrollbar_state() else {
+            return;
+        };
+        let radius = (sb.x1 - sb.x0) * 0.5;
+        let track = (theme.border & 0x00FF_FFFF) | 0x4000_0000;
+        let thumb = (theme.accent & 0x00FF_FFFF) | 0x9900_0000;
+        let _ = self
+            .renderer
+            .fill_round_rect(rect(sb.x0, sb.y0, sb.x1, sb.y1), radius, track);
+        let _ = self.renderer.fill_round_rect(
+            rect(sb.x0, sb.thumb_y, sb.x1, sb.thumb_y + sb.thumb_h),
+            radius,
+            thumb,
+        );
+    }
+
+    fn paint_find_bar(&mut self, theme: &Theme) {
+        if !self.find.active {
+            return;
+        }
+        let (w, _) = self.renderer.size();
+        let w = w as f32;
+        let top = self.tab_bar_height();
+        let height = self.editor_top(self.window_h) - top;
+        let _ = self
+            .renderer
+            .fill_rect(rect(0.0, top, w, top + height), theme.find_bar_bg);
+        let _ = self.renderer.fill_rect(
+            rect(0.0, top + height - 1.0, w, top + height),
+            theme.border,
+        );
+        let layout = self.editor_layout();
+        let row_h = self.find_row_height();
+        let font = 12.5 * self.scale;
+        let left = layout.gutter_left + 12.0 * self.scale;
+        let field_w = (w - left - 340.0 * self.scale).max(140.0);
+        let field_y = top + 5.0 * self.scale;
+        let field_h = row_h - 10.0 * self.scale;
+
+        // 查询框
+        let _ = self.renderer.fill_rect(
+            rect(left, field_y, left + field_w, field_y + field_h),
+            theme.bg,
+        );
+        let _ = self.renderer.draw_rect(
+            rect(left, field_y, left + field_w, field_y + field_h),
+            if self.focus == Focus::FindQuery {
+                theme.accent
+            } else {
+                theme.find_bar_border
+            },
+            1.0,
+        );
+        let query_display = if self.find.query.is_empty() {
+            "查找".to_string()
+        } else {
+            self.find.query.clone()
+        };
+        let _ = self.renderer.draw_text(
+            &query_display,
+            left + 8.0 * self.scale,
+            field_y + (field_h - font * 1.3) * 0.5,
+            font,
+            Some("Segoe UI"),
+            false,
+            if self.find.query.is_empty() {
+                theme.dim
+            } else {
+                theme.fg
+            },
+            &[],
+            field_w - 16.0,
+        );
+
+        // 开关
+        let bx = left + field_w + 8.0 * self.scale;
+        let btn_w = 30.0 * self.scale;
+        let toggles = [
+            ("Aa", self.find.options.case_sensitive),
+            ("W", self.find.options.whole_word),
+            (".*", self.find.options.use_regex),
+        ];
+        for (i, (label, on)) in toggles.iter().enumerate() {
+            let x = bx + i as f32 * btn_w;
+            let _ = self.renderer.fill_rect(
+                rect(x, field_y, x + btn_w - 2.0, field_y + field_h),
+                if *on { theme.accent } else { theme.find_bar_bg },
+            );
+            let _ = self.renderer.draw_text(
+                label,
+                x + 6.0 * self.scale,
+                field_y + (field_h - font * 1.3) * 0.5,
+                font,
+                Some("Segoe UI"),
+                *on,
+                if *on { theme.status_fg } else { theme.dim },
+                &[],
+                40.0,
+            );
+        }
+        let nav_x = bx + 3.0 * btn_w;
+        for (i, label) in ["↑", "↓", "×"].iter().enumerate() {
+            let x = nav_x + i as f32 * btn_w;
+            let color = if *label == "×" { theme.dim } else { theme.fg };
+            let _ = self.renderer.draw_text(
+                label,
+                x + 6.0 * self.scale,
+                field_y + (field_h - 15.0 * self.scale) * 0.5,
+                15.0 * self.scale,
+                Some("Segoe UI"),
+                false,
+                color,
+                &[],
+                40.0,
+            );
+        }
+        // 匹配计数
+        if !self.find.matches.is_empty() {
+            let info = format!(
+                "{}/{}",
+                self.find.current + 1,
+                self.find.matches.len()
+            );
+            let _ = self.renderer.draw_text(
+                &info,
+                nav_x + 3.0 * btn_w + 6.0 * self.scale,
+                field_y + (field_h - font * 1.3) * 0.5,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.dim,
+                &[],
+                120.0,
+            );
+        }
+
+        // 替换行
+        if self.find.replace_mode {
+            let ry = top + row_h + 4.0 * self.scale;
+            let _ = self.renderer.fill_rect(
+                rect(left, ry, left + field_w, ry + field_h),
+                theme.bg,
+            );
+            let _ = self.renderer.draw_rect(
+                rect(left, ry, left + field_w, ry + field_h),
+                if self.focus == Focus::FindReplace {
+                    theme.accent
+                } else {
+                    theme.find_bar_border
+                },
+                1.0,
+            );
+            let replacement_display = if self.find.replacement.is_empty() {
+                "替换为".to_string()
+            } else {
+                self.find.replacement.clone()
+            };
+            let _ = self.renderer.draw_text(
+                &replacement_display,
+                left + 8.0 * self.scale,
+                ry + (field_h - font * 1.3) * 0.5,
+                font,
+                Some("Segoe UI"),
+                false,
+                if self.find.replacement.is_empty() {
+                    theme.dim
+                } else {
+                    theme.fg
+                },
+                &[],
+                field_w - 16.0,
+            );
+            let rb = bx;
+            let _ = self.renderer.fill_rect(
+                rect(rb, ry, rb + 70.0 * self.scale, ry + field_h),
+                theme.accent,
+            );
+            let _ = self.renderer.draw_text(
+                "替换",
+                rb + 16.0 * self.scale,
+                ry + (field_h - font * 1.3) * 0.5,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.status_fg,
+                &[],
+                60.0,
+            );
+            let _ = self.renderer.fill_rect(
+                rect(rb + 76.0 * self.scale, ry, rb + 156.0 * self.scale, ry + field_h),
+                theme.find_bar_bg,
+            );
+            let _ = self.renderer.draw_text(
+                "全部替换",
+                rb + 84.0 * self.scale,
+                ry + (field_h - font * 1.3) * 0.5,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.fg,
+                &[],
+                90.0,
+            );
+        }
+    }
+
+    fn paint_status(&mut self, theme: &Theme, w: f32, h: f32) {
+        let status_h = self.status_height();
+        if status_h <= 0.0 {
+            return;
+        }
+        let top = h - status_h;
+        // 状态栏底色与顶部标题栏（标签栏）保持一致
+        let status_fg = theme.tab_active_fg;
+        let _ = self
+            .renderer
+            .fill_rect(rect(0.0, top, w, h), theme.tab_bar_bg);
+        let font = 12.0 * self.scale;
+        let ty = top + (status_h - font * 1.4) * 0.5;
+
+        let stats = if let Some(tab) = self.tabs.get_mut(self.active) {
+            let generation = tab.doc.buffer.generation();
+            let cached = tab
+                .stats
+                .filter(|(cached_generation, _)| *cached_generation == generation)
+                .map(|(_, stats)| stats);
+            if let Some(stats) = cached {
+                Some(stats)
+            } else if tab.doc.buffer.len() <= 2 * 1024 * 1024 {
+                let stats = feather_core::text_stats(&tab.doc.text());
+                tab.stats = Some((generation, stats));
+                Some(stats)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (path_text, language, encoding, eol, line, col, sel_chars, dirty) =
+            if let Some(tab) = self.tabs.get(self.active) {
+                let line = tab.doc.buffer.line_of_byte(tab.sel.head);
+                let col = tab
+                    .doc
+                    .buffer
+                    .utf16_col(line, tab.sel.head.saturating_sub(tab.doc.buffer.line_start(line)));
+                let sel = tab.sel.range();
+                let sel_chars = if sel.0 != sel.1 {
+                    feather_core::char_count(&tab.doc.buffer.byte_slice(sel.0, sel.1))
+                } else {
+                    0
+                };
+                (
+                    tab.doc
+                        .path
+                        .as_ref()
+                        .map(|p| display_path(p))
+                        .unwrap_or_else(|| tab.doc.display_name()),
+                    tab.doc.language.clone(),
+                    tab.doc.encoding.label().to_string(),
+                    tab.doc.eol.label().to_string(),
+                    line + 1,
+                    col + 1,
+                    sel_chars,
+                    tab.doc.is_dirty(),
+                )
+            } else {
+                (String::new(), String::new(), String::new(), String::new(), 0, 0, 0, false)
+            };
+
+        let left = format!("{}{}", path_text, if dirty { " ●" } else { "" });
+        let left = self.elide_text(&left, font, "Segoe UI", w * 0.34);
+        let _ = self.renderer.draw_text(
+            &left,
+            10.0 * self.scale,
+            ty,
+            font,
+            Some("Segoe UI"),
+            false,
+            status_fg,
+            &[],
+            w * 0.34,
+        );
+        let plugin_status_text = self
+            .plugin_status
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        if let Some((msg, when)) = &self.status {
+            if when.elapsed().as_secs() < 5 {
+                let msg = msg.clone();
+                let msg = self.elide_text(&msg, font, "Segoe UI", w * 0.34);
+                let _ = self.renderer.draw_text(
+                    &msg,
+                    w * 0.35,
+                    ty,
+                    font,
+                    Some("Segoe UI"),
+                    false,
+                    status_fg,
+                    &[],
+                    w * 0.34,
+                );
+            }
+        } else if !plugin_status_text.is_empty() {
+            let msg = self.elide_text(&plugin_status_text, font, "Segoe UI", w * 0.34);
+            let _ = self.renderer.draw_text(
+                &msg,
+                w * 0.35,
+                ty,
+                font,
+                Some("Segoe UI"),
+                false,
+                status_fg,
+                &[],
+                w * 0.34,
+            );
+        } else if !self.plugin_infos.is_empty() {
+            let msg = format!("插件 {}", self.plugin_infos.len());
+            let _ = self.renderer.draw_text(
+                &msg,
+                w * 0.35,
+                ty,
+                font,
+                Some("Segoe UI"),
+                false,
+                status_fg,
+                &[],
+                200.0,
+            );
+        }
+        let sel_text = if sel_chars > 0 {
+            format!(" (已选 {sel_chars})")
+        } else {
+            String::new()
+        };
+        let lang_name = {
+            let spec = self.langs.resolve_id(&language);
+            if spec.name.is_empty() {
+                spec.id.clone()
+            } else {
+                spec.name.clone()
+            }
+        };
+        let counts = stats
+            .map(|stats| {
+                format!(
+                    "字符 {}  词 {}  行 {}    ",
+                    stats.chars, stats.words, stats.lines
+                )
+            })
+            .unwrap_or_default();
+        let right = format!(
+            "Ln {}, Col {}{}    {}{}    {}    {}",
+            line,
+            col,
+            sel_text,
+            counts,
+            encoding,
+            eol,
+            lang_name
+        );
+        let rw = self
+            .renderer
+            .measure_text(&right, font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let _ = self.renderer.draw_text(
+            &right,
+            w - rw - 12.0 * self.scale,
+            ty,
+            font,
+            Some("Segoe UI"),
+            false,
+            status_fg,
+            &[],
+            rw + 20.0,
+        );
+    }
+
+    fn paint_palette(&mut self, theme: &Theme, w: f32, h: f32) {
+        if !self.palette.active {
+            return;
+        }
+        let _ = self
+            .renderer
+            .fill_rect(rect(0.0, 0.0, w, h), 0x88000000);
+        let panel_w = (560.0 * self.scale).min(w - 40.0);
+        let row_h = 28.0 * self.scale;
+        let max_rows = 12usize;
+        let rows = self.palette.filtered.len().min(max_rows);
+        let panel_h = (rows.max(1) as f32) * row_h + 46.0 * self.scale;
+        let x0 = (w - panel_w) * 0.5;
+        let y0 = 90.0 * self.scale;
+        let _ = self.renderer.fill_rect(
+            rect(x0, y0, x0 + panel_w, y0 + panel_h),
+            theme.menu_bg,
+        );
+        let _ = self
+            .renderer
+            .draw_rect(rect(x0, y0, x0 + panel_w, y0 + panel_h), theme.border, 1.0);
+        let font = 13.0 * self.scale;
+        let query = if self.palette.query.is_empty() {
+            self.palette
+                .title
+                .clone()
+                .unwrap_or_else(|| match self.palette.mode {
+                    crate::types::PaletteMode::OnlyCommands => "输入命令（> 前缀）".to_string(),
+                    crate::types::PaletteMode::Symbols => "输入符号名（@ 前缀）".to_string(),
+                    crate::types::PaletteMode::Lines => "输入行号或文本（: 前缀）".to_string(),
+                    _ => "输入命令，或 > 命令 / @ 符号 / : 行号".to_string(),
+                })
+        } else {
+            self.palette.query.clone()
+        };
+        let _ = self.renderer.draw_text(
+            &query,
+            x0 + 14.0 * self.scale,
+            y0 + 10.0 * self.scale,
+            font,
+            Some("Segoe UI"),
+            false,
+            if self.palette.query.is_empty() {
+                theme.dim
+            } else {
+                theme.fg
+            },
+            &[],
+            panel_w - 28.0,
+        );
+        let _ = self.renderer.fill_rect(
+            rect(
+                x0 + 10.0 * self.scale,
+                y0 + 38.0 * self.scale,
+                x0 + panel_w - 10.0 * self.scale,
+                y0 + 39.0 * self.scale,
+            ),
+            theme.border,
+        );
+
+        if self.palette.filtered.is_empty() {
+            let _ = self.renderer.draw_text(
+                "无匹配项",
+                x0 + 16.0 * self.scale,
+                y0 + 50.0 * self.scale,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.dim,
+                &[],
+                panel_w - 32.0,
+            );
+        }
+        for row in 0..rows {
+            let idx = self
+                .palette
+                .filtered
+                .get(self.palette.selected.saturating_sub(5) + row)
+                .copied();
+            let Some(idx) = idx else { break };
+            let item = &self.palette.items[idx];
+            let ry = y0 + 44.0 * self.scale + row as f32 * row_h;
+            let selected = Some(idx) == self.palette.filtered.get(self.palette.selected).copied();
+            if selected {
+                let _ = self.renderer.fill_rect(
+                    rect(x0 + 6.0 * self.scale, ry, x0 + panel_w - 6.0 * self.scale, ry + row_h),
+                    theme.accent,
+                );
+            }
+            let _ = self.renderer.draw_text(
+                &item.label,
+                x0 + 16.0 * self.scale,
+                ry + (row_h - font * 1.3) * 0.5,
+                font,
+                Some("Segoe UI"),
+                false,
+                if selected { theme.status_fg } else { theme.fg },
+                &[],
+                panel_w - 32.0,
+            );
+        }
+        let _ = (h,);
+    }
+
+    pub(crate) fn paint_settings(&mut self, _theme: &Theme, w: f32, h: f32) {
+        if !self.settings_ui.active {
+            return;
+        }
+        let s = self.scale;
+        let geom = self.settings_geometry();
+
+        let _ = self.renderer.fill_rect(rect(0.0, 0.0, w, h), SETTINGS_WINDOW);
+        let _ = self
+            .renderer
+            .fill_rect(rect(0.0, 0.0, geom.sidebar_w, h), SETTINGS_SIDEBAR);
+        let _ = self.renderer.draw_line_seg(
+            geom.sidebar_w,
+            0.0,
+            geom.sidebar_w,
+            h,
+            SETTINGS_BORDER,
+            1.0,
+        );
+
+        // 侧栏：分页项，当前页带强调色底与左侧竖条。
+        for (page, l, t, r, b) in self.settings_sidebar_layout() {
+            let active = page == self.settings_ui.page;
+            let hovered = !active && inside(self.mouse_x, self.mouse_y, (l, t, r, b));
+            if active {
+                let _ = self.renderer.fill_round_rect(
+                    rect(l + 8.0 * s, t, r - 8.0 * s, b),
+                    8.0 * s,
+                    SETTINGS_ACCENT_TINT,
+                );
+                let _ = self.renderer.fill_round_rect(
+                    rect(l + 8.0 * s, t + 7.0 * s, l + 8.0 * s + 3.0 * s, b - 7.0 * s),
+                    1.5 * s,
+                    SETTINGS_ACCENT,
+                );
+            } else if hovered {
+                let _ = self.renderer.fill_round_rect(
+                    rect(l + 8.0 * s, t, r - 8.0 * s, b),
+                    8.0 * s,
+                    SETTINGS_HOVER,
+                );
+            }
+            let color = if active { SETTINGS_TEXT } else { SETTINGS_TEXT_MUTED };
+            let icon_x = l + 18.0 * s;
+            let icon_y = (t + b) * 0.5 - 8.0 * s;
+            self.settings_icon(
+                page,
+                icon_x,
+                icon_y,
+                16.0 * s,
+                if active { SETTINGS_ACCENT } else { color },
+            );
+            let _ = self.renderer.draw_text(
+                page.title(),
+                icon_x + 25.0 * s,
+                (t + b) * 0.5 - 8.5 * s,
+                13.0 * s,
+                Some("Segoe UI"),
+                active,
+                color,
+                &[],
+                (r - icon_x - 34.0 * s).max(40.0),
+            );
+        }
+
+        // 内容区：页面标题、分组卡片与行（整页随滚动一起移动）。
+        self.renderer.push_clip(rect(geom.sidebar_w + 1.0, 0.0, w, h));
+        let scroll = self.settings_ui.scroll;
+        let page_title_y = geom.title_y - scroll;
+        if page_title_y + 28.0 * s >= 0.0 && page_title_y <= h {
+            let _ = self.renderer.draw_text(
+                self.settings_ui.page.title(),
+                geom.content_x,
+                page_title_y,
+                20.0 * s,
+                Some("Segoe UI"),
+                true,
+                SETTINGS_TEXT,
+                &[],
+                geom.content_w,
+            );
+        }
+
+        let groups = self.settings_ui.groups.clone();
+        for (gi, group) in groups.iter().enumerate() {
+            let Some(g) = geom.groups.get(gi) else { continue };
+            if !group.title.is_empty() {
+                let title_y = g.title_top - scroll;
+                if title_y + 20.0 * s >= 0.0 && title_y <= h {
+                    let _ = self.renderer.draw_text(
+                        &group.title,
+                        geom.content_x + 4.0 * s,
+                        title_y,
+                        13.0 * s,
+                        Some("Segoe UI"),
+                        true,
+                        SETTINGS_TEXT_MUTED,
+                        &[],
+                        geom.content_w,
+                    );
+                }
+            }
+            let card = rect(
+                geom.content_x,
+                g.card_top - scroll,
+                geom.content_x + geom.content_w,
+                g.card_bottom - scroll,
+            );
+            if card.bottom < 0.0 || card.top > h {
+                continue;
+            }
+            let _ = self.renderer.fill_round_rect(card, 12.0 * s, SETTINGS_CARD);
+            if group.rows.is_empty() {
+                continue;
+            }
+            let _ = self
+                .renderer
+                .draw_round_rect(card, 12.0 * s, SETTINGS_BORDER, 1.0);
+            for (ri, row) in group.rows.iter().enumerate() {
+                let Some(rg) = geom.rows.get(g.first_row + ri) else {
+                    continue;
+                };
+                let top = rg.top - scroll;
+                let bottom = top + rg.height;
+                if bottom < 0.0 || top > h {
+                    continue;
+                }
+                if ri > 0 {
+                    let _ = self.renderer.draw_line_seg(
+                        geom.content_x + 14.0 * s,
+                        top,
+                        geom.content_x + geom.content_w - 14.0 * s,
+                        top,
+                        SETTINGS_BORDER,
+                        1.0,
+                    );
+                }
+                self.paint_settings_row(&geom, rg, row, top);
+            }
+        }
+
+        // 内容超出时在右侧绘制细滚动条。
+        if geom.content_h > h {
+            let width = 7.0 * s;
+            let x = w - width - 2.0 * s;
+            let _ = self.renderer.fill_round_rect(
+                rect(x, 0.0, x + width, h),
+                width * 0.5,
+                0x12181820,
+            );
+            let thumb_h = (h * h / geom.content_h).max(24.0 * s);
+            let max_scroll = (geom.content_h - h).max(1.0);
+            let thumb_y = (scroll / max_scroll) * (h - thumb_h);
+            let _ = self.renderer.fill_round_rect(
+                rect(x, thumb_y, x + width, thumb_y + thumb_h),
+                width * 0.5,
+                0x6B74D6FF,
+            );
+        }
+
+        if self.settings_ui.dropdown_open {
+            self.paint_settings_dropdown(&geom, scroll);
+        }
+        self.renderer.pop_clip();
+    }
+
+    /// 字体下拉列表：白色浮层，带悬停与选中勾。
+    fn paint_settings_dropdown(&mut self, geom: &SettingsGeom, scroll: f32) {
+        let Some(menu) = self.settings_font_dropdown_rect(geom, scroll) else {
+            return;
+        };
+        let s = self.scale;
+        let (l, t, r, b) = menu;
+        let _ = self.renderer.fill_round_rect(
+            rect(l + 1.5 * s, t + 5.0 * s, r + 1.5 * s, b + 5.0 * s),
+            10.0 * s,
+            0x26000000,
+        );
+        let _ = self
+            .renderer
+            .fill_round_rect(rect(l, t, r, b), 10.0 * s, 0xFFFFFFFF);
+        let _ = self
+            .renderer
+            .draw_round_rect(rect(l, t, r, b), 10.0 * s, 0x1F181820, 1.0);
+
+        self.renderer
+            .push_clip(rect(l + 1.0, t + 1.0, r - 1.0, b - 1.0));
+        let item_h = 32.0 * s;
+        let inner_top = t + 4.0 * s;
+        let dropdown_scroll = self.settings_ui.dropdown_scroll;
+        let hovered = if inside(self.mouse_x, self.mouse_y, menu) {
+            ((self.mouse_y - inner_top + dropdown_scroll) / item_h).floor() as isize
+        } else {
+            -1
+        };
+        for (index, name) in crate::app::FONT_FAMILIES.iter().enumerate() {
+            let y = inner_top + index as f32 * item_h - dropdown_scroll;
+            if y + item_h < inner_top || y > b - 4.0 * s {
+                continue;
+            }
+            let x0 = l + 4.0 * s;
+            let x1 = r - 4.0 * s;
+            if index as isize == hovered {
+                let _ = self.renderer.fill_round_rect(
+                    rect(x0, y + 1.0 * s, x1, y + item_h - 1.0 * s),
+                    6.0 * s,
+                    0x0F181820,
+                );
+            }
+            let selected = *name == self.settings.font.family;
+            let color = if selected { 0xFF9A6700 } else { 0xD11A1A20 };
+            let _ = self.renderer.draw_text(
+                name,
+                x0 + 9.0 * s,
+                y + (item_h - 17.0 * s) * 0.5,
+                13.0 * s,
+                Some("Segoe UI"),
+                selected,
+                color,
+                &[],
+                (x1 - x0 - 40.0 * s).max(40.0),
+            );
+            if selected {
+                let cx = x1 - 15.0 * s;
+                let cy = y + item_h * 0.5;
+                let _ = self.renderer.draw_line_seg(
+                    cx - 4.0 * s,
+                    cy,
+                    cx - 1.0 * s,
+                    cy + 3.0 * s,
+                    0xFF9A6700,
+                    1.6 * s,
+                );
+                let _ = self.renderer.draw_line_seg(
+                    cx - 1.0 * s,
+                    cy + 3.0 * s,
+                    cx + 4.0 * s,
+                    cy - 3.0 * s,
+                    0xFF9A6700,
+                    1.6 * s,
+                );
+            }
+        }
+
+        let inner_h = (b - t - 8.0 * s).max(1.0);
+        let list_h = crate::app::FONT_FAMILIES.len() as f32 * item_h;
+        if list_h > inner_h {
+            let width = 5.0 * s;
+            let x = r - width - 3.0 * s;
+            let _ = self.renderer.fill_round_rect(
+                rect(x, t + 4.0 * s, x + width, b - 4.0 * s),
+                width * 0.5,
+                0x0F181820,
+            );
+            let thumb_h = (inner_h * inner_h / list_h).max(20.0 * s);
+            let max = (list_h - inner_h).max(1.0);
+            let thumb_y = t + 4.0 * s + (dropdown_scroll / max) * (inner_h - thumb_h);
+            let _ = self.renderer.fill_round_rect(
+                rect(x, thumb_y, x + width, thumb_y + thumb_h),
+                width * 0.5,
+                0x3F0071B8,
+            );
+        }
+        self.renderer.pop_clip();
+    }
+
+    fn paint_settings_row(
+        &mut self,
+        geom: &SettingsGeom,
+        rg: &SettingsRowGeom,
+        row: &SettingRow,
+        top: f32,
+    ) {
+        let s = self.scale;
+        let right = geom.content_x + geom.content_w - 14.0 * s;
+        let text_h = if row.description.is_some() {
+            40.0 * s
+        } else {
+            19.0 * s
+        };
+        let (text_top, main_mid) = if matches!(row.control, SettingControl::Slider { .. }) {
+            let t = top + 10.0 * s;
+            (t, t + text_h * 0.5)
+        } else {
+            let t = top + (rg.height - text_h) * 0.5;
+            (t, top + rg.height * 0.5)
+        };
+        let label_w = (geom.content_w - 28.0 * s - 140.0 * s).max(80.0 * s);
+        let label = self.elide_text(&row.label, 14.0 * s, "Segoe UI", label_w);
+        let _ = self.renderer.draw_text(
+            &label,
+            geom.content_x + 14.0 * s,
+            text_top,
+            14.0 * s,
+            Some("Segoe UI"),
+            false,
+            SETTINGS_TEXT,
+            &[],
+            label_w,
+        );
+        if let Some(description) = &row.description {
+            let desc_w = (geom.content_w - 28.0 * s - 80.0 * s).max(80.0 * s);
+            let text = self.elide_text(description, 12.0 * s, "Segoe UI", desc_w);
+            let _ = self.renderer.draw_text(
+                &text,
+                geom.content_x + 14.0 * s,
+                text_top + 22.0 * s,
+                12.0 * s,
+                Some("Segoe UI"),
+                false,
+                SETTINGS_TEXT_SUBTLE,
+                &[],
+                desc_w,
+            );
+        }
+        match &row.control {
+            SettingControl::Toggle { on } => self.settings_draw_switch(right, main_mid, *on),
+            SettingControl::Choice { options } => {
+                self.settings_draw_choice(right, main_mid, options)
+            }
+            SettingControl::Stepper { value } => {
+                self.settings_draw_stepper(right, main_mid, value)
+            }
+            SettingControl::Select { value } => {
+                self.settings_draw_select(right, main_mid, value)
+            }
+            SettingControl::Action { text } => {
+                self.settings_draw_action(right, main_mid, text)
+            }
+            SettingControl::Shortcut {
+                key, plugin, value, ..
+            } => {
+                let captured = match &self.settings_ui.capturing {
+                    Some(CaptureTarget::Builtin(k)) => plugin.is_none() && k == key,
+                    Some(CaptureTarget::Plugin(p, c)) => plugin
+                        .as_ref()
+                        .map(|(pp, cc)| pp == p && cc == c)
+                        .unwrap_or(false),
+                    None => false,
+                };
+                let shown = if captured { "按下快捷键…" } else { value.as_str() };
+                self.settings_draw_binding(right, main_mid, shown, captured);
+            }
+            SettingControl::Slider {
+                text, value, min, max, ..
+            } => {
+                self.settings_draw_value_pill(right, main_mid, text);
+                let (left, _, track_right, _) = self.settings_slider_track(geom, rg);
+                self.settings_draw_slider(
+                    left,
+                    track_right,
+                    top + rg.height - 10.0 * s - 9.0 * s,
+                    *value,
+                    *min,
+                    *max,
+                );
+            }
+            SettingControl::Plugin { on, .. } => {
+                self.settings_draw_switch(right, main_mid, *on);
+                self.settings_draw_uninstall(right, main_mid);
+            }
+            SettingControl::Assoc { enabled, icon, .. } => {
+                self.settings_draw_assoc(right, main_mid, *enabled, icon);
+            }
+            SettingControl::Note => {}
+        }
+    }
+
+    fn settings_draw_switch(&mut self, right: f32, mid: f32, on: bool) {
+        let s = self.scale;
+        let w = 40.0 * s;
+        let h = 24.0 * s;
+        let x = right - w;
+        let y = mid - h * 0.5;
+        let _ = self.renderer.fill_round_rect(
+            rect(x, y, x + w, y + h),
+            h * 0.5,
+            if on { SETTINGS_ACCENT } else { SETTINGS_SWITCH_OFF },
+        );
+        let r = 9.0 * s;
+        let cx = if on { x + w - 3.0 * s - r } else { x + 3.0 * s + r };
+        let cy = y + h * 0.5;
+        let _ = self.renderer.fill_ellipse(
+            cx,
+            cy + 1.0 * s,
+            r + 0.5 * s,
+            r + 0.5 * s,
+            SETTINGS_THUMB_SHADOW,
+        );
+        let _ = self.renderer.fill_ellipse(cx, cy, r, r, 0xFFFFFFFF);
+    }
+
+    /// 插件行里的“卸载”文字按钮。
+    fn settings_draw_uninstall(&mut self, right: f32, mid: f32) {
+        let s = self.scale;
+        let (l, t, r, b) = self.settings_uninstall_rect(right, mid);
+        if inside(self.mouse_x, self.mouse_y, (l, t, r, b)) {
+            let _ = self
+                .renderer
+                .fill_round_rect(rect(l, t, r, b), 6.0 * s, 0x0F181820);
+        }
+        let font = 13.0 * s;
+        let text_w = self
+            .renderer
+            .measure_text("卸载", font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let _ = self.renderer.draw_text(
+            "卸载",
+            (l + r) * 0.5 - text_w * 0.5,
+            mid - 8.0 * s,
+            font,
+            Some("Segoe UI"),
+            false,
+            SETTINGS_DANGER,
+            &[],
+            (r - l).max(20.0),
+        );
+    }
+
+    /// 文件关联行：左侧“图标…”胶囊 + 右侧开关。
+    fn settings_draw_assoc(&mut self, right: f32, mid: f32, on: bool, icon: &str) {
+        let s = self.scale;
+        let (l, t, r, b) = self.settings_assoc_icon_rect(right, mid);
+        let hovered = inside(self.mouse_x, self.mouse_y, (l, t, r, b));
+        let _ = self.renderer.fill_round_rect(
+            rect(l, t, r, b),
+            7.0 * s,
+            if hovered { SETTINGS_HOVER } else { SETTINGS_CONTROL_BG },
+        );
+        let _ = self.renderer.draw_round_rect(
+            rect(l, t, r, b),
+            7.0 * s,
+            SETTINGS_CONTROL_BORDER,
+            1.0,
+        );
+        let font = 12.0 * s;
+        let text = self.elide_text(icon, font, "Segoe UI", (r - l) - 18.0 * s);
+        let _ = self.renderer.draw_text(
+            &text,
+            l + 9.0 * s,
+            mid - 7.5 * s,
+            font,
+            Some("Segoe UI"),
+            false,
+            SETTINGS_TEXT_MUTED,
+            &[],
+            (r - l) - 14.0 * s,
+        );
+        self.settings_draw_switch(right, mid, on);
+    }
+
+    fn settings_draw_choice(
+        &mut self,
+        right: f32,
+        mid: f32,
+        options: &[(&'static str, bool)],
+    ) {
+        let s = self.scale;
+        let (l, t, r, b, spans) = self.settings_choice_layout(right, mid, options);
+        let _ = self
+            .renderer
+            .fill_round_rect(rect(l, t, r, b), 8.0 * s, SETTINGS_CONTROL_BG);
+        for (index, (label, active)) in options.iter().enumerate() {
+            let Some((x0, x1)) = spans.get(index) else {
+                continue;
+            };
+            if *active {
+                let _ = self.renderer.fill_round_rect(
+                    rect(*x0, t + 2.0 * s, *x1, b - 2.0 * s),
+                    6.0 * s,
+                    SETTINGS_CONTROL_BORDER,
+                );
+            }
+            let tw = self
+                .renderer
+                .measure_text(label, 13.0 * s, Some("Segoe UI"), false)
+                .unwrap_or(0.0);
+            let _ = self.renderer.draw_text(
+                label,
+                (x0 + x1) * 0.5 - tw * 0.5,
+                mid - 8.5 * s,
+                13.0 * s,
+                Some("Segoe UI"),
+                *active,
+                if *active { SETTINGS_TEXT } else { SETTINGS_TEXT_MUTED },
+                &[],
+                (x1 - x0).max(20.0),
+            );
+        }
+    }
+
+    fn settings_draw_stepper(&mut self, right: f32, mid: f32, value: &str) {
+        let s = self.scale;
+        let w = 84.0 * s;
+        let h = 28.0 * s;
+        let x = right - w;
+        let y = mid - h * 0.5;
+        let _ = self
+            .renderer
+            .fill_round_rect(rect(x, y, x + w, y + h), h * 0.5, SETTINGS_CONTROL_BG);
+        let _ = self
+            .renderer
+            .draw_round_rect(rect(x, y, x + w, y + h), h * 0.5, SETTINGS_CONTROL_BORDER, 1.0);
+        let btn = 28.0 * s;
+        let minus_cx = x + btn * 0.5;
+        let _ = self.renderer.draw_line_seg(
+            minus_cx - 5.0 * s,
+            mid,
+            minus_cx + 5.0 * s,
+            mid,
+            SETTINGS_TEXT_MUTED,
+            1.5 * s,
+        );
+        let plus_cx = x + w - btn * 0.5;
+        let _ = self.renderer.draw_line_seg(
+            plus_cx - 5.0 * s,
+            mid,
+            plus_cx + 5.0 * s,
+            mid,
+            SETTINGS_TEXT_MUTED,
+            1.5 * s,
+        );
+        let _ = self.renderer.draw_line_seg(
+            plus_cx,
+            mid - 5.0 * s,
+            plus_cx,
+            mid + 5.0 * s,
+            SETTINGS_TEXT_MUTED,
+            1.5 * s,
+        );
+        let tw = self
+            .renderer
+            .measure_text(value, 13.0 * s, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let _ = self.renderer.draw_text(
+            value,
+            x + w * 0.5 - tw * 0.5,
+            mid - 8.0 * s,
+            13.0 * s,
+            Some("Segoe UI"),
+            false,
+            SETTINGS_TEXT,
+            &[],
+            (w - btn * 2.0).max(20.0),
+        );
+    }
+
+    fn settings_draw_select(&mut self, right: f32, mid: f32, value: &str) {
+        let s = self.scale;
+        let font = 14.0 * s;
+        let tw = self
+            .renderer
+            .measure_text(value, font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let chevron = 9.0 * s;
+        let total = tw + 6.0 * s + chevron;
+        let x = right - total;
+        let _ = self.renderer.draw_text(
+            value,
+            x,
+            mid - 8.5 * s,
+            font,
+            Some("Segoe UI"),
+            false,
+            SETTINGS_TEXT_MUTED,
+            &[],
+            tw + 4.0,
+        );
+        let cx = x + tw + 6.0 * s;
+        let _ = self.renderer.draw_line_seg(
+            cx,
+            mid - 2.0 * s,
+            cx + chevron * 0.5,
+            mid + 3.0 * s,
+            SETTINGS_TEXT_SUBTLE,
+            1.5 * s,
+        );
+        let _ = self.renderer.draw_line_seg(
+            cx + chevron * 0.5,
+            mid + 3.0 * s,
+            cx + chevron,
+            mid - 2.0 * s,
+            SETTINGS_TEXT_SUBTLE,
+            1.5 * s,
+        );
+    }
+
+    fn settings_draw_action(&mut self, right: f32, mid: f32, text: &str) {
+        let s = self.scale;
+        let font = 13.0 * s;
+        let tw = self
+            .renderer
+            .measure_text(text, font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let _ = self.renderer.draw_text(
+            text,
+            right - tw,
+            mid - 8.0 * s,
+            font,
+            Some("Segoe UI"),
+            false,
+            SETTINGS_ACCENT,
+            &[],
+            tw + 4.0,
+        );
+    }
+
+    fn settings_draw_binding(&mut self, right: f32, mid: f32, text: &str, capturing: bool) {
+        let s = self.scale;
+        let font = 12.0 * s;
+        let tw = self
+            .renderer
+            .measure_text(text, font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let pad = 10.0 * s;
+        let h = 24.0 * s;
+        let w = (tw + pad * 2.0).max(52.0 * s);
+        let x = right - w;
+        let y = mid - h * 0.5;
+        let _ = self.renderer.fill_round_rect(
+            rect(x, y, x + w, y + h),
+            h * 0.5,
+            if capturing { 0x1A0071B8 } else { SETTINGS_CONTROL_BG },
+        );
+        let _ = self.renderer.draw_round_rect(
+            rect(x, y, x + w, y + h),
+            h * 0.5,
+            if capturing { SETTINGS_ACCENT } else { SETTINGS_CONTROL_BORDER },
+            1.0,
+        );
+        let color = if capturing {
+            SETTINGS_ACCENT
+        } else if text == "未设置" {
+            SETTINGS_TEXT_SUBTLE
+        } else {
+            SETTINGS_TEXT_MUTED
+        };
+        let _ = self.renderer.draw_text(
+            text,
+            x + pad,
+            mid - 7.5 * s,
+            font,
+            Some("Segoe UI"),
+            false,
+            color,
+            &[],
+            (w - pad * 2.0).max(20.0),
+        );
+    }
+
+    fn settings_draw_value_pill(&mut self, right: f32, mid: f32, text: &str) {
+        let s = self.scale;
+        let font = 12.0 * s;
+        let tw = self
+            .renderer
+            .measure_text(text, font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let pad = 10.0 * s;
+        let h = 24.0 * s;
+        let w = (tw + pad * 2.0).max(56.0 * s);
+        let x = right - w;
+        let y = mid - h * 0.5;
+        let _ = self
+            .renderer
+            .draw_round_rect(rect(x, y, x + w, y + h), h * 0.5, SETTINGS_CONTROL_BORDER, 1.0);
+        let _ = self.renderer.draw_text(
+            text,
+            x + pad,
+            mid - 7.5 * s,
+            font,
+            Some("Segoe UI"),
+            false,
+            SETTINGS_TEXT_MUTED,
+            &[],
+            (w - pad * 2.0).max(20.0),
+        );
+    }
+
+    fn settings_draw_slider(
+        &mut self,
+        left: f32,
+        right: f32,
+        center: f32,
+        value: f32,
+        min: f32,
+        max: f32,
+    ) {
+        let s = self.scale;
+        let track_h = 4.0 * s;
+        let track_y = center - track_h * 0.5;
+        let _ = self.renderer.fill_round_rect(
+            rect(left, track_y, right, track_y + track_h),
+            track_h * 0.5,
+            SETTINGS_SWITCH_OFF,
+        );
+        let ratio = if max > min {
+            ((value - min) / (max - min)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tx = left + (right - left) * ratio;
+        if tx > left {
+            let _ = self.renderer.fill_round_rect(
+                rect(left, track_y, tx, track_y + track_h),
+                track_h * 0.5,
+                SETTINGS_ACCENT,
+            );
+        }
+        let r = 9.0 * s;
+        let _ = self.renderer.fill_ellipse(
+            tx,
+            center + 1.0 * s,
+            r + 0.5 * s,
+            r + 0.5 * s,
+            SETTINGS_THUMB_SHADOW,
+        );
+        let _ = self.renderer.fill_ellipse(tx, center, r, r, 0xFFFFFFFF);
+        let _ = self
+            .renderer
+            .draw_ellipse(tx, center, r, r, SETTINGS_CONTROL_BORDER, 1.0);
+    }
+
+    /// 侧栏分页图标：用基础线段/圆绘制，保持 16px 的线性风格。
+    fn settings_icon(&mut self, page: SettingsPage, x: f32, y: f32, size: f32, color: u32) {
+        let unit = size / 16.0;
+        let lw = 1.5 * unit;
+        let l = |v: f32| x + v * unit;
+        let t = |v: f32| y + v * unit;
+        match page {
+            SettingsPage::General => {
+                for (index, ky) in [4.0f32, 8.0, 12.0].iter().enumerate() {
+                    let yy = t(*ky);
+                    let _ = self
+                        .renderer
+                        .draw_line_seg(l(2.0), yy, l(14.0), yy, color, lw);
+                    let kx = match index {
+                        0 => 5.0,
+                        1 => 11.0,
+                        _ => 7.0,
+                    };
+                    let _ = self
+                        .renderer
+                        .fill_ellipse(l(kx), yy, 2.0 * unit, 2.0 * unit, color);
+                }
+            }
+            SettingsPage::Appearance => {
+                let _ = self.renderer.draw_ellipse(
+                    x + size * 0.5,
+                    y + size * 0.5,
+                    size * 0.38,
+                    size * 0.38,
+                    color,
+                    lw,
+                );
+                for (dx, dy) in [(5.0f32, 5.0f32), (11.0, 5.0), (8.5, 11.0)] {
+                    let _ = self
+                        .renderer
+                        .fill_ellipse(l(dx), t(dy), 1.3 * unit, 1.3 * unit, color);
+                }
+            }
+            SettingsPage::Editor => {
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(6.0), t(3.0), l(2.5), t(8.0), color, lw);
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(2.5), t(8.0), l(6.0), t(13.0), color, lw);
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(10.0), t(3.0), l(13.5), t(8.0), color, lw);
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(13.5), t(8.0), l(10.0), t(13.0), color, lw);
+            }
+            SettingsPage::Files => {
+                let _ = self.renderer.draw_round_rect(
+                    rect(l(3.0), t(2.0), l(13.0), t(14.0)),
+                    2.0 * unit,
+                    color,
+                    lw,
+                );
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(6.0), t(6.0), l(10.0), t(6.0), color, lw);
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(6.0), t(9.0), l(10.0), t(9.0), color, lw);
+            }
+            SettingsPage::Plugins => {
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(8.0), t(2.0), l(8.0), t(6.0), color, lw);
+                let _ = self.renderer.draw_round_rect(
+                    rect(l(4.0), t(6.0), l(12.0), t(11.0)),
+                    2.0 * unit,
+                    color,
+                    lw,
+                );
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(6.0), t(11.0), l(6.0), t(14.0), color, lw);
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(10.0), t(11.0), l(10.0), t(14.0), color, lw);
+            }
+            SettingsPage::Associations => {
+                let _ = self.renderer.draw_round_rect(
+                    rect(l(3.0), t(2.0), l(13.0), t(11.0)),
+                    2.0 * unit,
+                    color,
+                    lw,
+                );
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(5.0), t(11.0), l(8.0), t(14.0), color, lw);
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(11.0), t(11.0), l(8.0), t(14.0), color, lw);
+                let _ = self
+                    .renderer
+                    .draw_line_seg(l(6.0), t(6.0), l(10.0), t(6.0), color, lw);
+            }
+            SettingsPage::Shortcuts => {
+                let _ = self.renderer.draw_round_rect(
+                    rect(l(2.0), t(4.0), l(14.0), t(12.0)),
+                    2.0 * unit,
+                    color,
+                    lw,
+                );
+                for kx in [4.5f32, 7.0, 9.5, 12.0] {
+                    let _ = self
+                        .renderer
+                        .fill_ellipse(l(kx), t(8.0), 0.9 * unit, 0.9 * unit, color);
+                }
+            }
+        }
+    }
+
+    fn elide_text(&mut self, text: &str, font: f32, family: &str, max_w: f32) -> String {
+        let fits = self
+            .renderer
+            .measure_text(text, font, Some(family), false)
+            .unwrap_or(0.0)
+            <= max_w;
+        if fits {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let ell = "…";
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate.push_str(ell);
+            let width = self
+                .renderer
+                .measure_text(&candidate, font, Some(family), false)
+                .unwrap_or(f32::MAX);
+            if width <= max_w {
+                lo = mid;
+            } else {
+                hi = mid.saturating_sub(1);
+            }
+        }
+        let mut out: String = chars[..lo].iter().collect();
+        out.push_str(ell);
+        out
+    }
+}

@@ -1,0 +1,41 @@
+name: Build
+
+# 任何新提交（push）都会触发编译；也可在 Actions 页面手动触发
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # 缓存 ~/.cargo 与 target/，缓存键随 Cargo.lock 变化
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Show toolchain
+        run: |
+          rustc -Vv
+          cargo -V
+
+      # 与 README「构建」一节一致：静态 CRT + 体积优化（根 Cargo.toml 已配置 opt-level="z" / fat LTO / strip）
+      - name: Build
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release -p feather-app
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: feather-windows-x64
+          path: target/release/feather.exe
+          if-no-files-found: error

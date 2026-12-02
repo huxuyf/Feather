@@ -1,0 +1,11 @@
+{
+  "id": "markdown",
+  "name": "Markdown",
+  "extensions": ["md", "markdown", "mdx"],
+  "aliases": ["mkd", "mdown"],
+  "kind": "markdown",
+  "strings": [],
+  "numbers": false,
+  "keywords": [],
+  "constants": []
+}

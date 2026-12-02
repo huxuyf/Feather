@@ -1,0 +1,11 @@
+{
+  "id": "ini",
+  "name": "INI",
+  "extensions": ["ini", "cfg", "conf", "properties"],
+  "kind": "ini",
+  "line_comments": [";", "#"],
+  "strings": [],
+  "numbers": false,
+  "keywords": [],
+  "constants": ["true", "false"]
+}

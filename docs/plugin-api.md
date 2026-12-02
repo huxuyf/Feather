@@ -1,0 +1,352 @@
+# Feather 插件 API v1.2
+
+Feather 插件是「油猴式」JavaScript：一个 `.js` 文件（或含 `plugin.json` 的目录）放进插件目录即可加载。脚本运行在与 UI 隔离的 QuickJS 沙箱中，默认没有任何宿主能力；只有清单里 `@grant` 声明的能力才可用。
+
+- 当前宿主 API 版本：`1.2`（脚本内可读 `feather.apiVersion`）
+- 插件用 `@api` 声明最低要求；要求高于宿主的插件不会加载，错误显示在「设置 → 插件 → 加载失败」
+- 执行模型：每个插件独占 Runtime + Context，全部 JS 在独立 Host 线程运行；UI 线程在帧边界批量应用插件产生的操作
+- 同步 / 异步：读取类 API 同步返回快照；写入类 API 立即返回 `Promise`，操作排队到本命令结束后由 UI 线程应用
+
+## 目录与加载
+
+插件目录只有一个：`<exe 同级>/plugins/`（同 `@id` 只加载第一个）。随附的示例插件也放在该目录，与其他插件一样可以被卸载。
+
+Feather 为绿色便携软件，插件与数据目录均位于 exe 同级，不使用 `%APPDATA%`。
+
+按 `@order` 升序加载，`@order` 相同时按 `@priority`，仍相同则按 `id`。同一插件连续崩溃 3 次会被自动禁用。
+
+## 头部清单
+
+```javascript
+// ==FeatherPlugin==
+// @id          my-plugin
+// @name        我的插件
+// @version     1.0.0
+// @api         1.2
+// @match       *.md,*.markdown      // 文件匹配（当前仅记录，见「已知限制」）
+// @when        markdown,python      // 语言作用域，缺省 = 全部
+// @events      command open change:5 beforeSave:10
+// @grant       editor.read editor.write ui.notify ui.status
+// @keybinding  Ctrl+Alt+T
+// @order       100
+// @priority    0
+// @menu        main                 // main / settings / palette / hidden
+// ==/FeatherPlugin==
+```
+
+| 字段 | 必填 | 说明 |
+|-|-|-|
+| `@id` | 是 | 唯一标识；也用于 `plugin-data/<id>.json` 与快捷键键名 |
+| `@name` | 否 | 显示名称，缺省为文件名 |
+| `@version` | 否 | 语义化版本，供「检查插件更新」比较 |
+| `@api` | 否 | 最低宿主 API 版本（点分数字），高于宿主则拒绝加载 |
+| `@match` | 否 | 文件匹配模式（`*`、`*.md`、具体文件名），逗号分隔 |
+| `@when` | 否 | 语言作用域；只有当前文档语言匹配时才出现在命令面板、才接收事件。`*` 或留空表示全部 |
+| `@events` | 否 | 订阅的事件；`事件名:数字` 指定优先级（越大越先收到，缺省 0） |
+| `@grant` | 否 | 能力授权列表，见下表；未声明的能力调用会抛 `PermissionError` |
+| `@keybinding` | 否 | 插件第一条命令的默认快捷键，如 `Ctrl+Alt+T` |
+| `@order` | 否 | 加载顺序，越大越靠后，缺省 100 |
+| `@priority` | 否 | 加载排序的第二关键字，缺省 0 |
+| `@menu` | 否 | 命令去处：`main`（命令面板 + 快捷键）、`settings`（仅设置页）、`palette`（仅命令面板）、`hidden`（静默，仅快捷键 / `commands.execute`） |
+
+多文件插件使用 `plugin.json`：
+
+```json
+{
+  "id": "my-plugin",
+  "name": "我的插件",
+  "main": "main.js",
+  "grant": ["editor.read", "editor.write", "ui.status"],
+  "api": "1.2",
+  "priority": 0,
+  "when": ["markdown"],
+  "menu": "main",
+  "events": ["command", "change:5"]
+}
+```
+
+`plugin.json` 中的 `id`、`name`、`grant`、`api`、`priority`、`when`、`menu`、`events` 会覆盖脚本头部中的同名项；`main` 指向入口脚本。
+
+## 命令
+
+插件用 `commands.register(id, fn)` 注册命令，命令 id 在单个插件内唯一：
+
+```javascript
+commands.register("sort-lines", function () {
+  const sel = editor.getSelection();
+  if (!sel || sel.empty) return ui.notify("请先选中多行", "warn");
+  const text = editor.getText().slice(sel.start, sel.end);
+  const lines = text.split(/\r\n|\n|\r/).sort((a, b) => a.localeCompare(b));
+  return editor.replaceRange(sel.start, sel.end, lines.join(editor.eol()));
+});
+```
+
+- 命令出现在命令面板，标题形如「插件: <插件名> / <命令 id>」
+- `@keybinding` 只作用于第一条注册的命令；其余命令可在「选项 → 设置 → 快捷键」中绑定，键名为 `plugin:<id>:<command>`
+- `commands.execute(id, ...args)` 直接在当前沙箱内同步调用函数（不会经过 Host 线程）
+- `commands.getAll()` 返回已注册命令 id 数组
+
+## 事件
+
+在 `@events` 中声明事件名后，用 `events.on(name, fn)` 注册处理函数：
+
+```javascript
+// @events beforeSave change:5
+// @grant  editor.read ui.notify
+
+events.on("change", function (ev) {
+  console.log("语言:", ev.language);
+});
+
+events.on("beforeSave", function (ev) {
+  if (editor.getText().length > 5_000_000) {
+    ui.notify("文件过大，取消保存", "warn");
+    return false; // 否决保存
+  }
+});
+```
+
+事件参数是一个对象，至少包含 `language`、`path`、`eol`、`encoding` 等当前文档上下文：
+
+| 事件 | 时机 | 附加字段 | 返回值 |
+|-|-|-|-|
+| `start` | 所有插件加载完成后，对当前文档触发一次 | 无 | 忽略 |
+| `open` | 文件打开后 | 无 | 忽略 |
+| `close` | 标签页关闭前 | 无 | 忽略 |
+| `beforeSave` | 写入磁盘前 | `path` | 返回 `false` 否决保存 |
+| `afterSave` | 写入磁盘后 | `path` | 忽略 |
+| `change` | 文本变化（按 `plugins.on_change_budget_ms` 节流） | 无 | 忽略 |
+| `cursorMove` | 光标 / 选区变化 | 无 | 忽略 |
+| `command` | 任意菜单 / 面板命令执行后 | `command`（命令键名） | 忽略 |
+
+补充规则：
+
+- `change` 在文档大于 4MB 时会跳过（宿主侧节流），单次事件快照大于 16MB 时整条事件不发送
+- 多个插件订阅同一事件时，按 `事件名:优先级` 从高到低调用；同优先级按加载顺序
+- `@when` 不匹配当前语言时，插件不会收到事件
+- 事件处理函数内同样可以排队编辑、装饰、写状态栏、写 storage
+
+## 能力授权（默认全关）
+
+| 能力 | 说明 |
+|-|-|
+| `editor.read` | `getText/getLine/lineCount/getSelection/getCursor/activeFile/eol/encoding/language` |
+| `editor.write` | `setSelection/insertText/replaceRange/applyEdits/format` |
+| `editor.decorate` | `decorations.add/clear/clearAll` |
+| `ui.notify` | `ui.notify(msg, level)` |
+| `ui.status` | `status.set/clear/clearAll`（写入状态栏文本段） |
+| 未声明 | 调用时抛 `PermissionError: <capability>`，插件不会静默降级 |
+
+## API
+
+位置单位：**UTF-8 字节偏移（0-based）**；同时提供 `pos(line, col)` / `lineOf(offset)` 做行列与偏移互转。
+
+| 对象 | 成员 | 同步性 |
+|-|-|-|
+| `editor` | `getText()`、`getLine(n)`、`lineCount()`、`getSelection()`、`getCursor()`、`activeFile()`、`eol()`、`encoding()`、`language()` | 同步（命令开始时的快照） |
+| `editor` | `setSelection(a,b)`、`insertText(s)`、`replaceRange(a,b,s)`、`applyEdits([{from,to,text}])`、`format()` | `Promise`（帧边界应用） |
+| `decorations` | `add({from,to,style})`、`clear(h)`、`clearAll()` | 同步 |
+| `commands` | `register(id, fn)`、`execute(id, ...args)`、`getAll()` | 同步 |
+| `events` | `on(name, fn)`、`off(name, fn)` | 同步 |
+| `ui` | `notify(msg, level)`、`input(prompt)`、`pick(items)`、`panel(id, spec)` | 见说明 |
+| `status` | `set(id, text)`、`clear(id)`、`clearAll()` | 同步（下一帧显示） |
+| `storage` | `get(k)`、`set(k, v)` | 同步，落盘到 `plugin-data/<id>.json` |
+| `formatters` | `register(spec)`、`unregister(id)` | 同步（尚未接入格式化流程） |
+| `syntax` | `registerRules(language, rules)` | 同步（尚未接入高亮流程） |
+| `console` | `log/info/warn/error` | 同步，输出到状态栏与插件日志 |
+| 全局 | `feather.apiVersion`、`feather.version`、`pos(line, col)`、`lineOf(offset)` | 同步 |
+
+### editor 读写
+
+读取类方法都基于命令开始时的快照，命令内多次调用结果一致：
+
+```javascript
+const text = editor.getText();          // 全文
+const line = editor.getLine(3);         // 第 4 行（0-based）
+const count = editor.lineCount();
+const sel = editor.getSelection();      // { start, end, empty } 或 null
+const cursor = editor.getCursor();      // 字节偏移
+const path = editor.activeFile();       // 未保存时为 null
+const eol = editor.eol();               // "\r\n" / "\n"
+const lang = editor.language();         // "python" 等
+```
+
+写入类方法把操作排入队列，命令返回后由 UI 线程按顺序应用：
+
+```javascript
+editor.insertText("hello");
+editor.replaceRange(0, 5, "world");
+editor.applyEdits([
+  { from: 0, to: 3, text: "abc" },
+  { from: 10, to: 12, text: "xy" }
+]);
+```
+
+注意：
+
+- 同一命令内多次写入按调用顺序排队；替换操作的偏移以命令开始时的文本为准
+- `await editor.replaceRange(...)` 只等待操作入队，不等待 UI 应用；需要读取结果时，在后续事件 / 命令中重新调用 `editor.getText()`（宿主会在下一帧更新快照）
+- `editor.format()` 触发宿主格式化流程（与菜单「格式化文档」一致）
+
+### decorations
+
+```javascript
+decorations.clearAll();
+decorations.add({ from: 0, to: 5, style: "warn" });   // 返回句柄
+decorations.clear(handle);                            // 当前版本为占位实现
+```
+
+样式名由渲染层映射为语义色，推荐使用 `warn` / `underline` / `accent` 等宿主认识的名称。装饰随标签页关闭或 `clearAll()` 清除。
+
+### status（状态栏文本）
+
+插件可以向状态栏写入一段自定义文本，显示在状态栏中部（左侧文件名与提示之间）。适合显示模式、字数、构建状态、时间等信息。
+
+```javascript
+// @grant ui.status
+
+// 设置或更新一个文本段（同 id 覆盖）
+status.set("word-count", "字数: 1234");
+
+// 移除一个文本段
+status.clear("word-count");
+
+// 移除本插件写入的全部文本段
+status.clearAll();
+```
+
+- `id` 为插件内的文本段标识；相同 `id` 再次 `set` 会覆盖原文本
+- `text` 为空字符串等价于移除该段
+- 多个插件 / 多个段按写入顺序显示，用 ` · ` 分隔
+- 状态栏中间区域优先显示临时提示（toast）；提示消失后显示插件文本段
+- 插件被停用或卸载后，其文本段不会自动清理，建议在 `@events start` 或命令中主动 `clearAll()`
+
+示例：显示当前字数，并随 `change` 事件刷新：
+
+```javascript
+// ==FeatherPlugin==
+// @id word-count
+// @name 字数统计
+// @events change:1 open:1
+// @grant editor.read ui.status
+// ==/FeatherPlugin==
+
+function refresh() {
+  const n = editor.getText().replace(/\s/g, "").length;
+  status.set("word-count", "字数: " + n);
+}
+
+events.on("open", refresh);
+events.on("change", refresh);
+
+commands.register("word-count-now", refresh);
+```
+
+### ui.input / ui.pick
+
+这两个函数会打开应用内的命令面板并**等待用户操作**（最长 60 秒），返回 `Promise`：
+
+```javascript
+const name = await ui.input("请输入名称");
+if (name) {
+  const choice = await ui.pick(["覆盖", "跳过", "取消"]);
+  ui.notify(`name=${name}, choice=${choice}`);
+}
+```
+
+- `ui.input`：面板输入框内容原样返回；Esc 返回 `null`
+- `ui.pick`：从列表中选择一项文本返回；Esc 返回 `null`
+
+### ui.panel
+
+`ui.panel(id, spec)` 返回一个面板句柄，文本进入状态栏提示与插件日志（当前版本没有独立底部面板）：
+
+```javascript
+const panel = ui.panel("build", { text: "开始…" });
+panel.append("编译中");
+panel.setText("完成");
+panel.clear();
+```
+
+### storage
+
+按插件持久化的 JSON 键值存储，命令返回后自动落盘：
+
+```javascript
+const hits = (storage.get("hits") || 0) + 1;
+storage.set("hits", hits);
+```
+
+值可以是任意可 JSON 序列化的数据；读取时返回深拷贝后的对象。
+
+### console
+
+`console.log/info/warn/error` 输出到状态栏与插件日志（保留最近 200 条）。
+
+## 执行与隔离
+
+- 每个插件独立 QuickJS Runtime + Context，`set_memory_limit(32MB)`；一个插件超限只熔断自身
+- 命令超时默认 5s（`plugins.command_timeout_ms`），到期由中断处理器终止
+- 插件在独立 Host 线程执行，UI 线程在帧边界批量应用写入操作；Host 永不阻塞等待 UI
+- 插件无网络、无进程、无定时器 API
+
+## 安装、更新与校验
+
+- 「设置 → 插件 → 安装插件」选择 zip：调用系统 `tar.exe` 解压，校验清单后复制到 `<exe 同级>/plugins/<id>/`
+- 「检查更新」读取 `plugins_registry.json`（exe 同级），比较版本号
+- 「卸载插件」可删除 `plugins` 目录中的任意插件，包括随附的示例插件
+- 仓库提供 `tools/verify_plugins.py`：校验 id、版本、API、grant、事件名、重复 id
+
+```powershell
+python tools/verify_plugins.py
+```
+
+## 完整示例：TODO 下划线
+
+```javascript
+// ==FeatherPlugin==
+// @id          todo-underline
+// @name        TODO 下划线
+// @api         1.2
+// @grant       editor.read editor.decorate ui.notify ui.status
+// @events      change:5
+// @menu        main
+// ==/FeatherPlugin==
+
+function highlight() {
+  decorations.clearAll();
+  const text = editor.getText();
+  const re = /\b(TODO|FIXME)\b/g;
+  let m, count = 0;
+  while ((m = re.exec(text)) !== null) {
+    decorations.add({ from: m.index, to: m.index + m[0].length, style: "warn" });
+    count++;
+  }
+  status.set("todos", "TODO: " + count);
+  return count;
+}
+
+events.on("change", highlight);
+
+commands.register("highlight-todos", function () {
+  const count = highlight();
+  ui.notify("已标记 " + count + " 处", count ? "info" : "warn");
+});
+```
+
+## 调试建议
+
+1. 先只声明 `@grant editor.read`，用 `console.log` + 状态栏确认快照内容（语言、路径、选区）
+2. 用 `commands.register` 暴露一个手动命令，在命令面板中反复触发，缩短反馈循环
+3. 写入类操作执行后用 `status.set` 显示计划写入的范围，便于排查偏移
+4. 插件清单错误会显示在「设置 → 插件 → 加载失败」，先修复 `@id` / `@api` / JSON 格式
+5. 发布前运行 `python tools/verify_plugins.py`
+
+## 已知限制
+
+- `@match` 文件匹配目前只解析记录，加载与事件过滤实际以 `@when`（语言作用域）为准
+- `formatters.register` / `syntax.registerRules` 已接收但暂未接入格式化与高亮流程
+- `decorations.clear(handle)` 目前是占位实现；使用 `decorations.clearAll()` 清除全部装饰
+- `ui.panel` 目前是状态栏 + 日志视图，没有独立可停靠面板
+- 插件重启后加载，暂不支持脚本热重载
+- 写入类 API 的 `Promise` 在操作入队时即完成，不代表 UI 已应用；需要读取结果时请在后续事件 / 命令中重新读取

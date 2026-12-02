@@ -1,0 +1,16 @@
+{
+  "id": "batch",
+  "name": "Batch",
+  "extensions": ["bat", "cmd"],
+  "kind": "code",
+  "line_comments": ["::"],
+  "strings": ["\""],
+  "numbers": false,
+  "ignore_case": true,
+  "keywords": [
+    "echo", "set", "if", "else", "goto", "call", "exit", "for", "in", "do", "rem", "cd",
+    "dir", "copy", "move", "del", "start", "not", "exist", "errorlevel", "setlocal", "endlocal",
+    "pause", "shift", "pushd", "popd"
+  ],
+  "constants": []
+}

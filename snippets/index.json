@@ -1,0 +1,34 @@
+{
+  "snippets": [
+    {
+      "name": "Python: 主函数入口",
+      "language": "python",
+      "body": "def main() -> None:\n    ${cursor}\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    },
+    {
+      "name": "Python: try/except",
+      "language": "python",
+      "body": "try:\n    ${cursor}\nexcept Exception as e:\n    print(e)\n"
+    },
+    {
+      "name": "JavaScript: 箭头函数",
+      "language": "javascript",
+      "body": "const ${cursor} = (args) => {\n  \n};\n"
+    },
+    {
+      "name": "Rust: 单元测试",
+      "language": "rust",
+      "body": "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        ${cursor}\n    }\n}\n"
+    },
+    {
+      "name": "Markdown: 表格",
+      "language": "markdown",
+      "body": "| 列一 | 列二 |\n| --- | --- |\n| ${cursor} |  |\n"
+    },
+    {
+      "name": "HTML: div 容器",
+      "language": "html",
+      "body": "<div class=\"\">\n  ${cursor}\n</div>\n"
+    }
+  ]
+}

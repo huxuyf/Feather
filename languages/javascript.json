@@ -1,0 +1,21 @@
+{
+  "id": "javascript",
+  "name": "JavaScript",
+  "extensions": ["js", "mjs", "cjs", "jsx"],
+  "aliases": ["node", "nodejs"],
+  "grammar": "javascript",
+  "kind": "code",
+  "line_comments": ["//"],
+  "block_comment": ["/*", "*/"],
+  "strings": ["\"", "'", "`"],
+  "numbers": true,
+  "keywords": [
+    "function", "return", "if", "else", "for", "while", "do", "break", "continue", "var",
+    "let", "const", "new", "class", "extends", "super", "import", "export", "default",
+    "from", "try", "catch", "finally", "throw", "typeof", "instanceof", "in", "of", "this",
+    "async", "await", "yield", "interface", "type", "enum", "implements", "public",
+    "private", "protected", "readonly", "namespace", "declare", "switch", "case", "delete",
+    "void", "with", "debugger", "static", "get", "set"
+  ],
+  "constants": ["true", "false", "null", "undefined", "NaN", "Infinity"]
+}

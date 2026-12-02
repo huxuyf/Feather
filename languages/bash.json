@@ -1,0 +1,18 @@
+{
+  "id": "bash",
+  "name": "Shell",
+  "extensions": ["sh", "bash", "zsh", "fish"],
+  "aliases": ["shell", "console"],
+  "grammar": "bash",
+  "kind": "code",
+  "line_comments": ["#"],
+  "strings": ["\"", "'"],
+  "numbers": true,
+  "keywords": [
+    "if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac",
+    "function", "in", "return", "export", "local", "readonly", "declare", "echo", "source",
+    "select", "until"
+  ],
+  "constants": ["true", "false"],
+  "format": { "command": "shfmt", "args": [], "label": "shfmt" }
+}

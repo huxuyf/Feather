@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/feather-core",
+    "crates/feather-syntax",
+    "crates/feather-format",
+    "crates/feather-md",
+    "crates/feather-plugin",
+    "crates/feather-render",
+    "crates/feather-win",
+    "crates/feather-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Feather contributors"]
+repository = "https://github.com/feather-editor/feather"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+# 热点 crate（rope 布局 / 高亮扫描）单独提高优化等级
+[profile.release.package.feather-core]
+opt-level = 3

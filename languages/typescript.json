@@ -1,0 +1,21 @@
+{
+  "id": "typescript",
+  "name": "TypeScript",
+  "extensions": ["ts", "mts", "cts", "tsx"],
+  "grammar": "typescript",
+  "kind": "code",
+  "line_comments": ["//"],
+  "block_comment": ["/*", "*/"],
+  "strings": ["\"", "'", "`"],
+  "numbers": true,
+  "keywords": [
+    "function", "return", "if", "else", "for", "while", "do", "break", "continue", "var",
+    "let", "const", "new", "class", "extends", "super", "import", "export", "default",
+    "from", "try", "catch", "finally", "throw", "typeof", "instanceof", "in", "of", "this",
+    "async", "await", "yield", "interface", "type", "enum", "implements", "public",
+    "private", "protected", "readonly", "namespace", "declare", "switch", "case", "abstract",
+    "keyof", "infer", "is", "satisfies", "as", "delete", "void", "static", "get", "set"
+  ],
+  "constants": ["true", "false", "null", "undefined", "NaN", "Infinity"],
+  "type_keywords": ["string", "number", "boolean", "any", "unknown", "never", "void", "object", "symbol", "bigint"]
+}

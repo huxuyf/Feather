@@ -1,0 +1,34 @@
+{
+  "templates": [
+    {
+      "name": "Python 脚本",
+      "language": "python",
+      "body": "#!/usr/bin/env python3\n\"\"\"模块说明。\"\"\"\n\n\ndef main() -> None:\n    pass\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    },
+    {
+      "name": "HTML 页面",
+      "language": "html",
+      "body": "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>新页面</title>\n</head>\n<body>\n  <h1>Hello</h1>\n</body>\n</html>\n"
+    },
+    {
+      "name": "Markdown 文档",
+      "language": "markdown",
+      "body": "# 标题\n\n## 小节\n\n- 要点一\n- 要点二\n\n```python\nprint(\"hello\")\n```\n"
+    },
+    {
+      "name": "Rust 二进制",
+      "language": "rust",
+      "body": "fn main() {\n    println!(\"Hello, world!\");\n}\n"
+    },
+    {
+      "name": "Batch 脚本",
+      "language": "batch",
+      "body": "@echo off\nsetlocal\n\necho Hello\n\nendlocal\n"
+    },
+    {
+      "name": "JSON 配置",
+      "language": "json",
+      "body": "{\n  \"name\": \"example\",\n  \"version\": \"0.1.0\"\n}\n"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "sql",
+  "name": "SQL",
+  "extensions": ["sql"],
+  "aliases": ["mysql", "postgresql", "sqlite"],
+  "kind": "code",
+  "sample": "-- 统计每个部门的平均薪资\nSELECT d.name, AVG(e.salary) AS avg_salary\nFROM employees e\nJOIN departments d ON d.id = e.dept_id\nWHERE e.active = TRUE\nGROUP BY d.name\nHAVING AVG(e.salary) > 5000.00\nORDER BY avg_salary DESC;\n",
+  "line_comments": ["--"],
+  "block_comment": ["/*", "*/"],
+  "strings": ["'", "\""],
+  "numbers": true,
+  "ignore_case": true,
+  "keywords": [
+    "select", "from", "where", "insert", "into", "values", "update", "set", "delete",
+    "create", "table", "alter", "drop", "truncate", "index", "view", "materialized",
+    "join", "left", "right", "inner", "outer", "full", "cross", "natural", "on", "using",
+    "group", "by", "order", "having", "limit", "offset", "union", "all", "distinct",
+    "except", "intersect", "minus", "as", "and", "or", "not", "xor", "null", "is",
+    "like", "ilike", "similar", "in", "between", "exists", "any", "some",
+    "case", "when", "then", "else", "end", "if", "elseif", "elsif", "while", "loop",
+    "with", "recursive", "over", "partition", "window", "rows", "range", "preceding",
+    "following", "unbounded", "current", "row", "asc", "desc", "nulls", "first", "last",
+    "primary", "key", "foreign", "references", "default", "constraint", "unique",
+    "check", "cascade", "restrict", "action", "generated", "always", "identity",
+    "auto_increment", "temporary", "temp", "schema", "sequence", "trigger", "procedure",
+    "function", "returns", "returning", "declare", "cursor", "fetch",
+    "begin", "commit", "rollback", "savepoint", "transaction", "grant", "revoke",
+    "merge", "replace", "explain", "analyze", "vacuum", "pragma", "attach", "detach",
+    "cast", "convert", "interval", "collate", "escape", "isnull", "notnull", "nullif",
+    "coalesce", "count", "sum", "avg", "min", "max"
+  ],
+  "constants": ["true", "false", "null", "unknown"],
+  "type_keywords": [
+    "int", "integer", "tinyint", "smallint", "mediumint", "bigint", "serial", "smallserial", "bigserial",
+    "decimal", "numeric", "number", "float", "real", "double", "money",
+    "char", "nchar", "varchar", "varchar2", "nvarchar", "text", "clob", "nclob",
+    "binary", "varbinary", "blob", "bytea", "bit", "boolean", "bool",
+    "date", "time", "timetz", "datetime", "timestamp", "timestamptz", "year", "interval",
+    "json", "jsonb", "xml", "uuid", "enum", "inet", "cidr", "macaddr", "rowid"
+  ],
+  "rules": [
+    { "pattern": "@[A-Za-z_][A-Za-z0-9_]*", "style": "property" },
+    { "pattern": ":[A-Za-z_][A-Za-z0-9_]*", "style": "property" },
+    { "pattern": "\\b[A-Za-z_][A-Za-z0-9_]*\\.", "style": "property" },
+    { "pattern": "\\|\\||::|<>|!=|<=|>=|=", "style": "operator" }
+  ],
+  "format": { "command": "sqlfluff", "args": ["format", "--dialect", "ansi", "--nocolor", "-"], "label": "SQLFluff" }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "python",
+  "name": "Python",
+  "extensions": ["py", "pyw", "pyi"],
+  "aliases": ["python3", "py3"],
+  "sample": "def greet(name: str) -> str:\n    return f\"Hello, {name}\"\n",
+  "grammar": "python",
+  "kind": "code",
+  "line_comments": ["#"],
+  "strings": ["\"", "'"],
+  "numbers": true,
+  "keywords": [
+    "def", "class", "return", "if", "elif", "else", "for", "while", "break", "continue",
+    "import", "from", "as", "pass", "raise", "try", "except", "finally", "with", "lambda",
+    "yield", "global", "nonlocal", "assert", "del", "in", "is", "not", "and", "or", "async",
+    "await", "match", "case"
+  ],
+  "constants": ["True", "False", "None", "self", "NotImplemented", "Ellipsis"],
+  "type_keywords": ["int", "str", "float", "bool", "bytes", "list", "dict", "set", "tuple"]
+}

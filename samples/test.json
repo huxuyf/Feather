@@ -1,0 +1,1 @@
+{"name":"Feather","version":"0.1.0","features":["editor","highlight","plugin","preview"],"limits":{"memoryMB":80,"startupMs":300},"enabled":true}

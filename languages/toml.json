@@ -1,0 +1,11 @@
+{
+  "id": "toml",
+  "name": "TOML",
+  "extensions": ["toml"],
+  "kind": "code",
+  "line_comments": ["#"],
+  "strings": ["\"", "'"],
+  "numbers": true,
+  "keywords": ["true", "false"],
+  "constants": ["true", "false"]
+}

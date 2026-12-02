@@ -1,0 +1,7 @@
+{
+  "id": "plain",
+  "name": "Plain Text",
+  "extensions": ["txt"],
+  "aliases": ["text"],
+  "kind": "plain"
+}
