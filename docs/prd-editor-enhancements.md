@@ -2,8 +2,8 @@
 
 | 项 | 内容 |
 |-|-|
-| 文档版本 | v1.1(2026-12-02) |
-| 需求来源 | Zed 借鉴分析(FE-1~FE-11,经代码核对确认均为净新增);Helix 借鉴分析(v1.1 增补:新增 FE-12~FE-14,FE-1/2/3/6/8/11 对照补充) |
+| 文档版本 | v1.2(2026-12-02) |
+| 需求来源 | Zed 借鉴分析(FE-1~FE-11,经代码核对确认均为净新增);Helix 借鉴分析(v1.1 增补:新增 FE-12~FE-14,FE-1/2/3/6/8/11 对照补充);Notepad++ 借鉴分析(v1.2 增补:新增 FE-15;核实「启动会话恢复」「定期快照备份」已由既有机制完整覆盖,不立项) |
 | 适用基线 | 仓库现状:crates 8 个、插件 API v1.2、README 所列功能与性能口径 |
 | 读者 | 本项目开发者(可直接照此开发) |
 | 关联文档 | [README.md](../README.md) · [docs/plugin-api.md](plugin-api.md) · [docs/language-api.md](language-api.md) |
@@ -39,6 +39,7 @@
 | FE-12 | 数字递增/递减 | **插件**(附录 C) | M3 | 内核 0 行;插件 JS ≈60–80 行 |
 | FE-13 | Markdown 代码围栏嵌入高亮 | 内核 | M4 | ≈300–400 行 |
 | FE-14 | 主题继承与调色板 | 内核 | M4 | ≈100–150 行 |
+| FE-15 | Ctrl+Tab 最近使用(MRU)文档切换 | 内核 | M3 | ≈75–100 行 |
 
 ### 2.2 实现形态判定(为什么 FE-10、FE-12 走插件)
 
@@ -60,6 +61,7 @@
 | FE-12 | **插件** | 「读 → 变换 → 写回」已被 API 完整覆盖:`editor.read`(getCursor/getLine)+ `editor.write`(replaceRange/setSelection);sort-lines 示例插件已验证同模式,零内核改动 |
 | FE-13 | 内核 | 高亮属解析/渲染层;需访问语言注册表与各语言高亮路径,`decorations` 只做语义色装饰无法接管 |
 | FE-14 | 内核 | 修改对象就是主题加载器本身(`feather-render/src/theme.rs`);插件无文件与主题 API |
+| FE-15 | 内核 | 标签页激活顺序是应用层状态,切换须与标签页关闭/重定向逻辑联动;插件 API 无标签页枚举与激活能力 |
 
 ### 2.3 非目标(本期不做)
 
@@ -72,6 +74,7 @@
 - Minimap(需扩展离屏渲染管线)
 - 键位 when 上下文表达式(需重设计快捷键匹配层)
 - 字形 shaping 缓存(性能专项,非功能点,单独立项)
+- Ctrl+Tab 按住弹出文档预览浮层(npp 式 overlay;需浮层面板 UI,后续单独立项)
 
 ---
 
@@ -367,6 +370,31 @@
 
 ---
 
+### FE-15 Ctrl+Tab 最近使用(MRU)文档切换
+
+**概述**:`Ctrl+Tab` / `Ctrl+Shift+Tab` 按最近使用顺序在打开的标签页间循环切换,可配置退化为按标签页顺序循环。对应 Notepad++ 的「切换文档时按最近使用顺序」。
+
+**核实结论**(Notepad++ 借鉴分析时逐项对照过代码,防重复立项):该轮候选中的「启动会话恢复」与「定期快照备份」已由既有机制完整覆盖——`session.json`(v2)恢复标签页列表、活动标签、每页光标(`sel.head`)与滚动位置(`scroll_y`/`wrap_top`/`wrap_off`),未保存与无路径文档内容经 `crash/tabN.txt` 恢复;`crash/` 快照由 1 秒共享定时器驱动、签名去重增量写、单页 50MB 上限,强度不低于 Notepad++ 的 smart backup。两者不立项;本 FE 为该轮分析唯一净新增。
+
+**FR-15.1** 新命令 `file.nextTab`(label「下一文档(最近使用)」,accel `Ctrl+Tab`)与 `file.prevTab`(label「上一文档(最近使用)」,accel `Ctrl+Shift+Tab`);两键位当前均未绑定(全仓库无 `Ctrl+Tab` 绑定),纯增量,不覆盖任何既有键。
+**FR-15.2** MRU 状态:内存维护打开标签页的激活顺序(最近激活在前),入口为标签页激活处(点击、关闭后重定向);会话恢复后初始化为已恢复的标签页顺序(活动标签最前)。不落盘、不新增数据文件,随会话机制各管各的。
+**FR-15.3** 切换行为:`file.nextTab` 切到 MRU 序列中当前文档之后一项,`file.prevTab` 切到之前一项;每次按下立即完成切换(非预览式);仅一个标签页或无标签页时为空操作。
+**FR-15.4** 关闭修正:关闭标签页时从 MRU 移除该项并修正其后索引(MRU 以标签页下标为键,与现有 `tabs: Vec` 下标体系一致)。
+**FR-15.5** 新设置键 `editor.ctrl_tab_mru: bool`,默认 `true`;`false` 时两命令退化为按标签页顺序循环(对应 Notepad++ 的顺序切换选项)。
+**FR-15.6** MRU 顺序维护以纯结构实现(置顶、按索引移除并修正、按当前项取前/后项),与渲染、窗口解耦,便于单测。
+
+**改动范围**:`feather-app/src/app.rs`(MruList 纯结构 + 两命令 CmdDef 与分发 + 激活/关闭/会话恢复接线 ≈70–90 行)+ `feather-core/src/settings.rs`(字段 ≈5 行)。合计 ≈75–100 行。
+
+**AC-15.1** 依次激活标签 1→2→3 后按 `Ctrl+Tab` 回到 2,再按回到 1;`Ctrl+Shift+Tab` 反向。
+**AC-15.2** 关闭任一标签后,切换在余下标签页中无跳过、无越界;连续关闭至仅剩一页时按键为空操作。
+**AC-15.3** `editor.ctrl_tab_mru: false` 时退化为标签页顺序循环。
+**AC-15.4** 会话恢复后首次切换顺序正确(活动标签的后一页优先)。
+**AC-15.5** 既有快捷键(`Ctrl+Shift+.` 命令面板、`Ctrl+W` 关闭标签页等)不受影响;`cargo test -p feather-app` 覆盖 MRU 纯结构(置顶/移除修正/双向循环)。
+
+**Notepad++ 对照补充**:Notepad++ 的 Ctrl+Tab 为按住弹出文档列表浮层、松开提交的两段式交互;FE-15 取其「最近使用序」语义、先做单段立即切换(改动量约一个数量级之差),浮层式交互列入 2.3 非目标,待面板浮层 UI 立项后再叠加。
+
+---
+
 ## 5. 配置与数据变更汇总
 
 ### 5.1 `settings.jsonc` 新增键(全部可选,缺省 = 现状)
@@ -380,6 +408,7 @@
 | `theme_mode` | `"off" \| "system"` | `"off"` | FE-11 |
 | `theme_light` | string | `"light"` | FE-11 |
 | `theme_dark` | string | `"dark"` | FE-11 |
+| `editor.ctrl_tab_mru` | bool | `true` | FE-15 |
 
 ### 5.2 `languages/<id>.json` 新增键
 
@@ -402,12 +431,15 @@
 | key | label | accel | 归属 |
 |-|-|-|-|
 | `edit.matching_bracket` | 转到配对括号 | `Ctrl+Shift+\` | FE-2 |
+| `file.nextTab` | 下一文档(最近使用) | `Ctrl+Tab` | FE-15 |
+| `file.prevTab` | 上一文档(最近使用) | `Ctrl+Shift+Tab` | FE-15 |
 
 ### 5.5 兼容性规则
 
 - 旧 `settings.jsonc`(无新键)与旧主题 JSON(无新键)解析、行为均不变;首次运行自动生成的默认文件追加新键并写默认值。
 - 插件 API 保持 1.2;现有 7 个示例插件不受任何影响。
 - 31 个文件关联、崩溃备份、会话恢复、`--bench --json` 等既有机制不改语义。
+- `Ctrl+Tab`/`Ctrl+Shift+Tab` 当前未绑定任何功能,新增默认键位为纯增量;不满足时可用 `editor.ctrl_tab_mru: false` 退化为标签页顺序循环,或在快捷键设置中解绑。
 
 ---
 
@@ -417,14 +449,14 @@
 |-|-|-|
 | M1 热重载专项 | FE-5、FE-4 | 砍掉 README「当前限制」的「插件重启后加载」与配置需重启两条 |
 | M2 保存安全专项 | FE-6、FE-7(合并开发,共享定时器与 dirty 判定) | 外部修改不丢、防丢闭环 |
-| M3 编辑体验 | FE-1、FE-2、FE-8、FE-9、FE-12(插件) | 编辑/阅读基础体验补齐 |
+| M3 编辑体验 | FE-1、FE-2、FE-8、FE-9、FE-12(插件)、FE-15 | 编辑/阅读基础体验补齐 |
 | M4 收尾 | FE-3、FE-11、FE-13、FE-14、FE-10(插件) | 输入便利、渲染与主题增强、系统集成 |
 
 ---
 
 ## 7. 测试与验收总则
 
-1. **单元测试**(`cargo test -p feather-core`,任意平台):`bracket_match`(FE-2)、`fuzzy` 评分(FE-1)、autosave 触发判定(FE-7)、缩进列计算(FE-9)、围栏标记 → 语言映射与围栏块区间提取(FE-13)、主题继承链与调色板展开(FE-14);`cargo test -p feather-plugin` 覆盖增量 reload 差异集(FE-5)。
+1. **单元测试**(`cargo test -p feather-core`,任意平台):`bracket_match`(FE-2)、`fuzzy` 评分(FE-1)、autosave 触发判定(FE-7)、缩进列计算(FE-9)、围栏标记 → 语言映射与围栏块区间提取(FE-13)、主题继承链与调色板展开(FE-14);`cargo test -p feather-plugin` 覆盖增量 reload 差异集(FE-5);`cargo test -p feather-app` 覆盖 MRU 纯结构(置顶/移除修正/双向循环,FE-15)。
 2. **手动验收**:逐条执行各 FE 的 AC;重点覆盖 AC-4.3(坏 JSON)、AC-6.2~6.4(外部修改三场景)、AC-5.3(错误插件)。
 3. **性能回归**:每个里程碑跑 `feather.exe --bench --json`,对比启动、首帧、内存基线;确认 1 秒定时器空闲开销不影响帧预算。
 4. **兼容回归**:用不含新键的旧 `settings.jsonc`、旧主题 JSON 启动,确认全部现状行为不变;设置面板各原有开关不受影响。
