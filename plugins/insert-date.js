@@ -3,7 +3,6 @@
 // @name        插入日期时间
 // @version     1.0.0
 // @match       *
-// @events      command
 // @grant       editor.write ui.notify
 // @order       130
 // ==/FeatherPlugin==

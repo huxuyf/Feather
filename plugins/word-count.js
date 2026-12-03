@@ -3,7 +3,6 @@
 // @name        字数统计
 // @version     1.0.0
 // @match       *
-// @events      command
 // @grant       editor.read ui.notify
 // @order       140
 // ==/FeatherPlugin==

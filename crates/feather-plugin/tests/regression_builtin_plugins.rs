@@ -1,0 +1,380 @@
+//! 内置插件与 prelude 偏移换算的回归测试。
+//!
+//! 背景：快照 cursor/sel 与 replaceRange/setSelection/decorations 的偏移
+//! 契约是 UTF-8 字节（docs/plugin-api.md），但 prelude 的 pos/lineOf 曾按
+//! JS `.length`（UTF-16 码元）累加，插件里也普遍用 `getText().slice` 解释
+//! 字节偏移——纯 ASCII 文档两者相等、全部正常，含中文文档则算错范围：
+//! sort-lines/trim-trailing-space/md-table-align 可损坏文档，
+//! duplicate-line/smart-home/increment-number 功能失效，todo-highlight 错位。
+//! 本文件用仓库 `plugins/` 下的真实插件 + 含中文快照锁定修复后行为。
+
+use feather_plugin::{HostEvent, PluginHost, PluginOp, PluginSnapshot, SelectionInfo};
+
+fn plugins_dir() -> std::path::PathBuf {
+    let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    p.pop();
+    p.pop();
+    p.join("plugins")
+}
+
+fn snap(
+    text: &str,
+    lines: Vec<&str>,
+    cursor: usize,
+    sel: Option<(usize, usize)>,
+) -> PluginSnapshot {
+    PluginSnapshot {
+        text: text.to_string(),
+        lines: lines.into_iter().map(String::from).collect(),
+        sel: sel.map(|(start, end)| SelectionInfo {
+            start,
+            end,
+            empty: start == end,
+        }),
+        cursor,
+        eol: "\n".to_string(),
+        language: "markdown".to_string(),
+        ..Default::default()
+    }
+}
+
+fn wait_loaded(host: &PluginHost) -> Vec<feather_plugin::PluginInfo> {
+    for _ in 0..200 {
+        for ev in host.poll() {
+            if let HostEvent::Loaded(infos) = ev {
+                return infos;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    panic!("插件加载超时");
+}
+
+fn run_cmd(host: &PluginHost, plugin: &str, cmd: &str, snapshot: PluginSnapshot) -> Vec<PluginOp> {
+    host.execute(plugin, cmd, snapshot);
+    for _ in 0..300 {
+        for ev in host.poll() {
+            match ev {
+                HostEvent::Ops { plugin: p, ops, .. } if p == plugin => return ops,
+                HostEvent::Error { plugin: p, message } if p == plugin => {
+                    panic!("插件 {plugin} 执行出错: {message}");
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("插件 {plugin} 命令 {cmd} 执行超时");
+}
+
+fn replace_of(ops: &[PluginOp]) -> Option<(usize, usize, &str)> {
+    ops.iter().find_map(|o| match o {
+        PluginOp::Replace { a, b, text } => Some((*a, *b, text.as_str())),
+        _ => None,
+    })
+}
+
+#[test]
+fn all_loaded_without_error() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    let infos = wait_loaded(&host);
+    let ids: Vec<&str> = infos.iter().map(|i| i.id.as_str()).collect();
+    for id in [
+        "duplicate-line",
+        "increment-number",
+        "insert-date",
+        "md-table-align",
+        "smart-home",
+        "sort-lines",
+        "todo-highlight",
+        "trim-trailing-space",
+        "word-count",
+    ] {
+        let info = infos
+            .iter()
+            .find(|i| i.id == id)
+            .unwrap_or_else(|| panic!("缺少插件 {id}，实际: {ids:?}"));
+        assert!(info.error.is_none(), "插件 {id} 加载报错: {:?}", info.error);
+        assert!(!info.commands.is_empty(), "插件 {id} 未注册任何命令");
+    }
+    host.shutdown();
+}
+
+#[test]
+fn prelude_pos_lineof_are_byte_accurate_with_cjk() {
+    // 独立探针插件：把 lineOf/pos 的结果通过 notify 传回断言。
+    let base = std::env::temp_dir().join(format!("feather-prelude-test-{}", std::process::id()));
+    let dir = base.join("plugins");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("probe.js"),
+        r#"// ==FeatherPlugin==
+// @id probe
+// @grant editor.read ui.notify
+// ==/FeatherPlugin==
+commands.register("probe", function () {
+  const cursor = editor.getCursor();
+  const ln = lineOf(cursor);
+  const line = editor.getLine(ln);
+  ui.notify(JSON.stringify({
+    ln: ln,
+    ls: pos(ln, 0),
+    le: pos(ln, line.length),
+  }));
+});
+"#,
+    )
+    .unwrap();
+    let mut host = PluginHost::spawn(vec![dir], base.join("data"), 64, 5000);
+    wait_loaded(&host);
+    // "中文\nAB CD\n"：第 1 行 6 字节 + \n，第 2 行起始字节 7，"AB CD" 5 字节。
+    // 光标停在 'D'（字节 11）：lineOf 应为 1，pos(1,0)=7，pos(1,len)=12。
+    let ops = run_cmd(
+        &host,
+        "probe",
+        "probe",
+        snap("中文\nAB CD\n", vec!["中文", "AB CD", ""], 11, None),
+    );
+    let msg = ops
+        .iter()
+        .find_map(|o| match o {
+            PluginOp::Notify { msg, .. } => Some(msg.clone()),
+            _ => None,
+        })
+        .expect("应产生 notify");
+    assert_eq!(msg, r#"{"ln":1,"ls":7,"le":12}"#, "pos/lineOf 应按字节换算");
+    host.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sort_lines_cjk_and_trailing_eol() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    // 含中文前置行：选第 2~3 行 "b\na"（字节 7..10），应得 "a\nb"。
+    let ops = run_cmd(
+        &host,
+        "sort-lines",
+        "sort-lines",
+        snap("中文\nb\na", vec!["中文", "b", "a"], 7, Some((7, 10))),
+    );
+    assert_eq!(replace_of(&ops), Some((7, 10, "a\nb")), "{ops:?}");
+    // 选区含末尾换行：空段不应被排到最前。
+    let ops = run_cmd(
+        &host,
+        "sort-lines",
+        "sort-lines",
+        snap("b\na\n", vec!["b", "a", ""], 0, Some((0, 4))),
+    );
+    assert_eq!(replace_of(&ops), Some((0, 4, "a\nb\n")), "{ops:?}");
+    host.shutdown();
+}
+
+#[test]
+fn trim_trailing_space_cjk() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    // 全文 11 字节（JS 长度只有 7）：替换范围必须是 0..11。
+    let ops = run_cmd(
+        &host,
+        "trim-trailing-space",
+        "trim-trailing-space",
+        snap("中文\nx  \n", vec!["中文", "x  ", ""], 0, None),
+    );
+    assert_eq!(replace_of(&ops), Some((0, 11, "中文\nx\n")), "{ops:?}");
+    host.shutdown();
+}
+
+#[test]
+fn duplicate_line_cjk_and_midline() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    // 前置行含中文：光标在第 2 行行首（字节 7），应复制 "AB"。
+    let ops = run_cmd(
+        &host,
+        "duplicate-line",
+        "duplicate-line",
+        snap("中文\nAB\n", vec!["中文", "AB", ""], 7, None),
+    );
+    assert_eq!(replace_of(&ops), Some((9, 9, "\nAB")), "{ops:?}");
+    // 光标在行中：复制整行插到行尾，不得截断原文。
+    let ops = run_cmd(
+        &host,
+        "duplicate-line",
+        "duplicate-line",
+        snap("ABCD\n", vec!["ABCD", ""], 2, None),
+    );
+    assert_eq!(replace_of(&ops), Some((4, 4, "\nABCD")), "{ops:?}");
+    host.shutdown();
+}
+
+#[test]
+fn smart_home_cjk() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    // 光标在第 2 行 'o'（字节 10），Home 应跳到 'c'（字节 9）。
+    let ops = run_cmd(
+        &host,
+        "smart-home",
+        "smart-home",
+        snap("中文\n  code\n", vec!["中文", "  code", ""], 10, None),
+    );
+    assert!(
+        ops.iter().any(|o| matches!(o, PluginOp::SetSelection { a: 9, b: 9 })),
+        "{ops:?}"
+    );
+    host.shutdown();
+}
+
+#[test]
+fn increment_number_cjk() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    // 光标在第 2 行数字 '0'（字节 15），"10" 占字节 14..16，应递增为 "11"。
+    let ops = run_cmd(
+        &host,
+        "increment-number",
+        "increment",
+        snap("中文\n计数 10\n", vec!["中文", "计数 10", ""], 15, None),
+    );
+    assert_eq!(replace_of(&ops), Some((14, 16, "11")), "{ops:?}");
+    host.shutdown();
+}
+
+#[test]
+fn todo_highlight_cjk() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    // "TODO" 的 JS 下标是 3，字节偏移是 7..11。
+    let ops = run_cmd(
+        &host,
+        "todo-highlight",
+        "highlight-todos",
+        snap("中文 TODO\n", vec!["中文 TODO", ""], 0, None),
+    );
+    assert!(ops.iter().any(|o| matches!(o, PluginOp::ClearDecorations)), "{ops:?}");
+    assert!(
+        ops.iter().any(|o| matches!(o, PluginOp::Decorate { from: 7, to: 11, .. })),
+        "{ops:?}"
+    );
+    host.shutdown();
+}
+
+#[test]
+fn md_table_align_cjk_and_escapes() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    // 表格前有中文行：表格占字节 7..28，对齐结果不得越界或删表。
+    let ops = run_cmd(
+        &host,
+        "md-table-align",
+        "md-table-align",
+        snap(
+            "中文\n|a|bb|\n|-|--|\n|c|d |\n",
+            vec!["中文", "|a|bb|", "|-|--|", "|c|d |", ""],
+            7,
+            Some((7, 28)),
+        ),
+    );
+    assert_eq!(
+        replace_of(&ops),
+        Some((7, 28, "| a   | bb  |\n| --- | --- |\n| c   | d   |\n")),
+        "{ops:?}"
+    );
+    // CJK 单元格按显示宽度（记 2 列）对齐；无分隔行时不生成虚线行。
+    // 全文 18 字节：|名称|值|=12、\n=1、|x|y|=5。
+    let ops = run_cmd(
+        &host,
+        "md-table-align",
+        "md-table-align",
+        snap(
+            "|名称|值|\n|x|y|",
+            vec!["|名称|值|", "|x|y|"],
+            0,
+            Some((0, 18)),
+        ),
+    );
+    // "名称"=4 列 → 列宽 max(3,4)=4；"值"=2 列 → 列宽 3。
+    assert_eq!(
+        replace_of(&ops),
+        Some((0, 18, "| 名称 | 值  |\n| x    | y   |")),
+        "{ops:?}"
+    );
+    host.shutdown();
+}
+
+#[test]
+fn insert_date_and_word_count_still_work() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    let ops = run_cmd(
+        &host,
+        "insert-date",
+        "insert-date",
+        snap("abc", vec!["abc"], 3, None),
+    );
+    assert!(ops.iter().any(|o| matches!(o, PluginOp::Insert { .. })), "{ops:?}");
+    assert!(ops.iter().any(|o| matches!(o, PluginOp::Notify { .. })), "{ops:?}");
+
+    let ops = run_cmd(
+        &host,
+        "word-count",
+        "word-count",
+        snap("中文 abc\n", vec!["中文 abc", ""], 0, None),
+    );
+    let notify = ops
+        .iter()
+        .find_map(|o| match o {
+            PluginOp::Notify { msg, .. } => Some(msg.clone()),
+            _ => None,
+        })
+        .expect("应产生通知");
+    assert!(notify.contains("单词 2"), "{notify}");
+    host.shutdown();
+}

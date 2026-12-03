@@ -1083,16 +1083,32 @@ const PRELUDE: &str = r#"
     }
   };
 
+  // 快照偏移单位是 UTF-8 字节（docs/plugin-api.md），JS 字符串的 .length 是
+  // UTF-16 码元数，两者对非 ASCII 文本不相等；行列换算必须按字节宽累加。
+  var __byteLen = function (s) {
+    var b = 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      b += c >= 0xdc00 ? 0 : c >= 0xd800 ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    }
+    return b;
+  };
+  // pos(line, col)：col 为行内 JS 字符下标，返回该位置的字节偏移。
   globalThis.pos = function (line, col) {
     let off = 0;
-    for (let i = 0; i < line && i < __snap.lines.length; i++) off += __snap.lines[i].length + (__snap.eol || "\n").length;
-    return off + (col || 0);
+    for (let i = 0; i < line && i < __snap.lines.length; i++) {
+      off += __byteLen(__snap.lines[i]) + __byteLen(__snap.eol || "\n");
+    }
+    if (line < __snap.lines.length && col) {
+      off += __byteLen(__snap.lines[line].slice(0, col));
+    }
+    return off;
   };
   globalThis.lineOf = function (offset) {
     let acc = 0;
-    const eol = (__snap.eol || "\n").length;
+    const eolLen = __byteLen(__snap.eol || "\n");
     for (let i = 0; i < __snap.lines.length; i++) {
-      const next = acc + __snap.lines[i].length + eol;
+      const next = acc + __byteLen(__snap.lines[i]) + eolLen;
       if (offset < next) return i;
       acc = next;
     }

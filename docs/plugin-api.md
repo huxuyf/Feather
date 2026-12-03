@@ -139,7 +139,7 @@ events.on("beforeSave", function (ev) {
 
 ## API
 
-位置单位：**UTF-8 字节偏移（0-based）**；同时提供 `pos(line, col)` / `lineOf(offset)` 做行列与偏移互转。
+位置单位：**UTF-8 字节偏移（0-based）**；同时提供 `pos(line, col)` / `lineOf(offset)` 做行列与偏移互转（均按 UTF-8 字节累加，非 ASCII 文本安全）：`pos(line, col)` 的 `col` 是行内 JS 字符下标，返回该位置的字节偏移；`lineOf(offset)` 的 `offset` 是字节偏移，返回行号。注意 JS 字符串的 `.length`/`slice` 按 UTF-16 码元计，与字节偏移不相等，不要把字节偏移直接用于 `getText()` 结果的切片——用 `pos`/`lineOf`/`getLine` 换算。
 
 | 对象 | 成员 | 同步性 |
 |-|-|-|
