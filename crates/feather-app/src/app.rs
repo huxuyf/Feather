@@ -1807,9 +1807,7 @@ impl App {
                     self.settings.window.y = rc.top;
                     self.settings.window.width = rc.right - rc.left;
                     self.settings.window.height = rc.bottom - rc.top;
-                    self.settings.window.maximized = (wp.showCmd
-                        & windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32)
-                        != 0;
+                    self.settings.window.maximized = wp.showCmd == windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
                 }
             }
             return;
@@ -1830,8 +1828,7 @@ impl App {
                     self.settings.window.width = rc.right - rc.left;
                     self.settings.window.height = rc.bottom - rc.top;
                     self.settings.window.maximized =
-                        (wp.showCmd & windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32)
-                            != 0;
+                        wp.showCmd == windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
                 }
                 return;
             }
