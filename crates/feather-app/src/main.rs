@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 /// 从嵌入的 .ico 目录中挑选最贴近目标尺寸的帧（优先不小于目标的帧），
@@ -607,6 +607,11 @@ unsafe fn handle(
         WM_DISPLAYCHANGE => {
             // 显示器拔掉/分辨率变化后，把可能落到屏幕外的窗口移回可见区域。
             app.ensure_window_visible();
+            None
+        }
+        WM_SETTINGCHANGE => {
+            // 系统主题深浅色变化：跟随系统开启时自动切换 light/dark。
+            app.on_system_setting_change();
             None
         }
         WM_DESTROY => {

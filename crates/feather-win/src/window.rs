@@ -1,6 +1,7 @@
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -40,6 +41,29 @@ pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
             &value as *const _ as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
+    }
+}
+
+/// 系统应用是否处于深色模式（读 `AppsUseLightTheme`；读取失败默认按深色）。
+pub fn system_prefers_dark() -> bool {
+    unsafe {
+        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let value = w!("AppsUseLightTheme");
+        let mut data: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        );
+        if status.is_err() {
+            return true;
+        }
+        data == 0
     }
 }
 

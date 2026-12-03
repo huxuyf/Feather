@@ -121,6 +121,8 @@ pub const CMD_UNIQUE_LINES: u16 = 1116;
 pub const CMD_DELETE_BLANK_LINES: u16 = 1117;
 pub const CMD_SORT_NUMERIC: u16 = 1118;
 pub const CMD_REOPEN_CLOSED_TAB: u16 = 1119;
+/// 跟随系统深浅色。
+pub const CMD_THEME_FOLLOW_SYSTEM: u16 = 1120;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -301,6 +303,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_STATUS_BAR, key: "view.statusBar", label: "状态栏", accel: None },
     CmdDef { id: CMD_THEME_DARK, key: "view.themeDark", label: "暗色", accel: None },
     CmdDef { id: CMD_THEME_LIGHT, key: "view.themeLight", label: "亮色", accel: None },
+    CmdDef { id: CMD_THEME_FOLLOW_SYSTEM, key: "view.themeFollowSystem", label: "跟随系统深浅色", accel: None },
     CmdDef { id: CMD_THEME_SOLARIZED, key: "view.themeSolarized", label: "日光", accel: None },
     CmdDef { id: CMD_THEME_HC, key: "view.themeHighContrast", label: "高对比", accel: None },
     CmdDef { id: CMD_NEW_TEMPLATE, key: "file.newFromTemplate", label: "从模板新建…", accel: None },
@@ -887,9 +890,19 @@ impl App {
             Err(_) => (Settings::default(), None),
         };
         // 主题数据驱动：首次运行把内置主题写入用户目录，之后优先读用户主题。
+        // 「跟随系统」开启时按系统深浅色选择内置 light/dark。
         let theme_dirs = vec![config_dir.join("themes")];
         let _ = Theme::write_defaults(&config_dir.join("themes"));
-        let theme = Theme::load(&settings.theme, &theme_dirs);
+        let effective_theme = if settings.follow_system_theme {
+            if feather_win::system_prefers_dark() {
+                "dark"
+            } else {
+                "light"
+            }
+        } else {
+            settings.theme.as_str()
+        };
+        let theme = Theme::load(effective_theme, &theme_dirs);
 
         // 语言高亮完全由配置文件驱动；首次运行时把内置配置落盘，方便用户增删。
         let config_langs_dir = config_dir.join("languages");
@@ -3973,6 +3986,19 @@ impl App {
             CMD_THEME_DARK => self.set_theme("dark"),
             CMD_THEME_LIGHT => self.set_theme("light"),
             CMD_THEME_SOLARIZED => self.set_theme("solarized"),
+            CMD_THEME_FOLLOW_SYSTEM => {
+                self.settings.follow_system_theme = !self.settings.follow_system_theme;
+                if self.settings.follow_system_theme {
+                    self.apply_follow_system_theme();
+                }
+                self.persist_settings();
+                self.sync_menu_checks();
+                self.toast(if self.settings.follow_system_theme {
+                    "主题: 跟随系统深浅色"
+                } else {
+                    "主题: 跟随系统已关闭"
+                });
+            }
             CMD_SETTINGS => {
                 self.open_settings();
             }
@@ -4315,6 +4341,26 @@ impl App {
         self.sync_menu_checks();
         self.toast(format!("主题: {}", theme_label(name)));
         self.invalidate();
+    }
+
+    /// 「跟随系统」开启时按系统当前深浅色切换内置 light/dark 主题。
+    fn apply_follow_system_theme(&mut self) {
+        if !self.settings.follow_system_theme {
+            return;
+        }
+        let target = if feather_win::system_prefers_dark() {
+            "dark"
+        } else {
+            "light"
+        };
+        if self.settings.theme != target {
+            self.set_theme(target);
+        }
+    }
+
+    /// 系统主题变化（WM_SETTINGCHANGE）：跟随系统开启时重新评估。
+    pub fn on_system_setting_change(&mut self) {
+        self.apply_follow_system_theme();
     }
 
     fn persist_settings(&mut self) {
@@ -9275,6 +9321,8 @@ impl App {
             self.append_menu_item(view, CMD_LINE_NUMBERS, "显示行号");
             self.append_menu_item(view, CMD_STATUS_BAR, "状态栏");
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+            self.append_menu_item(theme, CMD_THEME_FOLLOW_SYSTEM, "跟随系统深浅色");
+            let _ = AppendMenuW(theme, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(theme, CMD_THEME_DARK, "暗色");
             self.append_menu_item(theme, CMD_THEME_LIGHT, "亮色");
             self.append_menu_item(theme, CMD_THEME_SOLARIZED, "日光");
@@ -9365,6 +9413,7 @@ impl App {
             set(CMD_LINE_NUMBERS, self.settings.editor.show_line_numbers);
             set(CMD_STATUS_BAR, self.settings.editor.show_status_bar);
             let theme = self.settings.theme.to_ascii_lowercase();
+            set(CMD_THEME_FOLLOW_SYSTEM, self.settings.follow_system_theme);
             set(CMD_THEME_DARK, theme == "dark");
             set(CMD_THEME_LIGHT, theme == "light");
             set(CMD_THEME_SOLARIZED, theme == "solarized");
