@@ -110,6 +110,12 @@ pub const CMD_CONVERT_UTF16: u16 = 1112;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
+/// 「插件」菜单项命令基址；每条插件命令菜单项依次占用一个 ID。
+pub const CMD_PLUGIN_MENU_BASE: u16 = 1200;
+/// 「插件」菜单最多列出的插件数量（防御性上限）。
+pub const PLUGIN_MENU_LIMIT: usize = 200;
+/// 「插件」菜单可分配命令 ID 的条目上限（超出部分不再响应点击）。
+pub const PLUGIN_MENU_CMD_LIMIT: usize = 1000;
 
 /// 主题名称与设置界面中并排选项的顺序一致。
 const THEME_NAMES: [&str; 4] = ["light", "dark", "solarized", "high-contrast"];
@@ -332,6 +338,27 @@ pub fn command_def(id: u16) -> Option<&'static CmdDef> {
     COMMANDS.iter().find(|c| c.id == id)
 }
 
+/// 「插件」菜单的条目来源：总开关开启、未被单独停用且未声明 `@menu hidden`
+/// 的插件，返回 (插件 id, 显示名, 命令列表)，按加载顺序排列。
+pub fn plugin_menu_entries(
+    infos: &[PluginInfo],
+    plugins_enabled: bool,
+    disabled: &[String],
+) -> Vec<(String, String, Vec<String>)> {
+    if !plugins_enabled {
+        return Vec::new();
+    }
+    infos
+        .iter()
+        .filter(|info| {
+            info.menu != feather_plugin::MenuPlacement::Hidden
+                && !disabled.iter().any(|item| item == &info.id)
+        })
+        .take(PLUGIN_MENU_LIMIT)
+        .map(|info| (info.id.clone(), info.name.clone(), info.commands.clone()))
+        .collect()
+}
+
 /// 解析后的快捷键组合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyCombo {
@@ -519,6 +546,8 @@ pub struct App {
     pub plugin_host: Option<PluginHost>,
     pub plugin_infos: Vec<PluginInfo>,
     pub plugin_keys: Vec<PluginKey>,
+    /// 「插件」菜单项命令 ID → (插件 id, 命令名) 的映射，随菜单重建刷新。
+    pub plugin_menu_cmds: Vec<(u16, String, String)>,
     pub console: Vec<String>,
     /// 插件写入状态栏的文本段（按写入顺序显示）。
     pub plugin_status: Vec<(String, String)>,
@@ -899,6 +928,7 @@ impl App {
             plugin_host,
             plugin_infos: Vec::new(),
             plugin_keys: Vec::new(),
+            plugin_menu_cmds: Vec::new(),
             console: Vec::new(),
             plugin_status: Vec::new(),
             ime_composition: None,
@@ -2156,6 +2186,7 @@ impl App {
         }
         self.settings.plugins.disabled.retain(|item| item != id);
         self.plugin_infos.retain(|item| item.id != id);
+        self.rebuild_menu();
         self.persist_settings();
         if self.settings_ui.active {
             self.rebuild_settings_groups();
@@ -2196,6 +2227,7 @@ impl App {
         }
         self.persist_settings();
         self.rebuild_settings_groups();
+        self.rebuild_menu();
     }
 
     pub fn save_session(&mut self) {
@@ -3549,6 +3581,21 @@ impl App {
     pub fn command(&mut self, id: u16) {
         if (CMD_RECENT_BASE..CMD_RECENT_BASE + RECENT_LIMIT as u16).contains(&id) {
             self.open_recent((id - CMD_RECENT_BASE) as usize);
+            return;
+        }
+        if (CMD_PLUGIN_MENU_BASE
+            ..CMD_PLUGIN_MENU_BASE + PLUGIN_MENU_CMD_LIMIT as u16)
+            .contains(&id)
+        {
+            if let Some((_, plugin, cmd)) = self
+                .plugin_menu_cmds
+                .iter()
+                .find(|(cid, _, _)| cid == &id)
+            {
+                let plugin = plugin.clone();
+                let cmd = cmd.clone();
+                self.execute_plugin_command(&plugin, &cmd);
+            }
             return;
         }
         match id {
@@ -5003,6 +5050,7 @@ impl App {
             SettingId::PluginEnabled => {
                 self.settings.plugins.enabled = !self.settings.plugins.enabled;
                 self.persist_settings();
+                self.rebuild_menu();
             }
             SettingId::PluginInstall => {
                 self.install_plugin_zip();
@@ -5914,6 +5962,7 @@ impl App {
                 HostEvent::Loaded(infos) => {
                     self.plugin_infos = infos;
                     self.rebuild_plugin_keys();
+                    self.rebuild_menu();
                     if self.palette.active {
                         self.rebuild_palette_items();
                         self.filter_palette();
@@ -5945,6 +5994,7 @@ impl App {
                     self.plugin_infos
                         .sort_by_key(|info| (info.order, info.id.clone()));
                     self.rebuild_plugin_keys();
+                    self.rebuild_menu();
                     if self.palette.active {
                         self.rebuild_palette_items();
                         self.filter_palette();
@@ -8855,6 +8905,63 @@ impl App {
             self.append_menu_item(options, CMD_SETTINGS, "设置…");
             let _ = AppendMenuW(menu, MF_POPUP, options.0 as usize, w!("选项"));
 
+            // 「插件」菜单：动态列出已启用的插件；禁用/删除后随菜单重建消失。
+            let plugins = CreatePopupMenu().unwrap_or_default();
+            self.plugin_menu_cmds.clear();
+            let entries = plugin_menu_entries(
+                &self.plugin_infos,
+                self.settings.plugins.enabled,
+                &self.settings.plugins.disabled,
+            );
+            for (id, name, commands) in &entries {
+                let label = wide(&name.replace('&', "&&"));
+                if commands.is_empty() {
+                    // 事件型插件没有可执行命令：仅列出名称并置灰。
+                    let _ = AppendMenuW(
+                        plugins,
+                        MF_STRING | MF_GRAYED,
+                        0,
+                        PCWSTR(label.as_ptr()),
+                    );
+                    continue;
+                }
+                if commands.len() == 1 {
+                    // 单命令插件：菜单项即插件，点击直接执行该命令。
+                    let cmd_id = CMD_PLUGIN_MENU_BASE + self.plugin_menu_cmds.len() as u16;
+                    self.plugin_menu_cmds
+                        .push((cmd_id, id.clone(), commands[0].clone()));
+                    let _ = AppendMenuW(
+                        plugins,
+                        MF_STRING,
+                        cmd_id as usize,
+                        PCWSTR(label.as_ptr()),
+                    );
+                    continue;
+                }
+                // 多命令插件：以插件名为子菜单，逐条列出命令。
+                let sub = CreatePopupMenu().unwrap_or_default();
+                for cmd in commands {
+                    if self.plugin_menu_cmds.len() >= PLUGIN_MENU_CMD_LIMIT {
+                        break;
+                    }
+                    let cmd_id = CMD_PLUGIN_MENU_BASE + self.plugin_menu_cmds.len() as u16;
+                    self.plugin_menu_cmds.push((cmd_id, id.clone(), cmd.clone()));
+                    let text = wide(&cmd.replace('&', "&&"));
+                    let _ = AppendMenuW(sub, MF_STRING, cmd_id as usize, PCWSTR(text.as_ptr()));
+                }
+                let _ = AppendMenuW(plugins, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
+            }
+            if entries.is_empty() {
+                let empty = wide("无插件");
+                let _ = AppendMenuW(
+                    plugins,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    PCWSTR(empty.as_ptr()),
+                );
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, plugins.0 as usize, w!("插件"));
+
             self.append_menu_item(help, CMD_ABOUT, "关于");
             let _ = AppendMenuW(menu, MF_POPUP, help.0 as usize, w!("帮助"));
 
@@ -8941,5 +9048,56 @@ mod markdown_tests {
         assert_eq!(parse_heading("####### 七级"), None);
         assert_eq!(parse_heading("#tag"), None);
         assert_eq!(parse_heading("正文"), None);
+    }
+}
+
+#[cfg(test)]
+mod plugin_menu_tests {
+    use super::*;
+
+    fn info(id: &str, menu: feather_plugin::MenuPlacement, commands: &[&str]) -> PluginInfo {
+        PluginInfo {
+            id: id.to_string(),
+            name: format!("插件-{id}"),
+            version: "1.0.0".to_string(),
+            path: PathBuf::new(),
+            commands: commands.iter().map(|s| s.to_string()).collect(),
+            keybinding: None,
+            events: Vec::new(),
+            grants: Vec::new(),
+            order: 0,
+            api: None,
+            when: Vec::new(),
+            menu,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn menu_lists_enabled_and_skips_hidden() {
+        let infos = vec![
+            info("a", feather_plugin::MenuPlacement::Main, &["cmd1"]),
+            info("b", feather_plugin::MenuPlacement::Hidden, &["cmd2"]),
+            info("c", feather_plugin::MenuPlacement::Main, &[]),
+        ];
+        let entries = plugin_menu_entries(&infos, true, &[]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "a");
+        assert_eq!(entries[0].2, vec!["cmd1".to_string()]);
+        // 事件型插件（无命令）仍列出，由菜单侧置灰。
+        assert!(entries[1].2.is_empty());
+    }
+
+    #[test]
+    fn menu_respects_disable_and_master_switch() {
+        let infos = vec![
+            info("a", feather_plugin::MenuPlacement::Main, &["x"]),
+            info("b", feather_plugin::MenuPlacement::Main, &["y"]),
+        ];
+        let entries = plugin_menu_entries(&infos, true, &["a".to_string()]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "b");
+        // 总开关关闭时全部不列出。
+        assert!(plugin_menu_entries(&infos, false, &[]).is_empty());
     }
 }
