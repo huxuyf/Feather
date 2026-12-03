@@ -1,12 +1,18 @@
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
 const CF_UNICODETEXT: u32 = 13;
+
+/// 剪贴板中是否含有可粘贴的文本格式（CF_UNICODETEXT）。
+/// 不打开剪贴板，可在菜单刷新等高频场景安全调用。
+pub fn clipboard_has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() }
+}
 
 pub fn clipboard_get_text() -> Option<String> {
     unsafe {

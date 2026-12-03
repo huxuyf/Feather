@@ -9262,7 +9262,7 @@ impl App {
         self.sync_menu_checks();
     }
 
-    /// 同步菜单项的 √ 状态（行号、换行、预览、主题等）与可用状态（按当前文档语言）。
+    /// 同步菜单项的 √ 状态（行号、换行、预览、主题等）并刷新可用状态。
     pub fn sync_menu_checks(&self) {
         unsafe {
             let menu = GetMenu(self.hwnd);
@@ -9284,17 +9284,100 @@ impl App {
             set(CMD_THEME_LIGHT, theme == "light");
             set(CMD_THEME_SOLARIZED, theme == "solarized");
             set(CMD_THEME_HC, theme == "high-contrast");
-            // 复制为 Word 富文本仅对 Markdown 文档有意义，其余置灰。
-            let is_markdown = self
-                .tab()
+            self.update_menu_enable_states(menu);
+        }
+    }
+
+    /// 按当前状态刷新菜单项的可用/置灰。`WM_INITMENUPOPUP` 在菜单弹出前
+    /// 传入弹出菜单句柄调用本函数（撤销栈、剪贴板等高频状态由此保证准确）；
+    /// `sync_menu_checks` 则传入主菜单栏兜底。按命令 ID 设置，不存在的 ID 自动忽略，
+    /// 因此复用命令 ID 的编辑器右键菜单也会得到一致的置灰。
+    pub fn update_menu_enable_states(&self, menu: HMENU) {
+        if menu.is_invalid() {
+            return;
+        }
+        unsafe {
+            let set = |id: u16, on: bool| {
+                let _ = EnableMenuItem(
+                    menu,
+                    id as u32,
+                    MF_BYCOMMAND | if on { MF_ENABLED } else { MF_GRAYED },
+                );
+            };
+            let tab = self.tab();
+            let has_tab = tab.is_some();
+            let editable = tab
+                .map(|t| !t.doc.readonly && t.readonly_reason.is_none())
+                .unwrap_or(false);
+            let is_markdown = tab
                 .map(|t| t.doc.language == "markdown")
                 .unwrap_or(false);
-            let _ = EnableMenuItem(
-                menu,
-                CMD_COPY_WORD as u32,
-                MF_BYCOMMAND | if is_markdown { MF_ENABLED } else { MF_GRAYED },
-            );
+            let has_path = tab.map(|t| t.doc.path.is_some()).unwrap_or(false);
+            let can_undo = tab.map(|t| t.doc.undo.can_undo()).unwrap_or(false);
+            let can_redo = tab.map(|t| t.doc.undo.can_redo()).unwrap_or(false);
+            let has_snippet = tab
+                .map(|t| {
+                    self.snippets
+                        .iter()
+                        .any(|s| s.language.is_empty() || s.language == t.doc.language)
+                })
+                .unwrap_or(false);
+            let preview_open = self.preview_is_open();
+
+            // 文件：保存/另存为/编码转换需有标签页，重新打开需已落盘。
+            set(CMD_SAVE, has_tab);
+            set(CMD_SAVE_AS, has_tab);
+            set(CMD_CONVERT_UTF8, has_tab);
+            set(CMD_CONVERT_GBK, has_tab);
+            set(CMD_CONVERT_UTF16, has_tab);
+            set(CMD_REOPEN_UTF8, has_path);
+            set(CMD_REOPEN_GBK, has_path);
+            set(CMD_REOPEN_UTF16, has_path);
+            set(CMD_CLOSE_TAB, has_tab);
+            // 编辑：撤销/重做看撤销栈；写类命令只读时置灰；粘贴看剪贴板。
+            set(CMD_UNDO, can_undo);
+            set(CMD_REDO, can_redo);
+            set(CMD_CUT, editable);
+            set(CMD_COPY, has_tab);
+            set(CMD_PASTE, editable && self.clipboard_pasteable());
+            set(CMD_SELECT_ALL, has_tab);
+            set(CMD_FIND, has_tab);
+            set(CMD_REPLACE, has_tab);
+            set(CMD_GOTO, has_tab);
+            set(CMD_MATCHING_BRACKET, has_tab);
+            set(CMD_EOL_LF, editable);
+            set(CMD_EOL_CRLF, editable);
+            set(CMD_EOL_CR, editable);
+            set(CMD_FORMAT_DOC, editable);
+            set(CMD_FORMAT_SEL, editable);
+            set(CMD_INSERT_SNIPPET, has_snippet);
+            for id in [
+                CMD_FMT_BOLD,
+                CMD_FMT_ITALIC,
+                CMD_FMT_STRIKE,
+                CMD_FMT_CODE,
+                CMD_FMT_H1,
+                CMD_FMT_H2,
+                CMD_FMT_H3,
+                CMD_FMT_BULLET,
+                CMD_FMT_ORDERED,
+                CMD_FMT_TASK,
+                CMD_FMT_QUOTE,
+            ] {
+                set(id, is_markdown && editable);
+            }
+            set(CMD_COPY_WORD, is_markdown);
+            // 查看：预览仅 Markdown，导出还需预览窗口已打开。
+            set(CMD_PREVIEW, is_markdown);
+            set(CMD_EXPORT_IMAGE, preview_open && is_markdown);
+            set(CMD_EXPORT_HTML, preview_open && is_markdown);
         }
+    }
+
+    /// 剪贴板中是否有当前文档可粘贴的内容（文本，或 Markdown 下的图片）。
+    fn clipboard_pasteable(&self) -> bool {
+        feather_win::clipboard_has_text()
+            || (self.markdown_active() && feather_win::clipboard_has_image())
     }
 }
 

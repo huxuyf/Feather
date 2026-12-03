@@ -27,11 +27,11 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HICON, IDC_ARROW, IsIconic, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    SendMessageW, ASFW_ANY, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    GetWindowRect, HICON, HMENU, IDC_ARROW, IsIconic, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassW, SendMessageW, ASFW_ANY, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
     LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_COPYDATA, WM_DESTROY,
+    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_INITMENUPOPUP,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
@@ -536,6 +536,12 @@ unsafe fn handle(
             let id = (wparam.0 & 0xFFFF) as u16;
             app.command(id);
             Some(LRESULT(0))
+        }
+        WM_INITMENUPOPUP => {
+            // 菜单弹出前按当前状态刷新置灰（wParam 为弹出菜单句柄）。
+            // 返回 None 交给 DefWindowProc 继续默认处理。
+            app.update_menu_enable_states(HMENU(wparam.0 as *mut _));
+            None
         }
         WM_COPYDATA => {
             let cds = &*(lparam.0 as *const CopyData);
