@@ -89,6 +89,7 @@ fn all_loaded_without_error() {
         "increment-number",
         "insert-date",
         "md-table-align",
+        "sel-tools",
         "smart-home",
         "sort-lines",
         "todo-highlight",
@@ -376,5 +377,64 @@ fn insert_date_and_word_count_still_work() {
         })
         .expect("应产生通知");
     assert!(notify.contains("单词 2"), "{notify}");
+    host.shutdown();
+}
+
+#[test]
+fn sel_tools_base64_and_url_roundtrip() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+
+    // Base64 编码含中文选区："中文A"（字节 4..11）→ 5Lit5paHQQ==
+    let ops = run_cmd(
+        &host,
+        "sel-tools",
+        "b64-encode",
+        snap("pre 中文A post", vec!["pre 中文A post"], 0, Some((4, 11))),
+    );
+    let repl = replace_of(&ops).expect("应产生替换");
+    assert_eq!(repl, (4, 11, "5Lit5paHQQ=="), "{ops:?}");
+
+    // Base64 解码还原。
+    let ops = run_cmd(
+        &host,
+        "sel-tools",
+        "b64-decode",
+        snap("x 5Lit5paHQQ== y", vec!["x 5Lit5paHQQ== y"], 0, Some((2, 14))),
+    );
+    assert_eq!(replace_of(&ops), Some((2, 14, "中文A")), "{ops:?}");
+
+    // URL 编解码。
+    let ops = run_cmd(
+        &host,
+        "sel-tools",
+        "url-encode",
+        snap("a=中文 b", vec!["a=中文 b"], 0, Some((2, 8))),
+    );
+    assert_eq!(replace_of(&ops), Some((2, 8, "%E4%B8%AD%E6%96%87")), "{ops:?}");
+
+    let ops = run_cmd(
+        &host,
+        "sel-tools",
+        "url-decode",
+        snap("key %E4%B8%AD%E6%96%87", vec!["key %E4%B8%AD%E6%96%87"], 0, Some((4, 22))),
+    );
+    assert_eq!(replace_of(&ops), Some((4, 22, "中文")), "{ops:?}");
+
+    // 非法 base64 应报错（notify warn），不产生替换。
+    let ops = run_cmd(
+        &host,
+        "sel-tools",
+        "b64-decode",
+        snap("@@@@", vec!["@@@@"], 0, Some((0, 4))),
+    );
+    assert!(replace_of(&ops).is_none(), "{ops:?}");
+    assert!(ops.iter().any(|o| matches!(o, PluginOp::Notify { .. })), "{ops:?}");
+
     host.shutdown();
 }

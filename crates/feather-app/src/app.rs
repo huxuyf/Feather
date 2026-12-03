@@ -108,6 +108,14 @@ pub const CMD_EOL_CR: u16 = 1098;
 pub const CMD_CONVERT_UTF8: u16 = 1110;
 pub const CMD_CONVERT_GBK: u16 = 1111;
 pub const CMD_CONVERT_UTF16: u16 = 1112;
+/// 注释 / 行操作 / 重开标签命令。
+pub const CMD_TOGGLE_COMMENT: u16 = 1113;
+pub const CMD_JOIN_LINES: u16 = 1114;
+pub const CMD_REVERSE_LINES: u16 = 1115;
+pub const CMD_UNIQUE_LINES: u16 = 1116;
+pub const CMD_DELETE_BLANK_LINES: u16 = 1117;
+pub const CMD_SORT_NUMERIC: u16 = 1118;
+pub const CMD_REOPEN_CLOSED_TAB: u16 = 1119;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -311,6 +319,13 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_FMT_QUOTE, key: "edit.quote", label: "引用", accel: Some("Ctrl+Shift+Q") },
     CmdDef { id: CMD_COPY_WORD, key: "edit.copyWord", label: "复制为 Word 富文本", accel: None },
     CmdDef { id: CMD_DUPLICATE_LINE, key: "edit.duplicateLine", label: "复制当前行", accel: Some("Ctrl+D") },
+    CmdDef { id: CMD_TOGGLE_COMMENT, key: "edit.toggleComment", label: "切换注释", accel: Some("Ctrl+/") },
+    CmdDef { id: CMD_JOIN_LINES, key: "edit.joinLines", label: "合并行", accel: Some("Ctrl+J") },
+    CmdDef { id: CMD_REVERSE_LINES, key: "edit.reverseLines", label: "反转行序", accel: None },
+    CmdDef { id: CMD_UNIQUE_LINES, key: "edit.uniqueLines", label: "去除重复行", accel: None },
+    CmdDef { id: CMD_DELETE_BLANK_LINES, key: "edit.deleteBlankLines", label: "删除空行", accel: None },
+    CmdDef { id: CMD_SORT_NUMERIC, key: "edit.sortNumeric", label: "按数字排序", accel: None },
+    CmdDef { id: CMD_REOPEN_CLOSED_TAB, key: "file.reopenClosedTab", label: "重新打开关闭的标签", accel: Some("Ctrl+Shift+T") },
     CmdDef { id: CMD_MOVE_LINE_UP, key: "edit.moveLineUp", label: "上移当前行", accel: Some("Alt+Up") },
     CmdDef { id: CMD_MOVE_LINE_DOWN, key: "edit.moveLineDown", label: "下移当前行", accel: Some("Alt+Down") },
     CmdDef { id: CMD_SELECT_LINE, key: "edit.selectLine", label: "选择当前行", accel: Some("Ctrl+L") },
@@ -546,6 +561,8 @@ pub struct App {
     /// 最近打开的文件（最新的在前）。
     pub recent_files: Vec<PathBuf>,
     pub recent_path: PathBuf,
+    /// 最近关闭的标签页路径（最新的在前，上限 20），随会话持久化。
+    pub closed_tabs: Vec<String>,
     pub plugin_host: Option<PluginHost>,
     pub plugin_infos: Vec<PluginInfo>,
     pub plugin_keys: Vec<PluginKey>,
@@ -930,6 +947,7 @@ impl App {
             session_path: PathBuf::new(),
             recent_files: Vec::new(),
             recent_path: PathBuf::new(),
+            closed_tabs: Vec::new(),
             plugin_host,
             plugin_infos: Vec::new(),
             plugin_keys: Vec::new(),
@@ -1544,7 +1562,17 @@ impl App {
                 host.post_event("close", serde_json::json!({}), snapshot);
             }
         }
+        // 有路径的标签入「最近关闭」栈，供 Ctrl+Shift+T 重开。
+        let closed_path = self.tabs[index]
+            .doc
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
         self.tabs.remove(index);
+        if let Some(path) = closed_path {
+            self.closed_tabs.insert(0, path);
+            self.closed_tabs.truncate(20);
+        }
         self.mru.remove(index);
         if self.tabs.is_empty() {
             self.new_untitled();
@@ -2382,6 +2410,8 @@ impl App {
                 tab.doc.is_dirty()
             ));
         }
+        // 关闭标签栈变化也要触发会话落盘。
+        sig.push_str(&format!("|{}", self.closed_tabs.join(">")));
         if sig == self.snapshot_signature && !force {
             return;
         }
@@ -2434,6 +2464,7 @@ impl App {
             "active": self.active,
             "tabs": entries,
             "files": files,
+            "closed_tabs": self.closed_tabs,
         });
         let _ = std::fs::write(session_path, value.to_string());
         if !force {
@@ -2459,6 +2490,16 @@ impl App {
         };
         let backup_dir = self.config_dir.join("crash");
         let legacy_dir = self.config_dir.join("backups");
+        self.closed_tabs = value
+            .get("closed_tabs")
+            .and_then(|c| c.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
         let saved_active = value
             .get("active")
             .and_then(|a| a.as_u64())
@@ -2948,6 +2989,16 @@ impl App {
     pub fn insert_newline(&mut self) {
         let Some(tab) = self.tab() else { return };
         let eol = tab.doc.eol.as_str().to_string();
+        // Markdown 列表/代码围栏自动续行；不匹配时走默认换行。
+        if tab.doc.language == "markdown" {
+            let sel = tab.sel;
+            if let Some(block) =
+                feather_core::blockedit::markdown_continue(&tab.doc.buffer, sel, &eol)
+            {
+                self.apply_block_edit(block);
+                return;
+            }
+        }
         let eff = self.editor_cfg(&tab.doc.language);
         let mut indent = if eff.auto_indent {
             let line = tab.doc.buffer.line_of_byte(tab.sel.head);
@@ -3145,6 +3196,75 @@ impl App {
         let Some(tab) = self.tab_mut() else { return };
         tab.sel = feather_core::blockedit::select_lines(&tab.doc.buffer, tab.sel);
         self.invalidate();
+    }
+
+    /// 切换行注释（Ctrl+/）：按语言注释符号，空选区作用于当前行。
+    pub fn toggle_comment(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let token = self
+            .langs
+            .resolve_id(&tab.doc.language)
+            .line_comments
+            .first()
+            .cloned();
+        let Some(token) = token else {
+            self.toast("当前语言没有行注释符号");
+            return;
+        };
+        let block = feather_core::blockedit::toggle_comment(&tab.doc.buffer, tab.sel, &token);
+        if block.edits.is_empty() {
+            self.toast("没有可注释的行");
+            return;
+        }
+        self.apply_block_edit(block);
+    }
+
+    pub fn join_selection_lines(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let block = feather_core::blockedit::join_lines(&tab.doc.buffer, tab.sel);
+        self.apply_block_edit(block);
+    }
+
+    pub fn reverse_selection_lines(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let eol = tab.doc.eol.as_str().to_string();
+        let block = feather_core::blockedit::reverse_lines(&tab.doc.buffer, tab.sel, &eol);
+        self.apply_block_edit(block);
+    }
+
+    pub fn unique_selection_lines(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let eol = tab.doc.eol.as_str().to_string();
+        let block = feather_core::blockedit::unique_lines(&tab.doc.buffer, tab.sel, &eol);
+        self.apply_block_edit(block);
+    }
+
+    pub fn delete_blank_selection_lines(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let eol = tab.doc.eol.as_str().to_string();
+        let block = feather_core::blockedit::delete_blank_lines(&tab.doc.buffer, tab.sel, &eol);
+        self.apply_block_edit(block);
+    }
+
+    pub fn sort_selection_numeric(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let eol = tab.doc.eol.as_str().to_string();
+        let block = feather_core::blockedit::sort_lines_numeric(&tab.doc.buffer, tab.sel, &eol);
+        self.apply_block_edit(block);
+    }
+
+    /// 重新打开最近关闭的标签（Ctrl+Shift+T）；路径已不存在的条目跳过。
+    fn reopen_closed_tab(&mut self) {
+        while !self.closed_tabs.is_empty() {
+            let path = self.closed_tabs.remove(0);
+            let path = PathBuf::from(&path);
+            if path.is_file() {
+                self.open_path(path);
+                self.mark_snapshot_dirty();
+                return;
+            }
+        }
+        self.toast("没有可重新打开的标签");
     }
 
     // ------------------------------------------------------------------
@@ -3830,6 +3950,13 @@ impl App {
             CMD_OUTLINE => self.open_outline(),
             CMD_COPY_WORD => self.copy_as_word(),
             CMD_DUPLICATE_LINE => self.duplicate_selection_lines(),
+            CMD_TOGGLE_COMMENT => self.toggle_comment(),
+            CMD_JOIN_LINES => self.join_selection_lines(),
+            CMD_REVERSE_LINES => self.reverse_selection_lines(),
+            CMD_UNIQUE_LINES => self.unique_selection_lines(),
+            CMD_DELETE_BLANK_LINES => self.delete_blank_selection_lines(),
+            CMD_SORT_NUMERIC => self.sort_selection_numeric(),
+            CMD_REOPEN_CLOSED_TAB => self.reopen_closed_tab(),
             CMD_MOVE_LINE_UP => self.move_selection_lines(true),
             CMD_MOVE_LINE_DOWN => self.move_selection_lines(false),
             CMD_SELECT_LINE => self.select_current_lines(),
@@ -3962,11 +4089,14 @@ impl App {
         let eol = feather_core::encoding::detect_eol(&text);
         let sel = self.tabs[idx].sel;
         let len = self.tabs[idx].doc.buffer.len();
+        // 记住光标行列，重解码后恢复（文件内容以行为单位，行列映射最稳）。
+        let (caret_line, caret_col) = self.tabs[idx].doc.buffer.line_col(sel.head);
         self.tabs[idx].doc.edit(sel, (0, len), &text);
         self.tabs[idx].doc.undo.clear();
         self.tabs[idx].doc.encoding = encoding;
         self.tabs[idx].doc.eol = eol;
-        self.tabs[idx].sel = Selection::new(0);
+        let head = self.tabs[idx].doc.buffer.byte_of_line_col(caret_line, caret_col);
+        self.tabs[idx].sel = Selection::new(head);
         let meta = std::fs::metadata(&path).ok();
         self.tabs[idx].doc.mark_saved(
             meta.as_ref().and_then(|m| m.modified().ok()),
@@ -3976,6 +4106,7 @@ impl App {
         if self.find.active && !self.find.query.is_empty() {
             self.refresh_find_matches();
         }
+        self.scroll_to_caret();
         self.toast(format!("已按 {} 重新解码", encoding.label()));
         self.update_title();
         self.invalidate();
@@ -6647,8 +6778,9 @@ impl App {
         let decoded = feather_core::decode(&bytes);
         let text = decoded.text.clone();
         let tab = &mut self.tabs[index];
-        let old_head = tab.sel.head;
         let sel = tab.sel;
+        // 记住光标行列：文件缩水时按字节钳制会落在错误位置，行列映射更稳。
+        let (caret_line, caret_col) = tab.doc.buffer.line_col(sel.head);
         tab.doc.edit(sel, (0, tab.doc.buffer.len()), &text);
         tab.doc.undo.clear();
         tab.doc.encoding = decoded.encoding;
@@ -6657,7 +6789,7 @@ impl App {
             std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()),
             bytes.len() as u64,
         );
-        let head = tab.doc.buffer.floor_char_boundary(old_head.min(tab.doc.buffer.len()));
+        let head = tab.doc.buffer.byte_of_line_col(caret_line, caret_col);
         tab.sel = Selection::new(head);
         tab.external_conflict = false;
         tab.external_missing = false;
@@ -9001,6 +9133,7 @@ impl App {
             let _ = AppendMenuW(file, MF_POPUP, reopen.0 as usize, w!("重新打开"));
             let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(file, CMD_CLOSE_TAB, "关闭标签页(&W)");
+            self.append_menu_item(file, CMD_REOPEN_CLOSED_TAB, "重新打开关闭的标签(&T)");
             self.append_menu_item(file, CMD_EXIT, "退出(&X)");
             let _ = AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("文件"));
 
@@ -9016,11 +9149,19 @@ impl App {
             self.append_menu_item(edit, CMD_REPLACE, "替换(&H)");
             self.append_menu_item(edit, CMD_GOTO, "转到行(&G)…");
             self.append_menu_item(edit, CMD_MATCHING_BRACKET, "转到配对括号");
+            self.append_menu_item(edit, CMD_TOGGLE_COMMENT, "切换注释(&/)");
             let eol_menu = CreatePopupMenu().unwrap_or_default();
             self.append_menu_item(eol_menu, CMD_EOL_LF, "转换为 LF");
             self.append_menu_item(eol_menu, CMD_EOL_CRLF, "转换为 CRLF");
             self.append_menu_item(eol_menu, CMD_EOL_CR, "转换为 CR");
             let _ = AppendMenuW(edit, MF_POPUP, eol_menu.0 as usize, w!("换行风格"));
+            let lines_menu = CreatePopupMenu().unwrap_or_default();
+            self.append_menu_item(lines_menu, CMD_JOIN_LINES, "合并行");
+            self.append_menu_item(lines_menu, CMD_REVERSE_LINES, "反转行序");
+            self.append_menu_item(lines_menu, CMD_UNIQUE_LINES, "去除重复行");
+            self.append_menu_item(lines_menu, CMD_DELETE_BLANK_LINES, "删除空行");
+            self.append_menu_item(lines_menu, CMD_SORT_NUMERIC, "按数字排序");
+            let _ = AppendMenuW(edit, MF_POPUP, lines_menu.0 as usize, w!("行操作"));
             let _ = AppendMenuW(edit, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(edit, CMD_FORMAT_DOC, "格式化文档(&D)");
             self.append_menu_item(edit, CMD_FORMAT_SEL, "格式化选区(&L)");
@@ -9121,7 +9262,7 @@ impl App {
         self.sync_menu_checks();
     }
 
-    /// 同步菜单项的 √ 状态（行号、换行、预览、主题等）。
+    /// 同步菜单项的 √ 状态（行号、换行、预览、主题等）与可用状态（按当前文档语言）。
     pub fn sync_menu_checks(&self) {
         unsafe {
             let menu = GetMenu(self.hwnd);
