@@ -290,7 +290,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_THEME_SOLARIZED, key: "view.themeSolarized", label: "日光", accel: None },
     CmdDef { id: CMD_THEME_HC, key: "view.themeHighContrast", label: "高对比", accel: None },
     CmdDef { id: CMD_NEW_TEMPLATE, key: "file.newFromTemplate", label: "从模板新建…", accel: None },
-    CmdDef { id: CMD_INSERT_SNIPPET, key: "edit.insertSnippet", label: "插入代码片段…", accel: None },
+    CmdDef { id: CMD_INSERT_SNIPPET, key: "edit.insertSnippet", label: "插入代码片段…", accel: Some("Ctrl+Shift+I") },
     CmdDef { id: CMD_PLUGIN_INSTALL, key: "plugin.install", label: "安装插件（zip）…", accel: None },
     CmdDef { id: CMD_PLUGIN_UPDATE, key: "plugin.checkUpdates", label: "检查插件更新", accel: None },
     CmdDef { id: CMD_PLUGIN_UNINSTALL, key: "plugin.uninstall", label: "卸载插件…", accel: None },
@@ -8874,8 +8874,6 @@ impl App {
             let _ = AppendMenuW(file, MF_POPUP, reopen.0 as usize, w!("重新打开"));
             let _ = AppendMenuW(file, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(file, CMD_CLOSE_TAB, "关闭标签页(&W)");
-            self.append_menu_item(file, CMD_NEXT_TAB, "下一文档(最近使用)");
-            self.append_menu_item(file, CMD_PREV_TAB, "上一文档(最近使用)");
             self.append_menu_item(file, CMD_EXIT, "退出(&X)");
             let _ = AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("文件"));
 
