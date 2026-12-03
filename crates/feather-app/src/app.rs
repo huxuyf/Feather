@@ -1246,9 +1246,12 @@ impl App {
                 let body = normalize_newlines(&outcome.text, eol);
                 if body != text {
                     let sel = self.tabs[idx].sel;
+                    // 保存时格式化同样保持光标行列，不跳到文件头。
+                    let (caret_line, caret_col) = self.tabs[idx].doc.buffer.line_col(sel.head);
                     let len = self.tabs[idx].doc.buffer.len();
                     self.tabs[idx].doc.edit(sel, (0, len), &body);
-                    self.tabs[idx].sel = Selection::new(0);
+                    let head = self.tabs[idx].doc.buffer.byte_of_line_col(caret_line, caret_col);
+                    self.tabs[idx].sel = Selection::new(head);
                     Self::reparse_tab(&mut self.tabs[idx]);
                 }
             }
@@ -3664,11 +3667,27 @@ impl App {
                 } else {
                     (0, tab.doc.buffer.len())
                 };
+                // 整篇替换后按「行号 + 行内列」恢复光标，并尽量保持滚动位置：
+                // 光标跳回文件头/文末是最破坏信任的格式化回归。
+                let (caret_line, caret_col) = tab.doc.buffer.line_col(tab.sel.head);
+                let scroll_y = tab.scroll_y;
                 self.apply_edit(range, &body);
+                self.restore_caret_after_format(caret_line, caret_col, scroll_y);
                 self.toast(format!("格式化完成（{}）", outcome.via));
             }
             Err(e) => self.toast(format!("格式化失败: {e}")),
         }
+    }
+
+    /// 格式化整篇替换后按「行号 + 行内列」恢复光标（越界钳制到该行末尾），并恢复滚动位置。
+    fn restore_caret_after_format(&mut self, line: usize, col: usize, scroll_y: f32) {
+        let Some(tab) = self.tab_mut() else {
+            return;
+        };
+        let head = tab.doc.buffer.byte_of_line_col(line, col);
+        tab.sel = Selection::new(head);
+        tab.scroll_y = scroll_y;
+        self.scroll_to_caret();
     }
 
     // ------------------------------------------------------------------
