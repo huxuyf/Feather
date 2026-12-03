@@ -104,6 +104,10 @@ impl App {
 
     fn paint_tabs(&mut self, theme: &Theme, w: f32) {
         let h = self.tab_bar_height();
+        if h <= 0.0 {
+            // 全屏：标签栏整体隐藏。
+            return;
+        }
         let _ = self.renderer.fill_rect(rect(0.0, 0.0, w, h), theme.tab_bar_bg);
         let metrics = self.tab_layout();
         let labels: Vec<(String, bool)> = self

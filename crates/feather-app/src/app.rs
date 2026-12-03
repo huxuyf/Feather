@@ -18,15 +18,17 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT,
     VK_NEXT, VK_PRIOR, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DestroyMenu, DestroyWindow,
-    EnableMenuItem, GetClientRect, GetMenu, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed,
-    GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu, SetWindowLongPtrW, SetWindowTextW,
-    SetWindowPos, TrackPopupMenu, HMENU, IDCANCEL, IDYES, SWP_NOACTIVATE, SWP_NOZORDER,
-    WINDOWPLACEMENT, MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL,
+    EnableMenuItem, GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    IsIconic, IsZoomed, GWL_STYLE, GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowTextW, SetWindowPos, TrackPopupMenu, HMENU,
+    HWND_TOP, IDCANCEL, IDYES, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL,
     MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
@@ -123,6 +125,8 @@ pub const CMD_SORT_NUMERIC: u16 = 1118;
 pub const CMD_REOPEN_CLOSED_TAB: u16 = 1119;
 /// 跟随系统深浅色。
 pub const CMD_THEME_FOLLOW_SYSTEM: u16 = 1120;
+/// 全屏切换（F11）：隐藏标题栏/菜单栏/标签栏/状态栏，窗口覆盖任务栏。
+pub const CMD_FULLSCREEN: u16 = 1121;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -343,6 +347,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_ZOOM_IN, key: "view.zoomIn", label: "放大", accel: Some("Ctrl+=") },
     CmdDef { id: CMD_ZOOM_OUT, key: "view.zoomOut", label: "缩小", accel: Some("Ctrl+-") },
     CmdDef { id: CMD_ZOOM_RESET, key: "view.zoomReset", label: "重置缩放", accel: Some("Ctrl+0") },
+    CmdDef { id: CMD_FULLSCREEN, key: "view.fullscreen", label: "全屏", accel: Some("F11") },
     CmdDef { id: CMD_EOL_LF, key: "edit.eolLf", label: "转换为 LF", accel: None },
     CmdDef { id: CMD_EOL_CRLF, key: "edit.eolCrlf", label: "转换为 CRLF", accel: None },
     CmdDef { id: CMD_EOL_CR, key: "edit.eolCr", label: "转换为 CR", accel: None },
@@ -637,6 +642,12 @@ pub struct App {
     pub open_settings_page: Option<String>,
     /// 行号槽折叠三角的命中区（矩形 + 起始行）。
     pub fold_hits: Vec<((f32, f32, f32, f32), usize)>,
+    /// 真全屏（F11）：隐藏标题栏/菜单栏/标签栏/状态栏，窗口覆盖任务栏。
+    pub fullscreen: bool,
+    /// 进入全屏前的窗口样式（GWL_STYLE），退出时还原。
+    saved_window_style: isize,
+    /// 进入全屏前的窗口 placement，退出时还原位置/大小/最大化状态。
+    saved_placement: Option<WINDOWPLACEMENT>,
     /// 配置文件（settings/themes/languages）轮询基线。
     pub config_watch: FileWatch,
     /// 插件目录轮询基线。
@@ -1014,6 +1025,9 @@ impl App {
             open_settings_on_start: open_settings,
             open_settings_page: settings_page,
             fold_hits: Vec::new(),
+            fullscreen: false,
+            saved_window_style: 0,
+            saved_placement: None,
             config_watch: FileWatch::default(),
             plugin_watch: FileWatch::default(),
             plugin_watch_ids: BTreeMap::new(),
@@ -1767,6 +1781,22 @@ impl App {
         if !self.settings.window.remember {
             return;
         }
+        // 全屏中退出：记录进入全屏前的位置，避免把显示器矩形存进设置。
+        if self.fullscreen {
+            if let Some(wp) = self.saved_placement {
+                let rc = wp.rcNormalPosition;
+                if rc.right > rc.left {
+                    self.settings.window.x = rc.left;
+                    self.settings.window.y = rc.top;
+                    self.settings.window.width = rc.right - rc.left;
+                    self.settings.window.height = rc.bottom - rc.top;
+                    self.settings.window.maximized = (wp.showCmd
+                        & windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32)
+                        != 0;
+                }
+            }
+            return;
+        }
         unsafe {
             if IsIconic(self.hwnd).as_bool() {
                 // 最小化状态下 GetWindowRect 是最小化尺寸，取还原后的正常位置。
@@ -1800,6 +1830,71 @@ impl App {
                 self.settings.window.maximized = IsZoomed(self.hwnd).as_bool();
             }
         }
+    }
+
+    /// 切换真全屏（F11）：隐藏标题栏/菜单栏/标签栏/状态栏，窗口覆盖整个显示器
+    /// （含任务栏）。进入前记住样式与 placement，退出时全部还原。
+    fn toggle_fullscreen(&mut self) {
+        unsafe {
+            if self.fullscreen {
+                // 退出：还原样式、位置/大小/最大化与菜单栏。
+                if let Some(wp) = self.saved_placement {
+                    let _ = SetWindowPlacement(self.hwnd, &wp);
+                }
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.saved_window_style);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                if let Some(menu) = self.menu {
+                    let _ = SetMenu(self.hwnd, menu);
+                }
+                self.fullscreen = false;
+                self.saved_placement = None;
+                self.sync_menu_checks();
+            } else {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp).is_err() {
+                    return;
+                }
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                // 去掉标题栏/边框/系统菜单，改为无边框弹出窗口。
+                let popup = (style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | WS_POPUP.0 as isize;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, popup);
+                // 覆盖所在显示器的整个矩形（rcMonitor 而非工作区，盖住任务栏）。
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    let rc = info.rcMonitor;
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOP,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+                // 菜单栏不属于客户区，整体摘下（句柄保存在 self.menu，不销毁）。
+                let _ = SetMenu(self.hwnd, HMENU::default());
+                self.saved_window_style = style;
+                self.saved_placement = Some(wp);
+                self.fullscreen = true;
+            }
+        }
+        self.invalidate();
     }
 
     /// 显示器拔掉/分辨率变化后，若窗口完全落到所有屏幕之外，移回最近显示器的工作区。
@@ -4187,6 +4282,7 @@ impl App {
             CMD_ZOOM_IN => self.set_editor_zoom(self.settings.editor.zoom + 0.1),
             CMD_ZOOM_OUT => self.set_editor_zoom(self.settings.editor.zoom - 0.1),
             CMD_ZOOM_RESET => self.set_editor_zoom(1.0),
+            CMD_FULLSCREEN => self.toggle_fullscreen(),
             CMD_EOL_LF => self.convert_eol(feather_core::Eol::Lf),
             CMD_EOL_CRLF => self.convert_eol(feather_core::Eol::CrLf),
             CMD_EOL_CR => self.convert_eol(feather_core::Eol::Cr),
@@ -6799,11 +6895,16 @@ impl App {
     }
 
     pub fn tab_bar_height(&self) -> f32 {
+        // 全屏时隐藏标签栏（绘制与命中都走这里，返回 0 即整体让位给编辑器）。
+        if self.fullscreen {
+            return 0.0;
+        }
         34.0 * self.scale
     }
 
     pub fn status_height(&self) -> f32 {
-        if self.settings.editor.show_status_bar {
+        // 全屏时隐藏状态栏；不改 show_status_bar 设置，退出全屏后原样恢复。
+        if self.settings.editor.show_status_bar && !self.fullscreen {
             24.0 * self.scale
         } else {
             0.0
@@ -7302,6 +7403,11 @@ impl App {
         }
 
         if self.find.active && self.focus != Focus::Editor {
+            // 查找栏聚焦时也允许 F11 切换全屏。
+            if vk_num == VK_F11.0 && !ctrl && !shift && !alt {
+                self.command(CMD_FULLSCREEN);
+                return;
+            }
             match vk_num {
                 0x1B => self.close_find(),
                 0x0D => {
@@ -9434,6 +9540,13 @@ impl App {
             self.append_menu_item(view, CMD_LINE_NUMBERS, "显示行号");
             self.append_menu_item(view, CMD_STATUS_BAR, "状态栏");
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+            self.append_menu_item(view, CMD_ZOOM_IN, "放大");
+            self.append_menu_item(view, CMD_ZOOM_OUT, "缩小");
+            self.append_menu_item(view, CMD_ZOOM_RESET, "重置缩放");
+            let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+            self.append_menu_item(view, CMD_FULLSCREEN, "全屏");
+            self.append_menu_item(view, CMD_SHOW_INVISIBLES, "显示不可见字符");
+            let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(theme, CMD_THEME_FOLLOW_SYSTEM, "跟随系统深浅色");
             let _ = AppendMenuW(theme, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(theme, CMD_THEME_DARK, "暗色");
@@ -9503,7 +9616,10 @@ impl App {
                 let _ = DestroyMenu(old);
             }
             self.menu = Some(menu);
-            let _ = SetMenu(self.hwnd, menu);
+            // 全屏时菜单栏已摘下，重建结果先挂在 self.menu，退出全屏时再装回。
+            if !self.fullscreen {
+                let _ = SetMenu(self.hwnd, menu);
+            }
         }
         self.sync_menu_checks();
     }
@@ -9525,6 +9641,7 @@ impl App {
             set(CMD_WORD_WRAP, self.settings.editor.word_wrap);
             set(CMD_LINE_NUMBERS, self.settings.editor.show_line_numbers);
             set(CMD_STATUS_BAR, self.settings.editor.show_status_bar);
+            set(CMD_FULLSCREEN, self.fullscreen);
             let theme = self.settings.theme.to_ascii_lowercase();
             set(CMD_THEME_FOLLOW_SYSTEM, self.settings.follow_system_theme);
             set(CMD_THEME_DARK, theme == "dark");
@@ -9740,5 +9857,50 @@ mod plugin_menu_tests {
         )];
         let entries = plugin_menu_entries(&infos, true, &[]);
         assert_eq!(entries[0].2.len(), 2);
+    }
+
+    #[test]
+    fn fullscreen_command_defaults_to_f11() {
+        // 「查看 → 全屏」：默认绑定 F11（无修饰键），可被 keybindings 覆盖。
+        let def = COMMANDS
+            .iter()
+            .find(|d| d.key == "view.fullscreen")
+            .expect("view.fullscreen 命令应存在");
+        assert_eq!(def.id, CMD_FULLSCREEN);
+        assert_eq!(def.label, "全屏");
+        let combo = parse_keybinding(def.accel.expect("默认加速键应为 F11")).expect("F11 应可解析");
+        assert_eq!(combo.vk, 0x7A);
+        assert!(!combo.ctrl && !combo.shift && !combo.alt);
+    }
+
+    #[test]
+    fn f11_default_binding_is_unique() {
+        // F11 只能绑定到全屏，避免默认快捷键表内部冲突。
+        let f11: Vec<_> = COMMANDS
+            .iter()
+            .filter(|d| {
+                d.accel
+                    .and_then(parse_keybinding)
+                    .map(|c| c.vk == 0x7A && !c.ctrl && !c.shift && !c.alt)
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(f11.len(), 1, "F11 默认绑定应唯一");
+        assert_eq!(f11[0].key, "view.fullscreen");
+    }
+
+    #[test]
+    fn zoom_commands_keep_menu_accels() {
+        // 「查看」菜单的缩放三项沿用既有默认加速键。
+        let accel = |key: &str| {
+            COMMANDS
+                .iter()
+                .find(|d| d.key == key)
+                .and_then(|d| d.accel)
+                .expect("加速键应存在")
+        };
+        assert_eq!(accel("view.zoomIn"), "Ctrl+=");
+        assert_eq!(accel("view.zoomOut"), "Ctrl+-");
+        assert_eq!(accel("view.zoomReset"), "Ctrl+0");
     }
 }
