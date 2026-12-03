@@ -215,7 +215,6 @@ impl App {
         } else {
             Vec::new()
         };
-        self.bubble_hits.clear();
         self.fold_hits.clear();
 
         let rows: Vec<PaintRow> = self.build_paint_rows(width);
@@ -722,85 +721,6 @@ impl App {
                         rect(layout.editor_left, row.y, layout.editor_right, row.y + line_h),
                         overlay,
                     );
-                }
-            }
-        }
-
-        // 选区浮动工具条：Markdown 文件选中文字后出现在选区上方。
-        if markdown && focus_editor && !self.mouse_down && sel_range.0 != sel_range.1 {
-            if let Some(anchor) = rows
-                .iter()
-                .find(|row| row.end >= sel_range.0)
-                .or_else(|| rows.first())
-            {
-                let buttons: [(u16, &str); 8] = [
-                    (crate::app::CMD_FMT_BOLD, "B"),
-                    (crate::app::CMD_FMT_ITALIC, "I"),
-                    (crate::app::CMD_FMT_STRIKE, "S"),
-                    (crate::app::CMD_FMT_CODE, "<>"),
-                    (crate::app::CMD_FMT_H1, "H1"),
-                    (crate::app::CMD_FMT_H2, "H2"),
-                    (crate::app::CMD_FMT_BULLET, "•"),
-                    (crate::app::CMD_FMT_TASK, "☐"),
-                ];
-                let btn_w = 26.0 * self.scale;
-                let gap = 2.0 * self.scale;
-                let inner_pad = 5.0 * self.scale;
-                let bubble_h = 26.0 * self.scale;
-                let count = buttons.len() as f32;
-                let bubble_w = btn_w * count + gap * (count - 1.0) + inner_pad * 2.0;
-                let mut x0 = layout.text_left;
-                if x0 + bubble_w > layout.editor_right - 8.0 * self.scale {
-                    x0 = (layout.editor_right - bubble_w - 8.0 * self.scale)
-                        .max(layout.gutter_w + 4.0);
-                }
-                let mut y0 = anchor.y - bubble_h - 6.0 * self.scale;
-                if y0 < layout.editor_top + 2.0 * self.scale {
-                    y0 = anchor.y + line_h + 6.0 * self.scale;
-                }
-                let _ = self.renderer.fill_round_rect(
-                    rect(x0, y0, x0 + bubble_w, y0 + bubble_h),
-                    7.0 * self.scale,
-                    theme.menu_bg,
-                );
-                let _ = self.renderer.draw_round_rect(
-                    rect(x0, y0, x0 + bubble_w, y0 + bubble_h),
-                    7.0 * self.scale,
-                    theme.border,
-                    1.0,
-                );
-                let btn_font = 11.5 * self.scale;
-                for (index, (cmd, label)) in buttons.iter().enumerate() {
-                    let bx = x0 + inner_pad + index as f32 * (btn_w + gap);
-                    let hit = (
-                        bx,
-                        y0 + 2.0 * self.scale,
-                        bx + btn_w,
-                        y0 + bubble_h - 2.0 * self.scale,
-                    );
-                    if inside(self.mouse_x, self.mouse_y, hit) {
-                        let _ = self.renderer.fill_round_rect(
-                            rect(hit.0, hit.1, hit.2, hit.3),
-                            5.0 * self.scale,
-                            theme.hover,
-                        );
-                    }
-                    let tw = self
-                        .renderer
-                        .measure_text(label, btn_font, Some("Segoe UI"), false)
-                        .unwrap_or(0.0);
-                    let _ = self.renderer.draw_text(
-                        label,
-                        bx + (btn_w - tw) * 0.5,
-                        y0 + (bubble_h - btn_font * 1.3) * 0.5,
-                        btn_font,
-                        Some("Segoe UI"),
-                        false,
-                        theme.fg,
-                        &[],
-                        btn_w,
-                    );
-                    self.bubble_hits.push((*cmd, hit));
                 }
             }
         }

@@ -576,8 +576,6 @@ pub struct App {
     pub open_settings_on_start: bool,
     /// `--settings-page=xxx`：打开设置时跳转到指定分页。
     pub open_settings_page: Option<String>,
-    /// 选区浮动工具条的按钮命中区（每次绘制时重建）。
-    pub bubble_hits: Vec<(u16, (f32, f32, f32, f32))>,
     /// 行号槽折叠三角的命中区（矩形 + 起始行）。
     pub fold_hits: Vec<((f32, f32, f32, f32), usize)>,
     /// 配置文件（settings/themes/languages）轮询基线。
@@ -943,7 +941,6 @@ impl App {
             last_change_event: Instant::now(),
             open_settings_on_start: open_settings,
             open_settings_page: settings_page,
-            bubble_hits: Vec::new(),
             fold_hits: Vec::new(),
             config_watch: FileWatch::default(),
             plugin_watch: FileWatch::default(),
@@ -6948,13 +6945,7 @@ impl App {
             self.handle_find_click(x, y);
             return;
         }
-        // 选区浮动工具条 / 折叠三角优先响应。
-        for (cmd, hit) in self.bubble_hits.clone() {
-            if inside(x, y, hit) {
-                self.command(cmd);
-                return;
-            }
-        }
+        // 折叠三角优先响应。
         for (hit, line) in self.fold_hits.clone() {
             if inside(x, y, hit) {
                 self.toggle_fold_line(line);
