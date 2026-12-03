@@ -53,6 +53,9 @@ pub struct DecodedFile {
     pub text: String,
     pub encoding: Encoding,
     pub eol: Eol,
+    /// 文件内同时存在多种换行符（如 CRLF 与 LF 混用）。
+    /// 打开时应提示用户，统一可用「编辑 → 换行风格」。
+    pub mixed_eol: bool,
     /// 启发式置信度低时为 true，状态栏应提示用户确认编码。
     pub uncertain: bool,
 }
@@ -89,11 +92,12 @@ pub fn decode(bytes: &[u8]) -> DecodedFile {
 }
 
 fn finish(text: String, encoding: Encoding, uncertain: bool) -> DecodedFile {
-    let eol = detect_eol(&text);
+    let (eol, mixed_eol) = detect_eol_detail(&text);
     DecodedFile {
         text,
         encoding,
         eol,
+        mixed_eol,
         uncertain,
     }
 }
@@ -139,6 +143,12 @@ fn try_utf16_no_bom(bytes: &[u8]) -> Option<(Encoding, String)> {
 }
 
 pub fn detect_eol(text: &str) -> Eol {
+    detect_eol_detail(text).0
+}
+
+/// 统计换行符分布：返回多数派风格与「是否混用多种换行符」。
+/// 混用不静默归一（避免污染 git diff），由用户决定是否转换。
+pub fn detect_eol_detail(text: &str) -> (Eol, bool) {
     let b = text.as_bytes();
     let mut crlf = 0usize;
     let mut lf = 0usize;
@@ -159,7 +169,9 @@ pub fn detect_eol(text: &str) -> Eol {
         }
         i += 1;
     }
-    if crlf == 0 && lf == 0 && cr == 0 {
+    let kinds = [crlf > 0, lf > 0, cr > 0].iter().filter(|k| **k).count();
+    let mixed = kinds > 1;
+    let eol = if crlf == 0 && lf == 0 && cr == 0 {
         Eol::CrLf // Windows 默认
     } else if crlf >= lf && crlf >= cr {
         Eol::CrLf
@@ -167,7 +179,8 @@ pub fn detect_eol(text: &str) -> Eol {
         Eol::Lf
     } else {
         Eol::Cr
-    }
+    };
+    (eol, mixed)
 }
 
 /// 按指定编码强制解码（用户手动切换编码时使用）。
@@ -267,5 +280,31 @@ mod tests {
         let bytes = encode("hi 中", Encoding::Utf16Le);
         let d = decode(&bytes);
         assert_eq!(d.text, "hi 中");
+    }
+
+    #[test]
+    fn mixed_eol_detected() {
+        let (eol, mixed) = detect_eol_detail("a\r\nb\nc\r\nd");
+        assert_eq!(eol, Eol::CrLf);
+        assert!(mixed);
+
+        let (eol, mixed) = detect_eol_detail("a\r\nb\r\nc");
+        assert_eq!(eol, Eol::CrLf);
+        assert!(!mixed);
+
+        let (eol, mixed) = detect_eol_detail("a\nb\rc");
+        assert_eq!(eol, Eol::Lf); // LF 与 CR 数量相同时取先判定者
+        assert!(mixed);
+
+        let (_, mixed) = detect_eol_detail("no newline at all");
+        assert!(!mixed);
+    }
+
+    #[test]
+    fn decode_reports_mixed_eol() {
+        let d = decode(b"a\r\nb\n".as_slice());
+        assert!(d.mixed_eol);
+        let d = decode(b"a\r\nb\r\n".as_slice());
+        assert!(!d.mixed_eol);
     }
 }

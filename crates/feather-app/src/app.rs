@@ -1156,6 +1156,7 @@ impl App {
         };
         let decoded = feather_core::decode(&bytes);
         let uncertain = decoded.uncertain;
+        let mixed_eol = decoded.mixed_eol;
         let doc = Document::from_decoded(decoded, Some(path.clone()), self.next_untitled);
         let spec = self.langs.resolve_path(&path);
         let mut tab = Tab::new(doc, spec);
@@ -1170,6 +1171,10 @@ impl App {
         self.sync_preview_target();
         if uncertain {
             self.toast("编码不确定，请确认文件编码（状态栏）");
+        }
+        if mixed_eol {
+            // 不静默归一（避免污染 git diff）；提示用户可用「编辑 → 换行风格」统一。
+            self.toast("检测到混合换行符，可用「编辑 → 换行风格」统一");
         }
         self.remember_recent(&path);
         self.update_title();
