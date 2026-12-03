@@ -558,6 +558,8 @@ pub struct App {
     pub suppress_char: bool,
     pub mouse_down: bool,
     pub dragging: bool,
+    /// 最近一次主窗口左键按下（时间 + 坐标），用于双击检测。
+    pub last_click: Option<(Instant, f32, f32)>,
     /// 正在拖动编辑器竖向滚动条。
     pub scrollbar_drag: bool,
     pub pending_surrogate: Option<u16>,
@@ -937,6 +939,7 @@ impl App {
             suppress_char: false,
             mouse_down: false,
             dragging: false,
+            last_click: None,
             scrollbar_drag: false,
             pending_surrogate: None,
             start_time,
@@ -4371,10 +4374,22 @@ impl App {
                     title: "标签页".to_string(),
                     rows: vec![
                         Self::settings_toggle_row(
-                            "中键/右键关闭标签页",
-                            Some("在标签页上点击鼠标中键或右键即可关闭"),
-                            SettingId::CloseTabClick,
-                            s.editor.close_tab_on_middle_or_right,
+                            "中键关闭标签页",
+                            Some("在标签页上点击鼠标中键即可关闭"),
+                            SettingId::CloseTabMiddle,
+                            s.editor.close_tab_on_middle,
+                        ),
+                        Self::settings_toggle_row(
+                            "右键关闭标签页",
+                            Some("右键点击标签页直接关闭；开启后 Shift+右键弹出菜单"),
+                            SettingId::CloseTabRight,
+                            s.editor.close_tab_on_right,
+                        ),
+                        Self::settings_toggle_row(
+                            "双击关闭标签页",
+                            Some("双击标签页即可关闭"),
+                            SettingId::CloseTabDouble,
+                            s.editor.close_tab_on_double,
                         ),
                         Self::settings_toggle_row(
                             "Ctrl+Tab 按最近使用排序",
@@ -4980,9 +4995,19 @@ impl App {
                 self.persist_settings();
                 self.scroll_to_caret();
             }
-            SettingId::CloseTabClick => {
-                self.settings.editor.close_tab_on_middle_or_right =
-                    !self.settings.editor.close_tab_on_middle_or_right;
+            SettingId::CloseTabMiddle => {
+                self.settings.editor.close_tab_on_middle =
+                    !self.settings.editor.close_tab_on_middle;
+                self.persist_settings();
+            }
+            SettingId::CloseTabRight => {
+                self.settings.editor.close_tab_on_right =
+                    !self.settings.editor.close_tab_on_right;
+                self.persist_settings();
+            }
+            SettingId::CloseTabDouble => {
+                self.settings.editor.close_tab_on_double =
+                    !self.settings.editor.close_tab_on_double;
                 self.persist_settings();
             }
             SettingId::RestoreSession => {
@@ -6968,10 +6993,9 @@ impl App {
         let tab_h = self.tab_bar_height();
         if y < tab_h {
             let metrics = self.tab_layout();
-            let close_w = 22.0 * self.scale;
             for (i, (left, right, _active)) in metrics.iter().enumerate() {
                 if x >= *left && x < *right {
-                    if x > right - close_w {
+                    if double && self.settings.editor.close_tab_on_double {
                         self.close_tab(i);
                     } else {
                         self.activate(i);
@@ -6979,12 +7003,8 @@ impl App {
                     return;
                 }
             }
-            // 加号按钮
-            if let Some((plus_left, _)) = self.plus_button_pos() {
-                if x >= plus_left {
-                    self.new_untitled();
-                }
-            }
+            // 标签栏空白处：新建标签页
+            self.new_untitled();
             return;
         }
         if self.find.active && y < self.editor_top(self.window_h) {
@@ -7086,9 +7106,9 @@ impl App {
         self.invalidate();
     }
 
-    /// 标签栏上的中键/右键：开启配置后直接关闭对应标签页。
+    /// 标签栏上的中键：开启配置后直接关闭对应标签页。
     pub fn on_tab_aux_click(&mut self, x: f32, y: f32) {
-        if !self.settings.editor.close_tab_on_middle_or_right || y >= self.tab_bar_height() {
+        if !self.settings.editor.close_tab_on_middle || y >= self.tab_bar_height() {
             return;
         }
         let metrics = self.tab_layout();
@@ -7101,6 +7121,7 @@ impl App {
     }
 
     /// 右键：标签栏弹出标签操作菜单，编辑器区域弹出编辑菜单。
+    /// 开启「右键关闭标签页」后，右键直接关闭，需 Shift+右键才弹出菜单。
     pub fn on_rbutton_up(&mut self, x: f32, y: f32, shift: bool) {
         if self.palette.active {
             return;
@@ -7109,7 +7130,7 @@ impl App {
             let metrics = self.tab_layout();
             for (i, (left, right, _)) in metrics.iter().enumerate() {
                 if x >= *left && x < *right {
-                    if self.settings.editor.close_tab_on_middle_or_right && !shift {
+                    if self.settings.editor.close_tab_on_right && !shift {
                         self.close_tab(i);
                     } else {
                         self.show_tab_context_menu(i, x, y);
@@ -7391,7 +7412,6 @@ impl App {
             .collect();
         let font = 12.5 * self.scale;
         let padding = 12.0 * self.scale;
-        let close_w = 20.0 * self.scale;
         let mut out: Vec<(f32, f32, bool)> = Vec::new();
         let (w, _) = self.renderer.size();
         let w = w as f32;
@@ -7401,8 +7421,9 @@ impl App {
                 .renderer
                 .measure_text(label, font, None, false)
                 .unwrap_or(80.0);
+            // 文件名两侧留白对称（无关闭按钮）。
             let mut width =
-                (text_w + padding * 2.0 + close_w).clamp(110.0 * self.scale, 220.0 * self.scale);
+                (text_w + padding * 2.0).clamp(110.0 * self.scale, 220.0 * self.scale);
             if out.is_empty() {
                 width = width.max(120.0 * self.scale);
             }
@@ -7413,12 +7434,6 @@ impl App {
             x += width;
         }
         out
-    }
-
-    pub fn plus_button_pos(&mut self) -> Option<(f32, f32)> {
-        let layout = self.tab_layout();
-        let x = layout.last().map(|(_, r, _)| *r).unwrap_or(0.0) + 8.0 * self.scale;
-        Some((x, x + 28.0 * self.scale))
     }
 
     pub fn editor_layout(&mut self) -> EditorLayout {
@@ -8991,23 +9006,18 @@ impl App {
 
 impl App {
     pub fn on_lbutton_down(&mut self, x: f32, y: f32, shift: bool) {
-        // 双击检测：同一位置 500ms 内两次
+        // 双击检测：同一位置 500ms 内两次（App 级记录，切换标签页后依然有效）
         let now = Instant::now();
         let mut double = false;
-        if let Some((t, px, py)) = self
-            .tab()
-            .and_then(|t| t.last_click)
-        {
+        if let Some((t, px, py)) = self.last_click {
             if now.duration_since(t).as_millis() < 500
-                && (px as f32 - x).abs() < 4.0
-                && (py as f32 - y).abs() < 4.0
+                && (px - x).abs() < 4.0
+                && (py - y).abs() < 4.0
             {
                 double = true;
             }
         }
-        if let Some(tab) = self.tab_mut() {
-            tab.last_click = Some((now, x as usize, y as usize));
-        }
+        self.last_click = Some((now, x, y));
         self.on_mouse_down(x, y, shift, double);
     }
 }

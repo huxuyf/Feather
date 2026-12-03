@@ -70,8 +70,12 @@ pub struct EditorSettings {
     pub show_status_bar: bool,
     pub highlight_current_line: bool,
     pub auto_indent: bool,
-    /// 在标签页上点击鼠标中键/右键直接关闭标签页（默认关闭）。
-    pub close_tab_on_middle_or_right: bool,
+    /// 在标签页上点击鼠标中键直接关闭标签页（默认关闭）。
+    pub close_tab_on_middle: bool,
+    /// 在标签页上点击鼠标右键直接关闭标签页；开启后 Shift+右键弹出菜单（默认关闭）。
+    pub close_tab_on_right: bool,
+    /// 双击标签页直接关闭（默认关闭）。
+    pub close_tab_on_double: bool,
     /// 专注模式：淡化当前段落以外的内容。
     pub focus_mode: bool,
     /// 打字机模式：光标行固定在视口垂直居中。
@@ -165,7 +169,9 @@ impl Default for EditorSettings {
             show_status_bar: true,
             highlight_current_line: true,
             auto_indent: true,
-            close_tab_on_middle_or_right: false,
+            close_tab_on_middle: false,
+            close_tab_on_right: false,
+            close_tab_on_double: false,
             focus_mode: false,
             typewriter_mode: false,
             autosave: "off".to_string(),
@@ -243,7 +249,21 @@ impl Settings {
     /// 严格解析：用于配置热重载，解析失败时保留旧配置。
     pub fn try_from_str(text: &str) -> Result<Self, serde_json::Error> {
         let cleaned = strip_jsonc(text);
-        serde_json::from_str(&cleaned)
+        let mut value: serde_json::Value = serde_json::from_str(&cleaned)?;
+        Self::migrate_legacy(&mut value);
+        serde_json::from_value(value)
+    }
+
+    /// 旧版设置迁移：单一「中键/右键关闭标签页」开关拆分为中键、右键两个独立开关。
+    fn migrate_legacy(value: &mut serde_json::Value) {
+        let Some(editor) = value.get_mut("editor").and_then(|e| e.as_object_mut()) else {
+            return;
+        };
+        let legacy = editor.remove("close_tab_on_middle_or_right");
+        if legacy.and_then(|v| v.as_bool()).unwrap_or(false) {
+            editor.insert("close_tab_on_middle".into(), serde_json::Value::Bool(true));
+            editor.insert("close_tab_on_right".into(), serde_json::Value::Bool(true));
+        }
     }
 
     /// 合并语言覆盖后的编辑器行为（缩进相关）。
@@ -419,5 +439,28 @@ mod tests {
         );
         assert_eq!(canonical_combo("ctrl+shift+x"), canonical_combo("Shift + Control + X"));
         assert!(canonical_combo("").is_none());
+    }
+
+    #[test]
+    fn legacy_close_tab_toggle_migrates() {
+        let on = Settings::try_from_str(
+            r#"{"editor":{"close_tab_on_middle_or_right":true}}"#,
+        )
+        .unwrap();
+        assert!(on.editor.close_tab_on_middle);
+        assert!(on.editor.close_tab_on_right);
+        assert!(!on.editor.close_tab_on_double);
+
+        let off = Settings::try_from_str(
+            r#"{"editor":{"close_tab_on_middle_or_right":false}}"#,
+        )
+        .unwrap();
+        assert!(!off.editor.close_tab_on_middle);
+        assert!(!off.editor.close_tab_on_right);
+
+        let fresh = Settings::try_from_str(r#"{"theme":"light"}"#).unwrap();
+        assert!(!fresh.editor.close_tab_on_middle);
+        assert!(!fresh.editor.close_tab_on_right);
+        assert!(!fresh.editor.close_tab_on_double);
     }
 }

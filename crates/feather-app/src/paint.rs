@@ -138,29 +138,28 @@ impl App {
                 theme.tab_fg
             };
             let ty = (h - font * 1.3) * 0.5;
+            // 文件名在标签内水平居中，保证左右留白一致；放不下时左对齐并截断。
+            let tab_w = right - left;
+            let avail = (tab_w - pad * 2.0).max(10.0);
+            let text_w = self
+                .renderer
+                .measure_text(&label, font, None, false)
+                .unwrap_or(0.0);
+            let (tx, max_w) = if text_w <= avail {
+                (left + (tab_w - text_w) * 0.5, text_w.max(10.0))
+            } else {
+                (left + pad, avail)
+            };
             let _ = self.renderer.draw_text(
                 &label,
-                left + pad,
+                tx,
                 ty,
                 font,
                 Some("Segoe UI"),
                 false,
                 color,
                 &[],
-                (right - left - pad * 2.0).max(10.0),
-            );
-            // 关闭按钮
-            let cx = right - 14.0 * self.scale;
-            let _ = self.renderer.draw_text(
-                "×",
-                cx,
-                ty,
-                13.0 * self.scale,
-                Some("Segoe UI"),
-                false,
-                theme.dim,
-                &[],
-                20.0,
+                max_w,
             );
             if *active {
                 let _ = self.renderer.fill_rect(
@@ -169,21 +168,6 @@ impl App {
                 );
             }
             let _ = self.renderer.fill_rect(rect(*right - 1.0, 4.0, *right, h - 4.0), theme.border);
-        }
-        if let Some((x0, x1)) = self.plus_button_pos() {
-            let ty = (h - 14.0 * self.scale) * 0.5;
-            let _ = self.renderer.draw_text(
-                "+",
-                x0 + 8.0 * self.scale,
-                ty,
-                15.0 * self.scale,
-                Some("Segoe UI"),
-                false,
-                theme.dim,
-                &[],
-                24.0,
-            );
-            let _ = x1;
         }
         let _ = self
             .renderer

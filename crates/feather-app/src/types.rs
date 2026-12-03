@@ -38,7 +38,6 @@ pub struct Tab {
     pub external_missing: bool,
     /// 最近一次文本修改时间，供自动保存判定。
     pub last_edit: std::time::Instant,
-    pub last_click: Option<(std::time::Instant, usize, usize)>,
     /// 当前代际的全文快照，供高亮/插件复用，避免每帧克隆。
     pub text_cache: Option<(u64, String)>,
     /// 插件装饰：字节区间 + 样式名。
@@ -88,7 +87,6 @@ impl Tab {
             external_conflict: false,
             external_missing: false,
             last_edit: std::time::Instant::now(),
-            last_click: None,
             text_cache: None,
             decorations: Vec::new(),
             bracket_cache: None,
@@ -263,7 +261,9 @@ pub enum SettingId {
     AutoIndent,
     FocusMode,
     TypewriterMode,
-    CloseTabClick,
+    CloseTabMiddle,
+    CloseTabRight,
+    CloseTabDouble,
     RestoreSession,
     FormatOnSave,
     AutoSave,
