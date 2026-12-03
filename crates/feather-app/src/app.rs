@@ -1165,10 +1165,14 @@ impl App {
                 &self.settings.format.tool_paths,
                 format_spec.as_ref(),
             ) {
-                if outcome.text != text {
+                // 格式化器输出按文档换行风格归一：内置格式化器输出 LF，
+                // 外部工具可能保留 CRLF，不归一会在保存时整体改变换行风格。
+                let eol = self.tabs[idx].doc.eol.as_str();
+                let body = normalize_newlines(&outcome.text, eol);
+                if body != text {
                     let sel = self.tabs[idx].sel;
                     let len = self.tabs[idx].doc.buffer.len();
-                    self.tabs[idx].doc.edit(sel, (0, len), &outcome.text);
+                    self.tabs[idx].doc.edit(sel, (0, len), &body);
                     self.tabs[idx].sel = Selection::new(0);
                     Self::reparse_tab(&mut self.tabs[idx]);
                 }
@@ -3281,12 +3285,9 @@ impl App {
             format_spec.as_ref(),
         ) {
             Ok(outcome) => {
-                let eol = tab.doc.eol.as_str();
-                let body = if eol != "\n" {
-                    outcome.text.replace('\n', eol)
-                } else {
-                    outcome.text.clone()
-                };
+                // 先归一再转文档换行风格：外部格式化器可能已输出 CRLF，
+                // 直接 replace('\n', eol) 会产生 \r\r\n。
+                let body = normalize_newlines(&outcome.text, tab.doc.eol.as_str());
                 let range = if selection_only && start != end {
                     (start, end)
                 } else {

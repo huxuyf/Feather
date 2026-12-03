@@ -91,6 +91,7 @@ impl std::hash::Hash for TextFormatKey {
 
 /// 基于 DXGI flip-model 交换链 + ID2D1DeviceContext 的渲染器。
 pub struct Renderer {
+    hwnd: HWND,
     dwrite: IDWriteFactory,
     swap_chain: IDXGISwapChain1,
     context: ID2D1DeviceContext,
@@ -106,80 +107,116 @@ pub struct Renderer {
     images: HashMap<String, Option<(ID2D1Bitmap, u32, u32)>>,
 }
 
+/// 一次完整创建的设备管线（D3D11 → DXGI 交换链 → D2D 设备上下文 → 目标位图）。
+struct DevicePipeline {
+    dwrite: IDWriteFactory,
+    swap_chain: IDXGISwapChain1,
+    context: ID2D1DeviceContext,
+    rt: ID2D1RenderTarget,
+}
+
+fn create_pipeline(hwnd: HWND, width: u32, height: u32) -> Result<DevicePipeline> {
+    unsafe {
+        macro_rules! step {
+            ($name:expr, $e:expr) => {
+                match $e {
+                    Ok(value) => value,
+                    Err(err) => {
+                        eprintln!("[feather-render] step {} failed: {:?} (size {}x{})", $name, err, width, height);
+                        return Err(err);
+                    }
+                }
+            };
+        }
+        let (d3d_device, _ctx) = step!("D3D11CreateDevice", create_d3d_device());
+        let dxgi_device: IDXGIDevice = step!("cast IDXGIDevice", d3d_device.cast());
+        let adapter = step!("GetAdapter", dxgi_device.GetAdapter());
+        let factory2: IDXGIFactory2 = step!("GetParent factory2", adapter.GetParent());
+
+        let device_unk: IUnknown = step!("cast IUnknown", d3d_device.cast());
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: windows::Win32::Foundation::BOOL(0),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+        };
+        let swap_chain = step!(
+            "CreateSwapChainForHwnd",
+            factory2.CreateSwapChainForHwnd(&device_unk, hwnd, &desc, None, None)
+        );
+
+        let d2d_device = step!("D2D1CreateDevice", D2D1CreateDevice(&dxgi_device, None));
+        let context = step!(
+            "CreateDeviceContext",
+            d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+        );
+        let rt: ID2D1RenderTarget = step!("cast ID2D1RenderTarget", context.cast());
+        context.SetDpi(96.0, 96.0);
+
+        let dwrite: IDWriteFactory = step!(
+            "DWriteCreateFactory",
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+        );
+
+        // 把交换链后备缓冲绑定为绘制目标
+        let surface: IDXGISurface = step!("GetBuffer", swap_chain.GetBuffer(0));
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET
+                | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let bitmap = step!(
+            "CreateBitmapFromDxgiSurface",
+            context.CreateBitmapFromDxgiSurface(&surface, Some(&props))
+        );
+        context.SetTarget(&bitmap);
+
+        Ok(DevicePipeline {
+            dwrite,
+            swap_chain,
+            context,
+            rt,
+        })
+    }
+}
+
 impl Renderer {
     pub fn new(hwnd: HWND, width: u32, height: u32, default_family: &str) -> Result<Self> {
         let width = width.max(1);
         let height = height.max(1);
-        unsafe {
-            macro_rules! step {
-                ($name:expr, $e:expr) => {
-                    match $e {
-                        Ok(value) => value,
-                        Err(err) => {
-                            eprintln!("[feather-render] step {} failed: {:?} (size {}x{})", $name, err, width, height);
-                            return Err(err);
-                        }
-                    }
-                };
-            }
-            let (d3d_device, _ctx) = step!("D3D11CreateDevice", create_d3d_device());
-            let dxgi_device: IDXGIDevice = step!("cast IDXGIDevice", d3d_device.cast());
-            let adapter = step!("GetAdapter", dxgi_device.GetAdapter());
-            let factory2: IDXGIFactory2 = step!("GetParent factory2", adapter.GetParent());
-
-            let device_unk: IUnknown = step!("cast IUnknown", d3d_device.cast());
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: windows::Win32::Foundation::BOOL(0),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: 0,
-            };
-            let swap_chain = step!(
-                "CreateSwapChainForHwnd",
-                factory2.CreateSwapChainForHwnd(&device_unk, hwnd, &desc, None, None)
-            );
-
-            let d2d_device = step!("D2D1CreateDevice", D2D1CreateDevice(&dxgi_device, None));
-            let context = step!(
-                "CreateDeviceContext",
-                d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-            );
-            let rt: ID2D1RenderTarget = step!("cast ID2D1RenderTarget", context.cast());
-            context.SetDpi(96.0, 96.0);
-
-            let dwrite: IDWriteFactory = step!(
-                "DWriteCreateFactory",
-                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-            );
-
-            let mut renderer = Self {
-                dwrite,
-                swap_chain,
-                context,
-                rt,
-                width,
-                height,
-                brushes: HashMap::new(),
-                formats: HashMap::new(),
-                default_family: default_family.to_string(),
-                last_draw_us: 0,
-                format_id: 0,
-                wic: None,
-                images: HashMap::new(),
-            };
-            step!("create_target", renderer.create_target());
-            Ok(renderer)
-        }
+        let pipeline = create_pipeline(hwnd, width, height)?;
+        Ok(Self {
+            hwnd,
+            dwrite: pipeline.dwrite,
+            swap_chain: pipeline.swap_chain,
+            context: pipeline.context,
+            rt: pipeline.rt,
+            width,
+            height,
+            brushes: HashMap::new(),
+            formats: HashMap::new(),
+            default_family: default_family.to_string(),
+            last_draw_us: 0,
+            format_id: 0,
+            wic: None,
+            images: HashMap::new(),
+        })
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -195,15 +232,10 @@ impl Renderer {
         self.formats.clear();
     }
 
-    fn create_target(&mut self) -> Result<()> {
+    /// 把交换链后备缓冲绑定为绘制目标（resize 后调用）。
+    fn bind_target(&mut self) -> Result<()> {
         unsafe {
-            let surface: IDXGISurface = match self.swap_chain.GetBuffer(0) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[feather-render] GetBuffer failed: {e:?}");
-                    return Err(e);
-                }
-            };
+            let surface: IDXGISurface = self.swap_chain.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -215,16 +247,9 @@ impl Renderer {
                     | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: ManuallyDrop::new(None),
             };
-            let bitmap = match self
+            let bitmap = self
                 .context
-                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("[feather-render] CreateBitmapFromDxgiSurface failed: {e:?}");
-                    return Err(e);
-                }
-            };
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             self.context.SetTarget(&bitmap);
         }
         Ok(())
@@ -242,21 +267,22 @@ impl Renderer {
             self.context.SetTarget(None);
             self.swap_chain
                 .ResizeBuffers(0, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
-            self.create_target()?;
+            self.bind_target()?;
         }
         Ok(())
     }
 
-    /// 设备丢失后重建交换链目标。
-    pub fn recreate(&mut self) -> Result<()> {
-        unsafe {
-            self.context.SetTarget(None);
-            self.swap_chain
-                .ResizeBuffers(0, self.width, self.height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
-            self.create_target()?;
-        }
+    /// 设备丢失（驱动更新/睡眠唤醒/远程会话切换）后整体重建；
+    /// 失败时保留旧管线，下一次 `end()` 会再次尝试。
+    pub fn rebuild(&mut self) -> Result<()> {
+        let pipeline = create_pipeline(self.hwnd, self.width, self.height)?;
+        self.dwrite = pipeline.dwrite;
+        self.swap_chain = pipeline.swap_chain;
+        self.context = pipeline.context;
+        self.rt = pipeline.rt;
         self.brushes.clear();
         self.formats.clear();
+        self.images.clear();
         Ok(())
     }
 
@@ -271,14 +297,22 @@ impl Renderer {
 
     pub fn end(&mut self) -> Result<()> {
         let t0 = std::time::Instant::now();
-        unsafe {
-            self.rt.EndDraw(None, None)?;
-            let params = DXGI_PRESENT_PARAMETERS::default();
-            self.swap_chain
-                .Present1(1, DXGI_PRESENT(0), &params)
-                .ok()?;
-        }
+        let outcome = unsafe {
+            let drawn = self.rt.EndDraw(None, None);
+            if drawn.is_err() {
+                drawn
+            } else {
+                let params = DXGI_PRESENT_PARAMETERS::default();
+                self.swap_chain.Present1(1, DXGI_PRESENT(0), &params).ok()
+            }
+        };
         self.last_draw_us = t0.elapsed().as_micros();
+        if let Err(err) = outcome {
+            // 设备丢失时整体重建，下一帧自动恢复，而不是从此冻结在最后一帧。
+            let recovered = self.rebuild().is_ok();
+            eprintln!("[feather-render] end failed (recovered={recovered}): {err:?}");
+            return Err(err);
+        }
         Ok(())
     }
 
