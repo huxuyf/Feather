@@ -6990,6 +6990,24 @@ impl App {
                 return;
             }
         }
+        // 状态栏：点击左侧文件名区域复制完整路径；其余区域不响应。
+        let status_h = self.status_height();
+        if status_h > 0.0 && y >= self.window_h - status_h {
+            let left_x = 10.0 * self.scale;
+            if x >= left_x && x <= left_x + self.window_w * 0.34 {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    match tab.doc.path.as_ref().map(|p| clean_path(p)) {
+                        Some(full) => {
+                            feather_win::clipboard_set_text(&full);
+                            self.toast("已复制完整路径");
+                        }
+                        None => self.toast("文件尚未保存，暂无路径"),
+                    }
+                }
+            }
+            self.invalidate();
+            return;
+        }
         let tab_h = self.tab_bar_height();
         if y < tab_h {
             let metrics = self.tab_layout();
