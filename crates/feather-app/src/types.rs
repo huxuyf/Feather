@@ -354,16 +354,15 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    /// 侧栏分组：组与组之间留出间距，而不是用标题分隔。
-    pub const SIDEBAR_GROUPS: &'static [&'static [SettingsPage]] = &[
-        &[SettingsPage::General, SettingsPage::Appearance],
-        &[
-            SettingsPage::Editor,
-            SettingsPage::Files,
-            SettingsPage::Plugins,
-        ],
-        &[SettingsPage::Associations],
-        &[SettingsPage::Shortcuts],
+    /// 侧栏分页项，按显示顺序排列（各项目之间用统一间距）。
+    pub const SIDEBAR_PAGES: &'static [SettingsPage] = &[
+        SettingsPage::General,
+        SettingsPage::Appearance,
+        SettingsPage::Editor,
+        SettingsPage::Files,
+        SettingsPage::Plugins,
+        SettingsPage::Associations,
+        SettingsPage::Shortcuts,
     ];
 
     pub fn title(self) -> &'static str {

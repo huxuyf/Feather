@@ -5205,19 +5205,13 @@ impl App {
     pub(crate) fn settings_sidebar_layout(&self) -> Vec<(SettingsPage, f32, f32, f32, f32)> {
         let s = self.scale;
         let item_h = 30.0 * s;
-        let gap = 1.0 * s;
-        let group_gap = 10.0 * s;
+        let gap = 6.0 * s;
         let width = self.settings_sidebar_width();
         let mut y = 12.0 * s;
         let mut out = Vec::new();
-        for (index, group) in SettingsPage::SIDEBAR_GROUPS.iter().enumerate() {
-            if index > 0 {
-                y += group_gap;
-            }
-            for page in group.iter() {
-                out.push((*page, 0.0, y, width, y + item_h));
-                y += item_h + gap;
-            }
+        for page in SettingsPage::SIDEBAR_PAGES.iter() {
+            out.push((*page, 0.0, y, width, y + item_h));
+            y += item_h + gap;
         }
         out
     }
