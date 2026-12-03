@@ -338,8 +338,9 @@ pub fn command_def(id: u16) -> Option<&'static CmdDef> {
     COMMANDS.iter().find(|c| c.id == id)
 }
 
-/// 「插件」菜单的条目来源：总开关开启、未被单独停用且未声明 `@menu hidden`
-/// 的插件，返回 (插件 id, 显示名, 命令列表)，按加载顺序排列。
+/// 「插件」菜单的条目来源：总开关开启、未被单独停用、未声明 `@menu hidden`
+/// 且注册了命令的插件，返回 (插件 id, 显示名, 命令列表)，按加载顺序排列。
+/// 纯事件型插件（无命令）只被动生效，没有可触发的动作，不进入菜单。
 pub fn plugin_menu_entries(
     infos: &[PluginInfo],
     plugins_enabled: bool,
@@ -351,7 +352,8 @@ pub fn plugin_menu_entries(
     infos
         .iter()
         .filter(|info| {
-            info.menu != feather_plugin::MenuPlacement::Hidden
+            !info.commands.is_empty()
+                && info.menu != feather_plugin::MenuPlacement::Hidden
                 && !disabled.iter().any(|item| item == &info.id)
         })
         .take(PLUGIN_MENU_LIMIT)
@@ -8905,7 +8907,8 @@ impl App {
             self.append_menu_item(options, CMD_SETTINGS, "设置…");
             let _ = AppendMenuW(menu, MF_POPUP, options.0 as usize, w!("选项"));
 
-            // 「插件」菜单：动态列出已启用的插件；禁用/删除后随菜单重建消失。
+            // 「插件」菜单：动态列出已启用且有命令的插件；禁用/删除后随菜单
+            // 重建消失。纯事件型插件（无命令）不列出，其启停在「设置 → 插件」。
             let plugins = CreatePopupMenu().unwrap_or_default();
             self.plugin_menu_cmds.clear();
             let entries = plugin_menu_entries(
@@ -8915,16 +8918,6 @@ impl App {
             );
             for (id, name, commands) in &entries {
                 let label = wide(&name.replace('&', "&&"));
-                if commands.is_empty() {
-                    // 事件型插件没有可执行命令：仅列出名称并置灰。
-                    let _ = AppendMenuW(
-                        plugins,
-                        MF_STRING | MF_GRAYED,
-                        0,
-                        PCWSTR(label.as_ptr()),
-                    );
-                    continue;
-                }
                 if commands.len() == 1 {
                     // 单命令插件：菜单项即插件，点击直接执行该命令。
                     let cmd_id = CMD_PLUGIN_MENU_BASE + self.plugin_menu_cmds.len() as u16;
@@ -8951,6 +8944,8 @@ impl App {
                 }
                 let _ = AppendMenuW(plugins, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
             }
+            // 没有可列出的插件（未启用、全被停用或仅剩纯事件型插件）时，
+            // 回落显示灰色「无插件」，避免出现空的下拉菜单。
             if entries.is_empty() {
                 let empty = wide("无插件");
                 let _ = AppendMenuW(
@@ -9074,18 +9069,17 @@ mod plugin_menu_tests {
     }
 
     #[test]
-    fn menu_lists_enabled_and_skips_hidden() {
+    fn menu_lists_enabled_with_commands_only() {
         let infos = vec![
             info("a", feather_plugin::MenuPlacement::Main, &["cmd1"]),
             info("b", feather_plugin::MenuPlacement::Hidden, &["cmd2"]),
             info("c", feather_plugin::MenuPlacement::Main, &[]),
         ];
         let entries = plugin_menu_entries(&infos, true, &[]);
-        assert_eq!(entries.len(), 2);
+        // hidden 插件与无命令的纯事件型插件都不列出。
+        assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, "a");
         assert_eq!(entries[0].2, vec!["cmd1".to_string()]);
-        // 事件型插件（无命令）仍列出，由菜单侧置灰。
-        assert!(entries[1].2.is_empty());
     }
 
     #[test]
@@ -9099,5 +9093,24 @@ mod plugin_menu_tests {
         assert_eq!(entries[0].0, "b");
         // 总开关关闭时全部不列出。
         assert!(plugin_menu_entries(&infos, false, &[]).is_empty());
+    }
+
+    #[test]
+    fn menu_empty_when_only_commandless_plugins_enabled() {
+        // 仅启用纯事件型插件：菜单无可列条目，由菜单侧回落「无插件」。
+        let infos = vec![info("e", feather_plugin::MenuPlacement::Main, &[])];
+        assert!(plugin_menu_entries(&infos, true, &[]).is_empty());
+    }
+
+    #[test]
+    fn menu_lists_hybrid_plugin_commands() {
+        // 混合型插件（事件 + 命令）应列出其命令。
+        let infos = vec![info(
+            "hy",
+            feather_plugin::MenuPlacement::Main,
+            &["save", "export"],
+        )];
+        let entries = plugin_menu_entries(&infos, true, &[]);
+        assert_eq!(entries[0].2.len(), 2);
     }
 }
