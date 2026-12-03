@@ -30,6 +30,8 @@ pub struct Theme {
     pub occurrence_bg: u32,
     /// 缩进参考线颜色（缺省回退 `dim`）。
     pub indent_guide: u32,
+    /// 不可见字符标记颜色（缺省回退 `dim`）。
+    pub invisibles: u32,
     pub hover: u32,
     pub menu_bg: u32,
     pub keyword: u32,
@@ -81,6 +83,7 @@ impl Theme {
         let has_bracket = has("bracket_match_bg");
         let has_occurrence = has("occurrence_bg");
         let has_indent = has("indent_guide");
+        let has_invisibles = has("invisibles");
         if let Some(ui) = ui {
             for (key, val) in ui {
                 if let Some(color) = val.as_str().and_then(parse_color) {
@@ -103,6 +106,9 @@ impl Theme {
         }
         if !has_indent {
             theme.indent_guide = theme.dim;
+        }
+        if !has_invisibles {
+            theme.invisibles = theme.dim;
         }
         Some(theme)
     }
@@ -134,6 +140,7 @@ impl Theme {
             "bracket_match_bg" => self.bracket_match_bg = color,
             "occurrence_bg" => self.occurrence_bg = color,
             "indent_guide" => self.indent_guide = color,
+            "invisibles" => self.invisibles = color,
             "hover" => self.hover = color,
             "menu_bg" => self.menu_bg = color,
             "keyword" => self.keyword = color,
@@ -205,6 +212,7 @@ impl Theme {
             bracket_match_bg: 0x66E2C08D,
             occurrence_bg: 0x66E2C08D,
             indent_guide: 0xFF858585,
+            invisibles: 0x90858585,
             hover: 0xFF2A2D2E,
             menu_bg: 0xFF252526,
             keyword: 0xFFC586C0,
@@ -254,6 +262,7 @@ impl Theme {
             bracket_match_bg: 0x66F2C94C,
             occurrence_bg: 0x66F2C94C,
             indent_guide: 0xFF6E6E6E,
+            invisibles: 0x906E6E6E,
             hover: 0xFFE8E8E8,
             menu_bg: 0xFFF3F3F3,
             keyword: 0xFFAF00DB,
@@ -303,6 +312,7 @@ impl Theme {
             bracket_match_bg: 0x66B58900,
             occurrence_bg: 0x66B58900,
             indent_guide: 0xFF93A1A1,
+            invisibles: 0x9093A1A1,
             hover: 0xFFEEE8D5,
             menu_bg: 0xFFEEE8D5,
             keyword: 0xFF859900,
@@ -352,6 +362,7 @@ impl Theme {
             bracket_match_bg: 0x9900FF00,
             occurrence_bg: 0x9900FF00,
             indent_guide: 0xFFC8C8C8,
+            invisibles: 0x90C8C8C8,
             hover: 0xFF303030,
             menu_bg: 0xFF101010,
             keyword: 0xFFFFFF00,

@@ -92,6 +92,8 @@ pub struct EditorSettings {
     pub autosave_delay_ms: u64,
     /// 显示缩进参考线。
     pub indent_guides: bool,
+    /// 显示不可见字符（空格点、Tab 箭头、行尾标记）。
+    pub show_invisibles: bool,
     /// Ctrl+Tab 是否按最近使用（MRU）顺序切换；false 时按标签页顺序。
     pub ctrl_tab_mru: bool,
     /// 编辑器缩放（1.0 = 100%，范围 0.5~3.0）。
@@ -236,6 +238,7 @@ impl Default for EditorSettings {
             autosave: "off".to_string(),
             autosave_delay_ms: 1000,
             indent_guides: false,
+            show_invisibles: false,
             ctrl_tab_mru: true,
             zoom: 1.0,
             dim_inactive: false,

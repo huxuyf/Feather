@@ -142,13 +142,23 @@ impl App {
                 theme.tab_fg
             };
             let ty = (h - font * 1.3) * 0.5;
-            // 文件名在标签内水平居中，保证左右留白一致；放不下时左对齐并截断。
+            // 文件名在标签内水平居中；放不下时中间省略（保住扩展名，`very_na…tion.ts`）。
             let tab_w = right - left;
             let avail = (tab_w - pad * 2.0).max(10.0);
-            let text_w = self
+            let mut text_w = self
                 .renderer
                 .measure_text(&label, font, None, false)
                 .unwrap_or(0.0);
+            let label = if text_w > avail {
+                let cut = self.middle_ellipsis_label(&label, font, avail);
+                text_w = self
+                    .renderer
+                    .measure_text(&cut, font, None, false)
+                    .unwrap_or(0.0);
+                cut
+            } else {
+                label
+            };
             let (tx, max_w) = if text_w <= avail {
                 (left + (tab_w - text_w) * 0.5, text_w.max(10.0))
             } else {
@@ -176,6 +186,69 @@ impl App {
         let _ = self
             .renderer
             .fill_rect(rect(0.0, h - 1.0, w, h), theme.border);
+        // 标签溢出下拉按钮（tab_layout 已写入 tab_overflow_rect）。
+        if self.tab_overflow_start.is_some() {
+            let (x0, y0, x1, y1) = self.tab_overflow_rect;
+            let _ = self
+                .renderer
+                .fill_rect(rect(x0, y0 + 4.0, x0 + 1.0, y1 - 4.0), theme.border);
+            let glyph = "▾";
+            let gw = self
+                .renderer
+                .measure_text(glyph, font, None, false)
+                .unwrap_or(10.0);
+            let cx = (x0 + x1 - gw) * 0.5;
+            let ty = (h - font * 1.3) * 0.5;
+            let _ = self.renderer.draw_text(
+                glyph,
+                cx,
+                ty,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.tab_fg,
+                &[],
+                (x1 - cx).max(1.0),
+            );
+        }
+    }
+
+    /// 长文件名中间省略：保留开头的文件名主体与结尾的扩展名，二分最大可删字符数。
+    fn middle_ellipsis_label(&mut self, label: &str, font: f32, avail: f32) -> String {
+        let chars: Vec<char> = label.chars().collect();
+        if chars.len() < 3 {
+            return label.to_string();
+        }
+        let mut fits = |s: &str| {
+            self.renderer
+                .measure_text(s, font, None, false)
+                .unwrap_or(f32::MAX)
+                <= avail
+        };
+        if !fits("…") {
+            return String::new();
+        }
+        let mut lo = 0usize;
+        let mut hi = chars.len() - 2; // 两侧至少各留 1 个字符
+        let mut best = "…".to_string();
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let keep = chars.len() - mid;
+            let head = (keep + 1) / 2;
+            let mut s: String = chars[..head].iter().collect();
+            s.push('…');
+            s.extend(chars[chars.len() - (keep - head)..].iter());
+            if fits(&s) {
+                best = s;
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        best
     }
 
     fn paint_editor(&mut self, theme: &Theme, _w: f32, h: f32) {
@@ -218,15 +291,25 @@ impl App {
         };
         let show_occurrences = !(self.find.active && !self.find.query.is_empty());
         let indent_guides = self.settings.editor.indent_guides;
+        let show_invisibles = self.settings.editor.show_invisibles;
+        // 空格步进宽度（绘制空格点用，一次测量逐格步进，避免每格测量）。
+        let space_w = if show_invisibles {
+            self.renderer
+                .measure_text(" ", font, Some(&family), false)
+                .unwrap_or(0.0)
+                .max(1.0)
+        } else {
+            0.0
+        };
         let indent_tab_width = self
             .editor_cfg(&self.tabs[active].doc.language)
             .tab_width
             .max(1);
 
-        // 更新可见区高亮缓存
+        // 更新可见区高亮缓存（阈值由 settings.files.large_file_highlight_limit_mb 控制）
         if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
-            let len = self.tabs[active].doc.buffer.len();
-            if len <= 8 * 1024 * 1024 {
+            let limit_mb = self.settings.files.large_file_highlight_limit_mb.max(1);
+            if self.tabs[active].doc.highlight_enabled(limit_mb) {
                 let start = self.tabs[active].doc.buffer.line_start(first.line);
                 let end = self.tabs[active].doc.buffer.line_end(last.line);
                 let generation = self.tabs[active].doc.buffer.generation();
@@ -610,6 +693,84 @@ impl App {
                 &spans,
                 layout.editor_right - text_x_base + 2000.0,
             );
+
+            // 不可见字符标记：空格「·」、Tab「→」、行尾「¶」（纯叠加，不参与排版）。
+            if show_invisibles {
+                let bytes = row_text.as_bytes();
+                let mut run_start: Option<usize> = None; // 连续空白段起点（字节）
+                let mut i = 0usize;
+                while i <= bytes.len() {
+                    let blank = i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t');
+                    if blank && run_start.is_none() {
+                        run_start = Some(i);
+                    }
+                    // 段结束（遇非空白或行尾）：逐个绘制段内标记。
+                    if !blank && run_start.is_some() {
+                        let rs = run_start.take().unwrap();
+                        // 段起点 x（一次测量）；空格按等宽步进，Tab 按实际单元格测量。
+                        let su = to_u(row.start + rs);
+                        let mut x = text_x_base
+                            + self
+                                .renderer
+                                .measure_text(&utf16_prefix(&row_text, su), font, Some(&family), false)
+                                .unwrap_or(0.0);
+                        for j in rs..i {
+                            let is_tab = bytes[j] == b'\t';
+                            let glyph = if is_tab { "→" } else { "·" };
+                            let cell_end = if is_tab {
+                                let su = to_u(row.start + j + 1);
+                                text_x_base
+                                    + self
+                                        .renderer
+                                        .measure_text(
+                                            &utf16_prefix(&row_text, su),
+                                            font,
+                                            Some(&family),
+                                            false,
+                                        )
+                                        .unwrap_or(0.0)
+                            } else {
+                                x + space_w
+                            };
+                            // 空格点画在单元格中央；Tab 箭头画在单元格起点。
+                            let gx = if is_tab { x } else { (x + cell_end) * 0.5 };
+                            let _ = self.renderer.draw_text(
+                                glyph,
+                                gx,
+                                y,
+                                font,
+                                Some(&family),
+                                false,
+                                theme.invisibles,
+                                &[],
+                                (cell_end - gx).max(2.0),
+                            );
+                            x = cell_end;
+                        }
+                    }
+                    i += 1;
+                }
+                // 行尾标记：仅画在包含行内容结束的行块（软换行延续行不画）。
+                if row.end >= content_end && content_end > row.start {
+                    let eu = to_u(content_end);
+                    let x = text_x_base
+                        + self
+                            .renderer
+                            .measure_text(&utf16_prefix(&row_text, eu), font, Some(&family), false)
+                            .unwrap_or(0.0);
+                    let _ = self.renderer.draw_text(
+                        "¶",
+                        x,
+                        y,
+                        font,
+                        Some(&family),
+                        false,
+                        theme.invisibles,
+                        &[],
+                        20.0,
+                    );
+                }
+            }
 
             // 插件装饰
             for (ds, de, dstyle) in tab.decorations.iter() {

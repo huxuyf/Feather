@@ -127,6 +127,8 @@ pub const CMD_REOPEN_CLOSED_TAB: u16 = 1119;
 pub const CMD_THEME_FOLLOW_SYSTEM: u16 = 1120;
 /// 全屏切换（F11）：隐藏标题栏/菜单栏/标签栏/状态栏，窗口覆盖任务栏。
 pub const CMD_FULLSCREEN: u16 = 1121;
+/// 显示不可见字符（空格点、Tab 箭头、行尾标记）。
+pub const CMD_SHOW_INVISIBLES: u16 = 1122;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -308,6 +310,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_THEME_DARK, key: "view.themeDark", label: "暗色", accel: None },
     CmdDef { id: CMD_THEME_LIGHT, key: "view.themeLight", label: "亮色", accel: None },
     CmdDef { id: CMD_THEME_FOLLOW_SYSTEM, key: "view.themeFollowSystem", label: "跟随系统深浅色", accel: None },
+    CmdDef { id: CMD_SHOW_INVISIBLES, key: "view.showInvisibles", label: "显示不可见字符", accel: None },
     CmdDef { id: CMD_THEME_SOLARIZED, key: "view.themeSolarized", label: "日光", accel: None },
     CmdDef { id: CMD_THEME_HC, key: "view.themeHighContrast", label: "高对比", accel: None },
     CmdDef { id: CMD_NEW_TEMPLATE, key: "file.newFromTemplate", label: "从模板新建…", accel: None },
@@ -642,6 +645,10 @@ pub struct App {
     pub open_settings_page: Option<String>,
     /// 行号槽折叠三角的命中区（矩形 + 起始行）。
     pub fold_hits: Vec<((f32, f32, f32, f32), usize)>,
+    /// 标签溢出：第一个放不下的标签下标（tab_layout 每帧更新）；None = 未溢出。
+    pub tab_overflow_start: Option<usize>,
+    /// 标签溢出下拉按钮的命中矩形（tab_layout 每帧更新）。
+    pub tab_overflow_rect: (f32, f32, f32, f32),
     /// 真全屏（F11）：隐藏标题栏/菜单栏/标签栏/状态栏，窗口覆盖任务栏。
     pub fullscreen: bool,
     /// 进入全屏前的窗口样式（GWL_STYLE），退出时还原。
@@ -1025,6 +1032,8 @@ impl App {
             open_settings_on_start: open_settings,
             open_settings_page: settings_page,
             fold_hits: Vec::new(),
+            tab_overflow_start: None,
+            tab_overflow_rect: (-1.0, -1.0, -1.0, -1.0),
             fullscreen: false,
             saved_window_style: 0,
             saved_placement: None,
@@ -1196,6 +1205,14 @@ impl App {
         if mixed_eol {
             // 不静默归一（避免污染 git diff）；提示用户可用「编辑 → 换行风格」统一。
             self.toast("检测到混合换行符，可用「编辑 → 换行风格」统一");
+        }
+        // 大文件降级明确提示：语法高亮已按阈值关闭，不让用户猜「为什么没颜色」。
+        let highlight_limit = self.settings.files.large_file_highlight_limit_mb.max(1);
+        if meta.len() > highlight_limit as u64 * 1024 * 1024 {
+            self.toast(format!(
+                "文件较大（{:.0} MB），已关闭语法高亮以保证流畅",
+                meta.len() as f64 / (1024.0 * 1024.0)
+            ));
         }
         self.remember_recent(&path);
         self.update_title();
@@ -4191,6 +4208,11 @@ impl App {
             CMD_THEME_DARK => self.set_theme("dark"),
             CMD_THEME_LIGHT => self.set_theme("light"),
             CMD_THEME_SOLARIZED => self.set_theme("solarized"),
+            CMD_SHOW_INVISIBLES => {
+                self.settings.editor.show_invisibles = !self.settings.editor.show_invisibles;
+                self.persist_settings();
+                self.invalidate();
+            }
             CMD_THEME_FOLLOW_SYSTEM => {
                 self.settings.follow_system_theme = !self.settings.follow_system_theme;
                 if self.settings.follow_system_theme {
@@ -7611,6 +7633,11 @@ impl App {
         let tab_h = self.tab_bar_height();
         if y < tab_h {
             let metrics = self.tab_layout();
+            // 溢出下拉按钮优先响应（避免落进「空白新建」分支）。
+            if self.tab_overflow_start.is_some() && inside(x, y, self.tab_overflow_rect) {
+                self.show_tab_overflow_menu();
+                return;
+            }
             for (i, (left, right, _active)) in metrics.iter().enumerate() {
                 if x >= *left && x < *right {
                     if double && self.settings.editor.close_tab_on_double {
@@ -7766,6 +7793,66 @@ impl App {
         {
             self.focus = Focus::Editor;
             self.show_editor_context_menu(x, y);
+        }
+    }
+
+    /// 标签溢出下拉：列出全部标签页（当前项打勾），点击切换。
+    fn show_tab_overflow_menu(&mut self) {
+        const CMD_TAB_OVERFLOW_BASE: u16 = 0xE300;
+        const CMD_TAB_OVERFLOW_LIMIT: usize = 4000;
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            for (i, tab) in self.tabs.iter().enumerate() {
+                if i >= CMD_TAB_OVERFLOW_LIMIT {
+                    break;
+                }
+                let mut label = tab.doc.display_name();
+                if tab.doc.is_dirty() {
+                    label.push_str(" ●");
+                }
+                if tab.external_conflict || tab.external_missing {
+                    label.push_str(" [外部修改]");
+                }
+                let text = wide(&label.replace('&', "&&"));
+                let flags = MF_STRING
+                    | if i == self.active {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                let _ = AppendMenuW(
+                    menu,
+                    flags,
+                    (CMD_TAB_OVERFLOW_BASE + i as u16) as usize,
+                    PCWSTR(text.as_ptr()),
+                );
+            }
+            let rect = self.tab_overflow_rect;
+            let mut pt = POINT {
+                x: rect.0 as i32,
+                y: rect.3 as i32,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            let id = cmd.0 as u16;
+            if id >= CMD_TAB_OVERFLOW_BASE {
+                let index = (id - CMD_TAB_OVERFLOW_BASE) as usize;
+                if index < self.tabs.len() {
+                    self.activate(index);
+                }
+            }
         }
     }
 
@@ -8059,6 +8146,16 @@ impl App {
             }
             out.push((x, x + width, index == self.active));
             x += width;
+        }
+        // 溢出：右侧预留区内显示「▾」下拉按钮，点击列出全部标签页。
+        let tab_h = self.tab_bar_height();
+        if out.len() < labels.len() {
+            self.tab_overflow_start = Some(out.len());
+            let bx0 = (w - 36.0 * self.scale).max(x);
+            self.tab_overflow_rect = (bx0, 2.0, w - 4.0 * self.scale, tab_h - 2.0);
+        } else {
+            self.tab_overflow_start = None;
+            self.tab_overflow_rect = (-1.0, -1.0, -1.0, -1.0);
         }
         out
     }
@@ -9642,6 +9739,7 @@ impl App {
             set(CMD_LINE_NUMBERS, self.settings.editor.show_line_numbers);
             set(CMD_STATUS_BAR, self.settings.editor.show_status_bar);
             set(CMD_FULLSCREEN, self.fullscreen);
+            set(CMD_SHOW_INVISIBLES, self.settings.editor.show_invisibles);
             let theme = self.settings.theme.to_ascii_lowercase();
             set(CMD_THEME_FOLLOW_SYSTEM, self.settings.follow_system_theme);
             set(CMD_THEME_DARK, theme == "dark");
