@@ -12,6 +12,8 @@ pub struct Settings {
     pub format: FormatSettings,
     pub preview: PreviewSettings,
     pub plugins: PluginSettings,
+    /// 主窗口位置/大小/最大化记忆。
+    pub window: WindowSettings,
     /// 快捷键覆盖：键为命令标识（如 `file.save`、`plugin:<id>:<cmd>`），值为 `Ctrl+Shift+P` 形式。
     pub keybindings: BTreeMap<String, String>,
     /// 按语言覆盖：`languages.python.tab_width` / `languages.python.keybindings`。
@@ -130,6 +132,34 @@ pub struct PluginSettings {
     pub command_timeout_ms: u64,
 }
 
+/// 主窗口位置记忆。`width`/`height` 为 0 表示尚无记录（首次关闭后写入）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WindowSettings {
+    /// 退出时记住窗口位置/大小/最大化状态，下次启动恢复。
+    pub remember: bool,
+    /// 上次关闭时的窗口位置（屏幕坐标，含边框）。
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// 上次关闭时是否处于最大化。
+    pub maximized: bool,
+}
+
+impl Default for WindowSettings {
+    fn default() -> Self {
+        Self {
+            remember: true,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            maximized: false,
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -143,6 +173,7 @@ impl Default for Settings {
             keybindings: std::collections::BTreeMap::new(),
             languages: BTreeMap::new(),
             associations: BTreeMap::new(),
+            window: WindowSettings::default(),
         }
     }
 }

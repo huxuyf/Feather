@@ -13,15 +13,20 @@ use feather_render::{Renderer, Theme};
 use feather_syntax::{EditInfo, LanguageRegistry};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
     VK_NEXT, VK_PRIOR, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DestroyMenu, DestroyWindow,
-    EnableMenuItem, GetClientRect, GetMenu, GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu,
-    SetWindowLongPtrW, SetWindowTextW, TrackPopupMenu, HMENU, IDCANCEL, IDYES,
-    MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL,
+    EnableMenuItem, GetClientRect, GetMenu, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed,
+    GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu, SetWindowLongPtrW, SetWindowTextW,
+    SetWindowPos, TrackPopupMenu, HMENU, IDCANCEL, IDYES, SWP_NOACTIVATE, SWP_NOZORDER,
+    WINDOWPLACEMENT, MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL,
     MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
@@ -1712,6 +1717,7 @@ impl App {
         }
         self.closing = true;
         self.save_snapshot();
+        self.remember_window_placement();
         // 设置文件解析失败时绝不回写，避免把用户可修复的配置覆盖成默认值。
         if self.settings_broken.is_none() {
             let _ = self.settings.save(&self.settings_path);
@@ -1720,6 +1726,81 @@ impl App {
         self.close_settings();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    /// 退出前把窗口位置/大小/最大化状态写入设置（`window.remember` 控制）。
+    fn remember_window_placement(&mut self) {
+        if !self.settings.window.remember {
+            return;
+        }
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                // 最小化状态下 GetWindowRect 是最小化尺寸，取还原后的正常位置。
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.hwnd, &mut wp).is_ok()
+                    && wp.rcNormalPosition.right > wp.rcNormalPosition.left
+                {
+                    let rc = wp.rcNormalPosition;
+                    self.settings.window.x = rc.left;
+                    self.settings.window.y = rc.top;
+                    self.settings.window.width = rc.right - rc.left;
+                    self.settings.window.height = rc.bottom - rc.top;
+                    self.settings.window.maximized =
+                        (wp.showCmd & windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32)
+                            != 0;
+                }
+                return;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rc).is_ok()
+                && rc.right - rc.left >= 400
+                && rc.bottom - rc.top >= 300
+            {
+                self.settings.window.x = rc.left;
+                self.settings.window.y = rc.top;
+                self.settings.window.width = rc.right - rc.left;
+                self.settings.window.height = rc.bottom - rc.top;
+                self.settings.window.maximized = IsZoomed(self.hwnd).as_bool();
+            }
+        }
+    }
+
+    /// 显示器拔掉/分辨率变化后，若窗口完全落到所有屏幕之外，移回最近显示器的工作区。
+    pub fn ensure_window_visible(&mut self) {
+        unsafe {
+            let mut rc = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rc).is_err() {
+                return;
+            }
+            if !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL).is_invalid() {
+                return; // 仍在（至少部分在）某个显示器上
+            }
+            let nearest = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(nearest, &mut info).as_bool() {
+                let work = info.rcWork;
+                let w = (rc.right - rc.left).min(work.right - work.left).max(400);
+                let h = (rc.bottom - rc.top).min(work.bottom - work.top).max(300);
+                let x = work.left + (((work.right - work.left) - w) / 2).max(0);
+                let y = work.top + (((work.bottom - work.top) - h) / 3).max(0);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                self.invalidate();
+            }
         }
     }
 

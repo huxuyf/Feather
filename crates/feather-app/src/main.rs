@@ -17,8 +17,8 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, EndPaint, GetMonitorInfoW, MonitorFromWindow, ScreenToClient,
-    UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BeginPaint, CreateSolidBrush, EndPaint, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
+    ScreenToClient, UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_ESCAPE, VK_MENU, VK_SHIFT,
@@ -30,9 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HICON, HMENU, IDC_ARROW, IsIconic, LoadCursorW, MSG, PostQuitMessage,
     RegisterClassW, SendMessageW, ASFW_ANY, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
-    LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
+    LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_INITMENUPOPUP,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
     WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -201,6 +202,34 @@ fn ensure_exe_dir_writable() -> bool {
     }
 }
 
+/// 读取上次关闭时记住的窗口位置；仅在开启记忆、记录完整且仍在某个显示器上时返回。
+/// 显示器拔掉后旧位置失效，自动回退到默认尺寸逻辑。
+fn load_saved_window_placement() -> Option<(i32, i32, i32, i32, bool)> {
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join("settings.jsonc");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let settings = feather_core::Settings::from_str(&text);
+    if !settings.window.remember {
+        return None;
+    }
+    let w = settings.window;
+    if w.width < 400 || w.height < 300 {
+        return None;
+    }
+    let rect = RECT {
+        left: w.x,
+        top: w.y,
+        right: w.x.saturating_add(w.width),
+        bottom: w.y.saturating_add(w.height),
+    };
+    unsafe {
+        if MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid() {
+            return None;
+        }
+    }
+    Some((w.x, w.y, w.width, w.height, w.maximized))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
@@ -278,19 +307,25 @@ fn main() {
         };
         RegisterClassW(&wc);
 
-        let mut work = RECT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
-            windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
-            0,
-            Some(&mut work as *mut RECT as *mut core::ffi::c_void),
-            Default::default(),
-        );
-        let work_w = (work.right - work.left).max(800);
-        let work_h = (work.bottom - work.top).max(500);
-        let win_w = ((work_w as f32 * 0.9) as i32).min(1280).max(720);
-        let win_h = ((work_h as f32 * 0.85) as i32).min(860).max(480);
-        let win_x = work.left + ((work_w - win_w) / 2).max(0);
-        let win_y = work.top + ((work_h - win_h) / 3).max(0);
+        // 窗口位置记忆：有完整且仍在屏幕内的记录时直接恢复，否则按工作区百分比计算。
+        let placement = load_saved_window_placement();
+        let (win_x, win_y, win_w, win_h) = match placement {
+            Some((x, y, w, h, _)) => (x, y, w, h),
+            None => {
+                let mut work = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                    windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
+                    0,
+                    Some(&mut work as *mut RECT as *mut core::ffi::c_void),
+                    Default::default(),
+                );
+                let work_w = (work.right - work.left).max(800);
+                let work_h = (work.bottom - work.top).max(500);
+                let ww = ((work_w as f32 * 0.9) as i32).min(1280).max(720);
+                let wh = ((work_h as f32 * 0.85) as i32).min(860).max(480);
+                (work.left + ((work_w - ww) / 2).max(0), work.top + ((work_h - wh) / 3).max(0), ww, wh)
+            }
+        };
         let hwnd = match CreateWindowExW(
             Default::default(),
             class_name,
@@ -311,29 +346,31 @@ fn main() {
         // 按当前 DPI 加载对应尺寸的图标，避免系统拉伸导致模糊
         apply_window_icons(hwnd, feather_win::dpi_scale(hwnd));
 
-        // 适配当前显示器工作区，避免窗口超出屏幕
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let work = info.rcWork;
-            let avail_w = (work.right - work.left).max(640);
-            let avail_h = (work.bottom - work.top).max(480);
-            let ww = ((avail_w as f32 * 0.92) as i32).min(1400).max(720);
-            let wh = ((avail_h as f32 * 0.88) as i32).min(900).max(480);
-            let x = work.left + ((avail_w - ww) / 2).max(0);
-            let y = work.top + ((avail_h - wh) / 2).max(0);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                x,
-                y,
-                ww,
-                wh,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+        // 仅默认尺寸路径需要适配工作区；恢复的位置已通过显示器校验。
+        if placement.is_none() {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let work = info.rcWork;
+                let avail_w = (work.right - work.left).max(640);
+                let avail_h = (work.bottom - work.top).max(480);
+                let ww = ((avail_w as f32 * 0.92) as i32).min(1400).max(720);
+                let wh = ((avail_h as f32 * 0.88) as i32).min(900).max(480);
+                let x = work.left + ((avail_w - ww) / 2).max(0);
+                let y = work.top + ((avail_h - wh) / 2).max(0);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    x,
+                    y,
+                    ww,
+                    wh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
 
         let mut rect = RECT::default();
@@ -354,7 +391,8 @@ fn main() {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
 
         DragAcceptFiles(hwnd, true);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let maximized = placement.map(|p| p.4).unwrap_or(false);
+        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
 
@@ -565,6 +603,11 @@ unsafe fn handle(
         WM_CLOSE => {
             app.request_exit();
             Some(LRESULT(0))
+        }
+        WM_DISPLAYCHANGE => {
+            // 显示器拔掉/分辨率变化后，把可能落到屏幕外的窗口移回可见区域。
+            app.ensure_window_visible();
+            None
         }
         WM_DESTROY => {
             PostQuitMessage(0);
