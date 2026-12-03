@@ -19,9 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DestroyMenu, DestroyWindow,
-    GetClientRect, GetMenu, GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu, SetWindowLongPtrW,
-    SetWindowTextW, TrackPopupMenu, HMENU, IDCANCEL, IDYES, MB_ICONINFORMATION, MB_OK,
-    MB_YESNOCANCEL,
+    EnableMenuItem, GetClientRect, GetMenu, GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu,
+    SetWindowLongPtrW, SetWindowTextW, TrackPopupMenu, HMENU, IDCANCEL, IDYES,
+    MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL,
     MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
@@ -1059,6 +1059,7 @@ impl App {
         self.rebuild_plugin_keys();
         self.mark_snapshot_dirty();
         self.update_title();
+        self.sync_menu_checks();
         self.invalidate();
     }
 
@@ -1270,6 +1271,7 @@ impl App {
                     self.toast(format!("已保存: {}", path.display()));
                 }
                 self.update_title();
+                self.sync_menu_checks();
                 self.save_session();
                 self.mark_snapshot_dirty();
                 self.post_doc_event_at(
@@ -1669,6 +1671,7 @@ impl App {
         }
         self.toast(format!("已重命名: {}", new_path.display()));
         self.update_title();
+        self.sync_menu_checks();
         self.save_session();
         self.mark_snapshot_dirty();
         self.invalidate();
@@ -9140,6 +9143,16 @@ impl App {
             set(CMD_THEME_LIGHT, theme == "light");
             set(CMD_THEME_SOLARIZED, theme == "solarized");
             set(CMD_THEME_HC, theme == "high-contrast");
+            // 复制为 Word 富文本仅对 Markdown 文档有意义，其余置灰。
+            let is_markdown = self
+                .tab()
+                .map(|t| t.doc.language == "markdown")
+                .unwrap_or(false);
+            let _ = EnableMenuItem(
+                menu,
+                CMD_COPY_WORD as u32,
+                MF_BYCOMMAND | if is_markdown { MF_ENABLED } else { MF_GRAYED },
+            );
         }
     }
 }
