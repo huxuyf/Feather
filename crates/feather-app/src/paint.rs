@@ -1039,12 +1039,7 @@ impl App {
             &[],
             w * 0.34,
         );
-        let plugin_status_text = self
-            .plugin_status
-            .iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
+        // 中部仅显示临时提示消息（约 5 秒后消失），不再展示插件状态与插件数量。
         if let Some((msg, when)) = &self.status {
             if when.elapsed().as_secs() < 5 {
                 let msg = msg.clone();
@@ -1061,32 +1056,6 @@ impl App {
                     w * 0.34,
                 );
             }
-        } else if !plugin_status_text.is_empty() {
-            let msg = self.elide_text(&plugin_status_text, font, "Segoe UI", w * 0.34);
-            let _ = self.renderer.draw_text(
-                &msg,
-                w * 0.35,
-                ty,
-                font,
-                Some("Segoe UI"),
-                false,
-                status_fg,
-                &[],
-                w * 0.34,
-            );
-        } else if !self.plugin_infos.is_empty() {
-            let msg = format!("插件 {}", self.plugin_infos.len());
-            let _ = self.renderer.draw_text(
-                &msg,
-                w * 0.35,
-                ty,
-                font,
-                Some("Segoe UI"),
-                false,
-                status_fg,
-                &[],
-                200.0,
-            );
         }
         let sel_text = if sel_chars > 0 {
             format!(" (已选 {sel_chars})")
