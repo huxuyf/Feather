@@ -204,7 +204,7 @@ fn ensure_exe_dir_writable() -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
-        println!("Feather 0.1.0");
+        println!("Feather {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let bench = args.iter().any(|a| a == "--bench");

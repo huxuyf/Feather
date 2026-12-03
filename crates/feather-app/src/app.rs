@@ -3903,7 +3903,11 @@ impl App {
             CMD_ABOUT => {
                 self.message(
                     "关于 Feather",
-                    "Feather 轻量文本编辑器 0.1.0\nRust + Direct2D 1.1 + DirectWrite\n插件：QuickJS（油猴式 JS）\n\n零遥测 · 单进程 · 无自动更新",
+                    concat!(
+                        "Feather 轻量文本编辑器 ",
+                        env!("CARGO_PKG_VERSION"),
+                        "\nRust + Direct2D 1.1 + DirectWrite\n插件：QuickJS（油猴式 JS）\n\n零遥测 · 单进程 · 无自动更新",
+                    ),
                 );
             }
             CMD_EXPORT_HTML => self.export_html(),
