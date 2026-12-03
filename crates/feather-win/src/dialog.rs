@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, HSTRING};
 use windows::Win32::Foundation::HWND;
@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
     FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
-    FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH, SHCreateItemFromParsingName,
 };
 
 fn wide(s: &str) -> Vec<u16> {
@@ -91,6 +91,17 @@ pub fn save_file_dialog(
     default_ext: &str,
     filters: &[(&str, &str)],
 ) -> Option<PathBuf> {
+    save_file_dialog_in(hwnd, default_name, default_ext, filters, None)
+}
+
+/// 同 `save_file_dialog`，可指定对话框打开时的初始目录。
+pub fn save_file_dialog_in(
+    hwnd: HWND,
+    default_name: &str,
+    default_ext: &str,
+    filters: &[(&str, &str)],
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -106,6 +117,16 @@ pub fn save_file_dialog(
         if !default_ext.is_empty() {
             let ext = wide(default_ext);
             let _ = dialog.SetDefaultExtension(PCWSTR(ext.as_ptr()));
+        }
+        if let Some(dir) = initial_dir {
+            if dir.is_dir() {
+                let dir_str = wide(&dir.as_os_str().to_string_lossy());
+                if let Ok(item) =
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_str.as_ptr()), None)
+                {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
         }
         if dialog.Show(hwnd).is_err() {
             return None;

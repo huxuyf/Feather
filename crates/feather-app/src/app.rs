@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DestroyMenu, DestroyWindow,
     GetClientRect, GetMenu, GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu, SetWindowLongPtrW,
-    SetWindowTextW, TrackPopupMenu, HMENU, IDCANCEL, IDYES, MB_ICONINFORMATION, MB_YESNOCANCEL,
+    SetWindowTextW, TrackPopupMenu, HMENU, IDCANCEL, IDYES, MB_ICONINFORMATION, MB_OK,
+    MB_YESNOCANCEL,
     MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
@@ -1556,6 +1557,120 @@ impl App {
         self.mark_snapshot_dirty();
         self.rebind_preview();
         self.sync_menu_checks();
+        self.invalidate();
+    }
+
+    /// 关闭除 `keep` 外的所有标签页。逐个复用 close_tab（含未保存提示），
+    /// 用户在提示中取消则中止剩余关闭。
+    fn close_tabs_except(&mut self, keep: usize) {
+        let mut i = self.tabs.len();
+        while i > 0 {
+            i -= 1;
+            if i == keep {
+                continue;
+            }
+            let before = self.tabs.len();
+            self.close_tab(i);
+            if self.tabs.len() >= before {
+                break;
+            }
+        }
+    }
+
+    /// 关闭 `index` 左侧的所有标签页（从近到远），取消则中止。
+    fn close_tabs_left(&mut self, index: usize) {
+        let mut i = index;
+        while i > 0 {
+            i -= 1;
+            let before = self.tabs.len();
+            self.close_tab(i);
+            if self.tabs.len() >= before {
+                break;
+            }
+        }
+    }
+
+    /// 关闭 `index` 右侧的所有标签页（从远到近），取消则中止。
+    fn close_tabs_right(&mut self, index: usize) {
+        let mut i = self.tabs.len();
+        while i > index + 1 {
+            i -= 1;
+            let before = self.tabs.len();
+            self.close_tab(i);
+            if self.tabs.len() >= before {
+                break;
+            }
+        }
+    }
+
+    /// 重命名标签页对应的文件：磁盘重命名并更新标签路径与语言。
+    /// 未保存过的新建文档（无路径）等同另存为。
+    fn rename_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].doc.path.is_none() {
+            let prev = self.active;
+            self.active = index;
+            self.save_active(true);
+            if prev < self.tabs.len() {
+                self.active = prev;
+            }
+            return;
+        }
+        let old = match self.tabs[index].doc.path.clone() {
+            Some(p) => p,
+            None => return,
+        };
+        let old_name = old
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ext = old
+            .extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let picked = feather_win::save_file_dialog_in(
+            self.hwnd,
+            &old_name,
+            &ext,
+            &dialog_filters(),
+            old.parent(),
+        );
+        let Some(new_path) = picked else {
+            return;
+        };
+        if new_path == old {
+            return;
+        }
+        if new_path.exists() {
+            self.modal_prompt_open = true;
+            unsafe {
+                let msg = wide(&format!(
+                    "目标文件已存在，无法重命名: {}",
+                    new_path.display()
+                ));
+                let _ = MessageBoxW(self.hwnd, PCWSTR(msg.as_ptr()), w!("Feather"), MB_OK);
+            }
+            self.modal_prompt_open = false;
+            return;
+        }
+        if let Err(err) = std::fs::rename(&old, &new_path) {
+            self.toast(format!("重命名失败: {err}"));
+            return;
+        }
+        {
+            let tab = &mut self.tabs[index];
+            tab.doc.path = Some(new_path.clone());
+            // 重命名不改变内容，mtime/size 不变；外部修改检测按新路径继续跟踪。
+            let spec = self.langs.resolve_path(&new_path);
+            tab.doc.language = spec.id.clone();
+            tab.syntax.set_spec(spec);
+        }
+        self.toast(format!("已重命名: {}", new_path.display()));
+        self.update_title();
+        self.save_session();
+        self.mark_snapshot_dirty();
         self.invalidate();
     }
 
@@ -7173,6 +7288,12 @@ impl App {
         const CMD_TAB_COPY_NAME: u16 = 0xE200;
         const CMD_TAB_COPY_DIR: u16 = 0xE201;
         const CMD_TAB_COPY_FULL: u16 = 0xE202;
+        const CMD_TAB_CLOSE: u16 = 0xE203;
+        const CMD_TAB_CLOSE_OTHERS: u16 = 0xE204;
+        const CMD_TAB_CLOSE_LEFT: u16 = 0xE205;
+        const CMD_TAB_CLOSE_RIGHT: u16 = 0xE206;
+        const CMD_TAB_RENAME: u16 = 0xE207;
+        const CMD_TAB_SAVE_AS: u16 = 0xE208;
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
@@ -7187,29 +7308,26 @@ impl App {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let name_label = wide("复制文件名(&N)");
-            let _ = AppendMenuW(menu, MF_STRING, CMD_TAB_COPY_NAME as usize, PCWSTR(name_label.as_ptr()));
-            let dir_label = wide("复制路径(&P)");
-            let dir_flags = MF_STRING
-                | if dir.is_some() {
-                    MF_ENABLED
-                } else {
-                    MF_GRAYED
-                };
-            let _ = AppendMenuW(menu, dir_flags, CMD_TAB_COPY_DIR as usize, PCWSTR(dir_label.as_ptr()));
-            let full_label = wide("复制完整路径(&F)");
-            let full_flags = MF_STRING
-                | if full.is_some() {
-                    MF_ENABLED
-                } else {
-                    MF_GRAYED
-                };
-            let _ = AppendMenuW(
-                menu,
-                full_flags,
-                CMD_TAB_COPY_FULL as usize,
-                PCWSTR(full_label.as_ptr()),
+            let append = |label: &str, id: u16, enabled: bool| {
+                let text = wide(label);
+                let flags = MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED };
+                let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(text.as_ptr()));
+            };
+            append("关闭标签(&C)", CMD_TAB_CLOSE, true);
+            append("关闭其他标签(&O)", CMD_TAB_CLOSE_OTHERS, self.tabs.len() > 1);
+            append("关闭左侧标签(&L)", CMD_TAB_CLOSE_LEFT, index > 0);
+            append(
+                "关闭右侧标签(&R)",
+                CMD_TAB_CLOSE_RIGHT,
+                index + 1 < self.tabs.len(),
             );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append("重命名(&M)", CMD_TAB_RENAME, true);
+            append("另存为(&A)...", CMD_TAB_SAVE_AS, true);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append("复制文件名(&N)", CMD_TAB_COPY_NAME, true);
+            append("复制路径(&P)", CMD_TAB_COPY_DIR, dir.is_some());
+            append("复制完整路径(&F)", CMD_TAB_COPY_FULL, full.is_some());
             let mut pt = POINT {
                 x: x as i32,
                 y: y as i32,
@@ -7238,6 +7356,12 @@ impl App {
                         feather_win::clipboard_set_text(&full);
                     }
                 }
+                CMD_TAB_CLOSE => self.close_tab(index),
+                CMD_TAB_CLOSE_OTHERS => self.close_tabs_except(index),
+                CMD_TAB_CLOSE_LEFT => self.close_tabs_left(index),
+                CMD_TAB_CLOSE_RIGHT => self.close_tabs_right(index),
+                CMD_TAB_RENAME => self.rename_tab(index),
+                CMD_TAB_SAVE_AS => self.save_tab(index, true, false),
                 _ => {}
             }
         }
