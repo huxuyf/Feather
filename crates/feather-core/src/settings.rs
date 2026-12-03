@@ -14,6 +14,8 @@ pub struct Settings {
     pub format: FormatSettings,
     pub preview: PreviewSettings,
     pub plugins: PluginSettings,
+    /// 查找栏记忆：开关状态与搜索历史（退出时写入，下次启动恢复）。
+    pub find: FindSettings,
     /// 主窗口位置/大小/最大化记忆。
     pub window: WindowSettings,
     /// 快捷键覆盖：键为命令标识（如 `file.save`、`plugin:<id>:<cmd>`），值为 `Ctrl+Shift+P` 形式。
@@ -134,6 +136,28 @@ pub struct PluginSettings {
     pub command_timeout_ms: u64,
 }
 
+/// 查找栏记忆。开关状态与历史在退出时写入，启动时恢复（Notepad++ 行为）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FindSettings {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub use_regex: bool,
+    /// 搜索历史，最近使用在前，最多保留 20 条。
+    pub history: Vec<String>,
+}
+
+impl Default for FindSettings {
+    fn default() -> Self {
+        Self {
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+            history: Vec::new(),
+        }
+    }
+}
+
 /// 主窗口位置记忆。`width`/`height` 为 0 表示尚无记录（首次关闭后写入）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -176,6 +200,7 @@ impl Default for Settings {
             keybindings: std::collections::BTreeMap::new(),
             languages: BTreeMap::new(),
             associations: BTreeMap::new(),
+            find: FindSettings::default(),
             window: WindowSettings::default(),
         }
     }

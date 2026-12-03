@@ -130,6 +130,12 @@ pub struct FindState {
     /// 匹配列表对应的缓冲代际：切换标签/撤销/自动重载后偏移会过期，
     /// 替换前据此判断是否需要先刷新。
     pub matches_generation: u64,
+    /// 搜索历史（最近在前，退出时写入 settings.find.history）。
+    pub history: Vec<String>,
+    /// 上下键浏览历史时的位置；None 表示不在浏览（query 为当前草稿）。
+    pub history_nav: Option<usize>,
+    /// 浏览历史前的查询词草稿，按 Down 回到最底时恢复。
+    pub draft: String,
 }
 
 impl Default for FindState {
@@ -145,6 +151,9 @@ impl Default for FindState {
             focus_replace: false,
             error: None,
             matches_generation: 0,
+            history: Vec::new(),
+            history_nav: None,
+            draft: String::new(),
         }
     }
 }

@@ -1025,6 +1025,13 @@ impl App {
         app.recent_path = app.config_dir.join("recent.json");
         app.crash_dir = app.config_dir.join("crash");
         app.mru_path = app.config_dir.join("recent_commands.json");
+        // 查找栏记忆：恢复上次退出时的开关状态与搜索历史。
+        app.find.options = SearchOptions {
+            case_sensitive: app.settings.find.case_sensitive,
+            whole_word: app.settings.find.whole_word,
+            use_regex: app.settings.find.use_regex,
+        };
+        app.find.history = app.settings.find.history.clone();
         let _ = std::fs::create_dir_all(&app.crash_dir);
         app.load_recent();
         app.load_mru();
@@ -1739,6 +1746,11 @@ impl App {
         self.closing = true;
         self.save_snapshot();
         self.remember_window_placement();
+        // 记住查找开关与搜索历史（下次启动恢复）。
+        self.settings.find.case_sensitive = self.find.options.case_sensitive;
+        self.settings.find.whole_word = self.find.options.whole_word;
+        self.settings.find.use_regex = self.find.options.use_regex;
+        self.settings.find.history = self.find.history.clone();
         // 设置文件解析失败时绝不回写，避免把用户可修复的配置覆盖成默认值。
         if self.settings_broken.is_none() {
             let _ = self.settings.save(&self.settings_path);
@@ -3596,6 +3608,80 @@ impl App {
         } else {
             self.toast("未找到匹配");
         }
+    }
+
+    /// 查询词变化（输入/退格/历史切换）后：刷新匹配并跳到距光标最近的匹配。
+    fn find_query_edited(&mut self) {
+        self.find.history_nav = None;
+        self.refresh_find_matches();
+        self.find_jump_to_nearest();
+    }
+
+    /// 增量搜索：输入时立即跳到光标之后的第一个匹配（无则回绕到第一个）。
+    fn find_jump_to_nearest(&mut self) {
+        if self.find.matches.is_empty() {
+            return;
+        }
+        let from = self.tab().map(|t| t.sel.start()).unwrap_or(0);
+        // matches 按位置升序；取第一个起点 >= 光标的匹配，否则回绕到第一个。
+        let idx = self.find.matches.partition_point(|m| m.0 < from);
+        let idx = if idx < self.find.matches.len() {
+            idx
+        } else {
+            0
+        };
+        let (start, end) = self.find.matches[idx];
+        if let Some(tab) = self.tab_mut() {
+            tab.sel = Selection::with_anchor(start, end);
+        }
+        self.find.current = idx;
+        self.scroll_to_caret();
+    }
+
+    /// 回车提交查询词进历史（去重、最近在前、上限 20 条）。
+    fn find_commit_history(&mut self) {
+        let query = self.find.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        self.find.history.retain(|h| h != &query);
+        self.find.history.insert(0, query);
+        self.find.history.truncate(20);
+        self.find.history_nav = None;
+    }
+
+    /// 查找栏 Up：调出上一条（更近的）搜索历史；首次按下记住当前草稿。
+    fn find_history_up(&mut self) {
+        if self.find.history.is_empty() {
+            return;
+        }
+        if self.find.history_nav.is_none() {
+            self.find.draft = self.find.query.clone();
+            self.find.history_nav = Some(0);
+        } else {
+            let nav = self.find.history_nav.unwrap();
+            self.find.history_nav = Some((nav + 1).min(self.find.history.len() - 1));
+        }
+        let query = self.find.history[self.find.history_nav.unwrap()].clone();
+        self.find.query = query;
+        self.find_query_edited();
+        self.invalidate();
+    }
+
+    /// 查找栏 Down：回到更近的草稿方向；抵达底部时恢复按下 Up 前的查询词。
+    fn find_history_down(&mut self) {
+        let Some(nav) = self.find.history_nav else {
+            return;
+        };
+        if nav == 0 {
+            self.find.history_nav = None;
+            self.find.query = self.find.draft.clone();
+        } else {
+            self.find.history_nav = Some(nav - 1);
+            self.find.query = self.find.history[nav - 1].clone();
+        }
+        self.find_query_edited();
+        self.invalidate();
     }
 
     pub fn replace_current(&mut self) {
@@ -7143,7 +7229,7 @@ impl App {
                     self.find.replacement.push(ch);
                 } else {
                     self.find.query.push(ch);
-                    self.refresh_find_matches();
+                    self.find_query_edited();
                 }
                 self.invalidate();
             }
@@ -7223,9 +7309,12 @@ impl App {
                     if self.find.replace_mode && self.find.focus_replace {
                         self.replace_current();
                     } else {
+                        self.find_commit_history();
                         self.find_next(shift);
                     }
                 }
+                0x26 => self.find_history_up(), // Up：调出上一条搜索历史
+                0x28 => self.find_history_down(), // Down：回到下一条/当前草稿
                 0x09 => {
                     self.suppress_char = true;
                     if self.find.replace_mode {
@@ -7243,7 +7332,7 @@ impl App {
                         self.find.replacement.pop();
                     } else {
                         self.find.query.pop();
-                        self.refresh_find_matches();
+                        self.find_query_edited();
                     }
                     self.invalidate();
                 }
