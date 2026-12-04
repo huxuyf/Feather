@@ -1160,19 +1160,13 @@ impl App {
             None
         };
 
-        let (path_text, language, encoding, eol, line, col, sel_chars, dirty) =
+        let (path_text, language, encoding, eol, line, col, dirty) =
             if let Some(tab) = self.tabs.get(self.active) {
                 let line = tab.doc.buffer.line_of_byte(tab.sel.head);
                 let col = tab
                     .doc
                     .buffer
                     .utf16_col(line, tab.sel.head.saturating_sub(tab.doc.buffer.line_start(line)));
-                let sel = tab.sel.range();
-                let sel_chars = if sel.0 != sel.1 {
-                    feather_core::char_count(&tab.doc.buffer.byte_slice(sel.0, sel.1))
-                } else {
-                    0
-                };
                 (
                     tab.doc
                         .path
@@ -1184,11 +1178,10 @@ impl App {
                     tab.doc.eol.label().to_string(),
                     line + 1,
                     col + 1,
-                    sel_chars,
                     tab.doc.is_dirty(),
                 )
             } else {
-                (String::new(), String::new(), String::new(), String::new(), 0, 0, 0, false)
+                (String::new(), String::new(), String::new(), String::new(), 0, 0, false)
             };
 
         let left = format!("{}{}", path_text, if dirty { " ●" } else { "" });
@@ -1204,29 +1197,22 @@ impl App {
             &[],
             w * 0.34,
         );
-        // 中部仅显示临时提示消息（约 5 秒后消失），不再展示插件状态与插件数量。
-        if let Some((msg, when)) = &self.status {
-            if when.elapsed().as_secs() < 5 {
-                let msg = msg.clone();
-                let msg = self.elide_text(&msg, font, "Segoe UI", w * 0.34);
-                let _ = self.renderer.draw_text(
-                    &msg,
-                    w * 0.35,
-                    ty,
-                    font,
-                    Some("Segoe UI"),
-                    false,
-                    status_fg,
-                    &[],
-                    w * 0.34,
-                );
-            }
+        // 中部显示最近一条提示，一直保留到被新提示覆盖；不展示插件状态与插件数量。
+        if let Some(text) = &self.status {
+            let msg = text.clone();
+            let msg = self.elide_text(&msg, font, "Segoe UI", w * 0.34);
+            let _ = self.renderer.draw_text(
+                &msg,
+                w * 0.35,
+                ty,
+                font,
+                Some("Segoe UI"),
+                false,
+                status_fg,
+                &[],
+                w * 0.34,
+            );
         }
-        let sel_text = if sel_chars > 0 {
-            format!(" (已选 {sel_chars})")
-        } else {
-            String::new()
-        };
         let lang_name = {
             let spec = self.langs.resolve_id(&language);
             if spec.name.is_empty() {
@@ -1235,12 +1221,12 @@ impl App {
                 spec.name.clone()
             }
         };
+        // 词数与选区统计不在内核显示，由插件 word-count 写入状态栏中部提示。
         let counts = stats
             .map(|stats| {
                 format!(
-                    "字符 {}  词 {}  行 {}  {}%    ",
+                    "字符 {}  行 {}  {}%    ",
                     stats.chars,
-                    stats.words,
                     stats.lines,
                     (self.settings.editor.zoom * 100.0).round() as i32
                 )
@@ -1252,14 +1238,8 @@ impl App {
                 )
             });
         let right = format!(
-            "Ln {}, Col {}{}    {}{}    {}    {}",
-            line,
-            col,
-            sel_text,
-            counts,
-            encoding,
-            eol,
-            lang_name
+            "Ln {}, Col {}    {}    {}    {}    {}",
+            line, col, counts, encoding, eol, lang_name
         );
         let rw = self
             .renderer

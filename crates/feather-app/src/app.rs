@@ -568,7 +568,8 @@ pub struct App {
     pub langs: Arc<LanguageRegistry>,
     /// 文件关联项（内置格式 + 语言配置扩展），启动时构建。
     pub assoc_formats: Vec<AssocFormat>,
-    pub status: Option<(String, Instant)>,
+    /// 状态栏中部当前显示的提示；一直保留到被新提示覆盖。
+    pub status: Option<String>,
     pub caret_on: bool,
     pub caret_timer: Instant,
     pub config_dir: PathBuf,
@@ -638,6 +639,8 @@ pub struct App {
     pub pending_ui_prompt: String,
     pub pending_change: bool,
     pub pending_cursor: bool,
+    /// 上次派发 `cursorMove` 时的（标签总数、活动下标、选区锚点、光标）。
+    pub last_cursor_key: Option<(usize, usize, usize, usize)>,
     pub last_change_event: Instant,
     /// `--settings` 启动参数：首帧后自动打开设置窗口。
     pub open_settings_on_start: bool,
@@ -1028,6 +1031,7 @@ impl App {
             pending_ui_prompt: String::new(),
             pending_change: false,
             pending_cursor: false,
+            last_cursor_key: None,
             last_change_event: Instant::now(),
             open_settings_on_start: open_settings,
             open_settings_page: settings_page,
@@ -2374,9 +2378,23 @@ impl App {
             self.last_change_event = now;
             self.post_doc_event("change", serde_json::json!({}));
         }
+        // 键盘导航经 after_navigation 置位 pending_cursor；鼠标选择、菜单命令等
+        // 不走该路径，这里按（标签总数、活动下标、锚点、光标）比较补齐，
+        // 打开/关闭/切换标签页时也会通知一次。
+        let cursor_key = self
+            .tabs
+            .get(self.active)
+            .map(|t| (self.tabs.len(), self.active, t.sel.anchor, t.sel.head));
+        if cursor_move_due(self.last_cursor_key, cursor_key) {
+            self.last_cursor_key = cursor_key;
+            self.pending_cursor = true;
+        }
         if self.pending_cursor {
             self.pending_cursor = false;
-            self.post_doc_event("cursorMove", serde_json::json!({}));
+            // 与 change 一致：超大文档不派发（每次事件都要克隆全文做快照）。
+            if !big_doc {
+                self.post_doc_event("cursorMove", serde_json::json!({}));
+            }
         }
     }
 
@@ -6948,7 +6966,7 @@ impl App {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
-        self.status = Some((msg.into(), Instant::now()));
+        self.status = Some(msg.into());
         self.invalidate();
     }
 
@@ -9115,6 +9133,15 @@ pub fn next_word_boundary(buf: &feather_core::Buffer, offset: usize) -> usize {
     len
 }
 
+/// `cursorMove` 是否需要派发：有活动文档，且（标签总数、活动下标、锚点、光标）
+/// 较上次派发有变化。
+fn cursor_move_due(
+    last: Option<(usize, usize, usize, usize)>,
+    now: Option<(usize, usize, usize, usize)>,
+) -> bool {
+    now.is_some() && last != now
+}
+
 fn level_prefix(level: &Option<String>) -> &'static str {
     match level.as_deref() {
         Some("warn") => "⚠ ",
@@ -9357,6 +9384,21 @@ mod tests {
         assert!(version_lt("1.2.9", "1.2.10"));
         assert!(version_lt("0.9", "1.0"));
         assert!(!version_lt("1.0", "1.0"));
+    }
+
+    #[test]
+    fn cursor_move_fires_on_selection_or_tab_change() {
+        // 标签数、活动下标、锚点、光标
+        assert!(cursor_move_due(None, Some((1, 0, 0, 0))), "首次必须派发");
+        assert!(!cursor_move_due(Some((1, 0, 0, 0)), Some((1, 0, 0, 0))), "无变化不派发");
+        assert!(cursor_move_due(Some((1, 0, 0, 0)), Some((1, 0, 0, 5))), "光标移动");
+        assert!(cursor_move_due(Some((1, 0, 0, 0)), Some((1, 0, 3, 9))), "选区变化");
+        assert!(cursor_move_due(Some((1, 0, 0, 0)), Some((2, 0, 0, 0))), "新开标签页");
+        assert!(
+            cursor_move_due(Some((2, 0, 0, 0)), Some((2, 1, 0, 0))),
+            "切到选区相同的另一标签页"
+        );
+        assert!(!cursor_move_due(Some((1, 0, 0, 0)), None), "没有文档不派发");
     }
 
     #[test]

@@ -9,7 +9,7 @@ Feather（羽毛）是面向 Windows 10/11 的轻量文本编辑器：**Rust 单
 - 插件：`rquickjs`（QuickJS），每插件独立 Runtime + Context，能力授权、超时中断、32MB 内存上限
 - 预览：独立预览窗口（原生 Direct2D 渲染 Markdown），支持行内代码 / 粗体 / 斜体 / 删除线 / 链接 / 本地图片，表格按网格渲染、代码块语法着色、任务框可点击回写源码，可导出 HTML 与 PNG
 - Markdown 增强：选中文字弹出格式工具条（粗体/斜体/删除线/行内代码/标题/列表/任务），标题折叠与大纲面板，粘贴图片自动保存到 `assets/`，复制为 Word 兼容富文本
-- 写作体验：状态栏实时字数/词数/行数，专注模式（淡化非当前段落）与打字机模式（光标行居中）
+- 写作体验：状态栏实时字符/行数，词数与选区统计由示例插件「字数统计」常驻显示在状态栏中部；专注模式（淡化非当前段落）与打字机模式（光标行居中）
 - 主题：`themes/*.json`，UI 与语法颜色分节；内置 亮色 / 暗色 / 日光 / 高对比，可跟随系统深浅色自动切换
 - 文件关联：在设置中按格式启用「默认由 Feather 打开」，并为每种格式选择 `.ico`（`assoc_icons`，与 CudaText 同款命名）
 - 命令面板：`>` 命令、`@` 文件内符号、`:` 行号，默认模式混合命令与最近文件，带最近使用排序
@@ -191,7 +191,7 @@ commands.register("sort-lines", function () {
 });
 ```
 
-示例插件：`plugins/`（排序、复制行、清理行尾、插入日期、字数统计、Markdown 表格对齐、TODO 下划线），可随时删除或替换。
+示例插件：`plugins/`（排序、复制行、清理行尾、插入日期、字数统计——词数/选区统计常驻状态栏中部、Markdown 表格对齐、TODO 下划线），可随时删除或替换。
 
 完整 API、事件、`ui.input/ui.pick/ui.panel`、状态栏文本（`status.set`）与权限模型见 [docs/plugin-api.md](docs/plugin-api.md)。插件 `storage` 自动持久化到 `plugin-data/<id>.json`；「设置 → 插件」支持 zip 安装，`tools/verify_plugins.py` 可校验清单。
 
@@ -213,7 +213,8 @@ commands.register("sort-lines", function () {
 - `plugins/` 目录变化会自动热重载（按插件增量重建，其他插件状态不受影响）
 - 自动闭合括号/引号需在对应 `languages/<id>.json` 显式写 `"auto_close": true`（仅 `kind: "code"`）；引号不做字符串上下文判断，`plain`/`markdown`/`ini`/`log` 等不适用
 - 外部格式化（black / rustfmt / biome / prettier / clang-format / gofmt / google-java-format / CSharpier / shfmt / SQLFluff / PSScriptAnalyzer）需要工具位于 PATH 或 `format.tool_paths`
-- 插件 `onChange` 等事件已注册但暂未触发；`ui.panel/input/pick` 为简化实现
+- 状态栏中部的提示（含插件 `ui.notify` 文本）一直保留到被新提示覆盖；词数/选区统计依赖示例插件「字数统计」，停用或删除该插件后不再显示
+- 插件 `status.set` 写入的文本段当前仅存储、暂不在状态栏显示（见 plugin-api.md「已知限制」）；`ui.panel/input/pick` 为简化实现
 - 原生预览仅支持 Markdown（SVG / mermaid 等不提供预览）；表格按网格渲染、代码块按围栏语言着色；仅显示本地图片，远程图片显示为占位文本
 - 粘贴图片需要文档已保存，图片写入同级 `assets/` 目录并插入相对路径
 - >50MB 文件只读，>200MB 拒绝打开；超过 `files.large_file_highlight_limit_mb`（默认 8，MB）关闭语法高亮并提示

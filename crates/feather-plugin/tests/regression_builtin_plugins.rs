@@ -74,6 +74,27 @@ fn replace_of(ops: &[PluginOp]) -> Option<(usize, usize, &str)> {
     })
 }
 
+fn notify_msg(ops: &[PluginOp]) -> Option<String> {
+    ops.iter().find_map(|o| match o {
+        PluginOp::Notify { msg, .. } => Some(msg.clone()),
+        _ => None,
+    })
+}
+
+fn wait_ops(host: &PluginHost, plugin: &str) -> Vec<PluginOp> {
+    for _ in 0..300 {
+        for ev in host.poll() {
+            if let HostEvent::Ops { plugin: p, ops, .. } = ev {
+                if p == plugin {
+                    return ops;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("插件 {plugin} 事件未产生操作");
+}
+
 #[test]
 fn all_loaded_without_error() {
     let mut host = PluginHost::spawn(
@@ -369,14 +390,51 @@ fn insert_date_and_word_count_still_work() {
         "word-count",
         snap("中文 abc\n", vec!["中文 abc", ""], 0, None),
     );
-    let notify = ops
-        .iter()
-        .find_map(|o| match o {
-            PluginOp::Notify { msg, .. } => Some(msg.clone()),
-            _ => None,
-        })
-        .expect("应产生通知");
-    assert!(notify.contains("单词 2"), "{notify}");
+    let notify = notify_msg(&ops).expect("应产生通知");
+    // 词数口径与原内置统计一致：中文一字一词（2）+ 连续英数一词（1）= 3。
+    assert!(notify.contains("单词 3"), "{notify}");
+    host.shutdown();
+}
+
+#[test]
+fn word_count_driven_by_events() {
+    // 词数/选区统计由 word-count 插件写入状态栏中部提示：
+    // 内核已不再显示词数与「已选 N」，插件靠 change/cursorMove 事件刷新。
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+
+    // 无选区：显示全文词数（中文 2 词 + 英数 1 词）。
+    host.post_event(
+        "cursorMove",
+        serde_json::json!({}),
+        snap("中文 abc\n", vec!["中文 abc", ""], 9, None),
+    );
+    let msg = notify_msg(&wait_ops(&host, "word-count")).expect("应产生通知");
+    assert!(msg.contains("词 3"), "{msg}");
+
+    // 有选区：显示选区字符数与词数（全选 "中文 abc" = 6 码点 / 3 词）。
+    host.post_event(
+        "cursorMove",
+        serde_json::json!({}),
+        snap("中文 abc", vec!["中文 abc"], 10, Some((0, 10))),
+    );
+    let msg = notify_msg(&wait_ops(&host, "word-count")).expect("应产生通知");
+    assert!(msg.contains("已选 6"), "{msg}");
+    assert!(msg.contains("3 词"), "{msg}");
+
+    // change 事件同样刷新（重新统计全文）。
+    host.post_event(
+        "change",
+        serde_json::json!({}),
+        snap("中文 abcdef\n", vec!["中文 abcdef", ""], 13, None),
+    );
+    let msg = notify_msg(&wait_ops(&host, "word-count")).expect("应产生通知");
+    assert!(msg.contains("词 3"), "{msg}");
     host.shutdown();
 }
 

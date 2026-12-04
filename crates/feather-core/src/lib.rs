@@ -25,5 +25,5 @@ pub use mdformat::{FormatEdit, FormatKind};
 pub use search::{search_all, SearchOptions};
 pub use selection::Selection;
 pub use settings::{canonical_combo, Association, EffectiveEditor, LanguageOverride, Settings};
-pub use stats::{char_count, text_stats, TextStats};
+pub use stats::{text_stats, TextStats};
 pub use undo::{EditOp, Transaction, UndoStack};
