@@ -4,9 +4,11 @@
 //! 契约是 UTF-8 字节（docs/plugin-api.md），但 prelude 的 pos/lineOf 曾按
 //! JS `.length`（UTF-16 码元）累加，插件里也普遍用 `getText().slice` 解释
 //! 字节偏移——纯 ASCII 文档两者相等、全部正常，含中文文档则算错范围：
-//! sort-lines/trim-trailing-space/md-table-align 可损坏文档，
-//! duplicate-line/smart-home/increment-number 功能失效，todo-highlight 错位。
+//! sort-lines/md-table-align 可损坏文档，
+//! duplicate-line/increment-number 功能失效，todo-highlight 错位。
 //! 本文件用仓库 `plugins/` 下的真实插件 + 含中文快照锁定修复后行为。
+//! （smart-home / trim-trailing-space 已并入内核原生实现，不再有对应插件，
+//! 其行为由 feather-app 的单元测试锁定。）
 
 use feather_plugin::{HostEvent, PluginHost, PluginOp, PluginSnapshot, SelectionInfo};
 
@@ -118,10 +120,8 @@ fn all_loaded_without_error() {
         "insert-date",
         "md-table-align",
         "sel-tools",
-        "smart-home",
         "sort-lines",
         "todo-highlight",
-        "trim-trailing-space",
         "word-count",
     ] {
         let info = infos
@@ -211,26 +211,6 @@ fn sort_lines_cjk_and_trailing_eol() {
 }
 
 #[test]
-fn trim_trailing_space_cjk() {
-    let mut host = PluginHost::spawn(
-        vec![plugins_dir()],
-        std::env::temp_dir().join("feather-builtin-plugin-data"),
-        64,
-        5000,
-    );
-    wait_loaded(&host);
-    // 全文 11 字节（JS 长度只有 7）：替换范围必须是 0..11。
-    let ops = run_cmd(
-        &host,
-        "trim-trailing-space",
-        "trim-trailing-space",
-        snap("中文\nx  \n", vec!["中文", "x  ", ""], 0, None),
-    );
-    assert_eq!(replace_of(&ops), Some((0, 11, "中文\nx\n")), "{ops:?}");
-    host.shutdown();
-}
-
-#[test]
 fn duplicate_line_cjk_and_midline() {
     let mut host = PluginHost::spawn(
         vec![plugins_dir()],
@@ -255,29 +235,6 @@ fn duplicate_line_cjk_and_midline() {
         snap("ABCD\n", vec!["ABCD", ""], 2, None),
     );
     assert_eq!(replace_of(&ops), Some((4, 4, "\nABCD")), "{ops:?}");
-    host.shutdown();
-}
-
-#[test]
-fn smart_home_cjk() {
-    let mut host = PluginHost::spawn(
-        vec![plugins_dir()],
-        std::env::temp_dir().join("feather-builtin-plugin-data"),
-        64,
-        5000,
-    );
-    wait_loaded(&host);
-    // 光标在第 2 行 'o'（字节 10），Home 应跳到 'c'（字节 9）。
-    let ops = run_cmd(
-        &host,
-        "smart-home",
-        "smart-home",
-        snap("中文\n  code\n", vec!["中文", "  code", ""], 10, None),
-    );
-    assert!(
-        ops.iter().any(|o| matches!(o, PluginOp::SetSelection { a: 9, b: 9 })),
-        "{ops:?}"
-    );
     host.shutdown();
 }
 

@@ -67,7 +67,7 @@ commands.register("sort-lines", function () {
 });
 ```
 
-内置示例插件：字数统计（常驻状态栏）、选中行排序、清理行尾、插入日期、Markdown 表格对齐、TODO 下划线等，可直接删除或改造。完整 API 见 [docs/plugin-api.md](docs/plugin-api.md)。
+内置示例插件：字数统计（常驻状态栏）、选中行排序、插入日期、Markdown 表格对齐、TODO 下划线等，可直接删除或改造。完整 API 见 [docs/plugin-api.md](docs/plugin-api.md)。
 
 ## 便捷细节
 

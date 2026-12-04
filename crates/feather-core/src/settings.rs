@@ -100,6 +100,10 @@ pub struct EditorSettings {
     pub zoom: f32,
     /// 窗口失活时是否降低不透明度。
     pub dim_inactive: bool,
+    /// 智能 Home：Home 在「行首第 0 列」与「首个非空白字符」间往返（默认关闭，保持内置行为）。
+    pub smart_home: bool,
+    /// 保存时自动去除每行行尾空白（默认关闭）。
+    pub trim_trailing_ws_on_save: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -242,6 +246,8 @@ impl Default for EditorSettings {
             ctrl_tab_mru: true,
             zoom: 1.0,
             dim_inactive: false,
+            smart_home: false,
+            trim_trailing_ws_on_save: false,
         }
     }
 }

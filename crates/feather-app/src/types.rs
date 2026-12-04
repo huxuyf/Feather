@@ -275,6 +275,8 @@ pub enum SettingId {
     CloseTabDouble,
     RestoreSession,
     FormatOnSave,
+    TrimTrailingWsOnSave,
+    SmartHome,
     AutoSave,
     AutoSaveDelay,
     AutoReload,

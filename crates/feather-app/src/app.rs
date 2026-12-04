@@ -1305,6 +1305,22 @@ impl App {
             }
         }
 
+        // 保存时去除行尾空白（在格式化之后执行，保证最终输出干净）
+        if self.settings.editor.trim_trailing_ws_on_save {
+            let text = self.tabs[idx].doc.text();
+            let cleaned = trim_trailing_whitespace(&text);
+            if cleaned != text {
+                let sel = self.tabs[idx].sel;
+                // 与保存时格式化一致：保持光标行列，不跳到文件头。
+                let (caret_line, caret_col) = self.tabs[idx].doc.buffer.line_col(sel.head);
+                let len = self.tabs[idx].doc.buffer.len();
+                self.tabs[idx].doc.edit(sel, (0, len), &cleaned);
+                let head = self.tabs[idx].doc.buffer.byte_of_line_col(caret_line, caret_col);
+                self.tabs[idx].sel = Selection::new(head);
+                Self::reparse_tab(&mut self.tabs[idx]);
+            }
+        }
+
         let mut path = self.tabs[idx].doc.path.clone();
         if path.is_none() || save_as {
             let default_name = self.tabs[idx].doc.display_name();
@@ -3602,7 +3618,17 @@ impl App {
     pub fn move_line_start(&mut self, extend: bool) {
         let Some(tab) = self.tab() else { return };
         let line = tab.doc.buffer.line_of_byte(tab.sel.head);
-        self.move_caret(tab.doc.buffer.line_start(line), extend);
+        let line_start = tab.doc.buffer.line_start(line);
+        let target = if self.settings.editor.smart_home {
+            let content = tab
+                .doc
+                .buffer
+                .byte_slice(line_start, tab.doc.buffer.line_content_end(line));
+            smart_home_target(line_start, &content, tab.sel.head)
+        } else {
+            line_start
+        };
+        self.move_caret(target, extend);
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
@@ -5133,6 +5159,12 @@ impl App {
                             SettingId::UseSpaces,
                             s.editor.use_spaces,
                         ),
+                        Self::settings_toggle_row(
+                            "智能 Home",
+                            Some("Home 在行首与首个非空白字符间往返"),
+                            SettingId::SmartHome,
+                            s.editor.smart_home,
+                        ),
                     ],
                 });
                 groups.push(SettingsGroup {
@@ -5188,6 +5220,12 @@ impl App {
                             Some("保存后调用已配置的格式化工具"),
                             SettingId::FormatOnSave,
                             s.format.on_save,
+                        ),
+                        Self::settings_toggle_row(
+                            "保存时去除行尾空白",
+                            Some("保存前清理每行末尾多余的空格与制表符"),
+                            SettingId::TrimTrailingWsOnSave,
+                            s.editor.trim_trailing_ws_on_save,
                         ),
                         Self::settings_toggle_row(
                             "外部修改时自动重载未改动文档",
@@ -5664,6 +5702,15 @@ impl App {
             }
             SettingId::FormatOnSave => {
                 self.settings.format.on_save = !self.settings.format.on_save;
+                self.persist_settings();
+            }
+            SettingId::TrimTrailingWsOnSave => {
+                self.settings.editor.trim_trailing_ws_on_save =
+                    !self.settings.editor.trim_trailing_ws_on_save;
+                self.persist_settings();
+            }
+            SettingId::SmartHome => {
+                self.settings.editor.smart_home = !self.settings.editor.smart_home;
                 self.persist_settings();
             }
             SettingId::AutoSave => {
@@ -9139,6 +9186,35 @@ fn normalize_newlines(text: &str, eol: &str) -> String {
     out
 }
 
+/// 智能 Home：在「行首第 0 列」与「首个非空白字符」间往返。
+/// `content` 为去掉行尾换行符的行内容。空行/纯空白行恒回行首。
+fn smart_home_target(line_start: usize, content: &str, cursor: usize) -> usize {
+    let indent_end = line_start
+        + content
+            .char_indices()
+            .find(|(_, c)| *c != ' ' && *c != '\t')
+            .map(|(i, _)| i)
+            .unwrap_or(content.len());
+    if content.trim().is_empty() || cursor == indent_end {
+        // 已在首个非空白处，或该行没有非空白字符（空行/纯空白行）：去行首。
+        line_start
+    } else {
+        indent_end
+    }
+}
+
+/// 去除每行行尾空白（空格与制表符），换行符（含 `\r\n` 的 `\r`）原样保留。
+pub fn trim_trailing_whitespace(text: &str) -> String {
+    text.split_inclusive(['\n'])
+        .map(|line| {
+            // 摘掉行尾的换行符（\n 以及其前的 \r），只对行内容去尾空白。
+            let content = line.trim_end_matches(['\n', '\r']);
+            let eol = &line[content.len()..];
+            format!("{}{}", content.trim_end_matches([' ', '\t']), eol)
+        })
+        .collect()
+}
+
 fn normalize_eol(text: &str, eol: &str) -> String {
     let unified = text.replace("\r\n", "\n").replace('\r', "\n");
     if eol == "\n" {
@@ -9472,6 +9548,36 @@ fn version_lt(current: &str, latest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_home_target_roundtrip() {
+        // "中文\n  code\n"：第 2 行起始字节 7，"  code" 首个非空白在字节 9。
+        // 光标在 'o'（字节 10）→ 跳到首个非空白（9）；已在 9 → 回行首（7）。
+        assert_eq!(smart_home_target(7, "  code", 10), 9);
+        assert_eq!(smart_home_target(7, "  code", 9), 7);
+        // 已在第 0 列 → 跳到首个非空白（往返语义）。
+        assert_eq!(smart_home_target(7, "  code", 7), 9);
+        // 无缩进行：恒回行首。
+        assert_eq!(smart_home_target(0, "abc", 0), 0);
+        assert_eq!(smart_home_target(0, "abc", 1), 0);
+        // 空行/纯空白行：恒回行首（PRD AC-B1.3）。
+        assert_eq!(smart_home_target(4, "   ", 6), 4);
+        assert_eq!(smart_home_target(0, "", 0), 0);
+        // 制表符缩进：首个非空白跳过 Tab（按字节，中文行安全）。
+        assert_eq!(smart_home_target(7, "\t中文", 9), 8);
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_preserves_eol() {
+        // 行尾空白去除；换行符（含 CRLF 的 \r）原样保留（PRD：不改变换行风格）。
+        assert_eq!(trim_trailing_whitespace("x  \ny\t\r\nz   "), "x\ny\r\nz");
+        // 中文行不受影响（按字符处理而非字节）。
+        assert_eq!(trim_trailing_whitespace("中文  \nab"), "中文\nab");
+        // 无行尾空白时原文不变。
+        assert_eq!(trim_trailing_whitespace("abc\ndef"), "abc\ndef");
+        // 空白行清空；末行无换行符也处理。
+        assert_eq!(trim_trailing_whitespace("a\n   \n  "), "a\n\n");
+    }
 
     #[test]
     fn version_ordering() {
