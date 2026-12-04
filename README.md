@@ -105,7 +105,7 @@ commands.register("sort-lines", function () {
 
 ## 获取与运行
 
-- **下载**：GitHub 仓库的 Actions 页面提供每次提交的自动构建产物（artifact 名 `feather-windows-x64`，仅需一个 `feather.exe`）
+- **下载**：前往 [Releases](https://github.com/huxuyf/Feather/releases) 获取便携完整包（含文档与示例插件，解压即用）或单个 `feather.exe`；开发构建见 Actions 页面的 artifact
 - **运行**：`feather.exe` 直接启动并恢复上次会话；`feather.exe 文件路径` 打开指定文件；`feather.exe --settings` 直接打开设置窗口
 
 首次运行会在 exe 同级生成 `settings.jsonc`（支持注释）、`languages\`、`themes\`、`plugins\` 等数据目录——全部可直接编辑、随目录整体迁移。若 exe 所在目录不可写（如 `Program Files`），启动时会明确提示。
