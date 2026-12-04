@@ -3,7 +3,7 @@
 Feather 插件是「油猴式」JavaScript：一个 `.js` 文件（或含 `plugin.json` 的目录）放进插件目录即可加载。脚本运行在与 UI 隔离的 QuickJS 沙箱中，默认没有任何宿主能力；只有清单里 `@grant` 声明的能力才可用。
 
 - 当前宿主 API 版本：`1.2`（脚本内可读 `feather.apiVersion`）
-- 插件用 `@api` 声明最低要求；要求高于宿主的插件不会加载，错误显示在「设置 → 插件 → 加载失败」
+- 插件用 `@api` 声明最低要求；要求高于宿主的插件不会加载，错误显示在「设置 → 插件 → 加载失败」，也可通过菜单「插件 → 查看加载失败…」查看
 - 执行模型：每个插件独占 Runtime + Context，全部 JS 在独立 Host 线程运行；UI 线程在帧边界批量应用插件产生的操作
 - 同步 / 异步：读取类 API 同步返回快照；写入类 API 立即返回 `Promise`，操作排队到本命令结束后由 UI 线程应用
 
@@ -14,6 +14,8 @@ Feather 插件是「油猴式」JavaScript：一个 `.js` 文件（或含 `plugi
 Feather 为绿色便携软件，插件与数据目录均位于 exe 同级，不使用 `%APPDATA%`。
 
 按 `@order` 升序加载，`@order` 相同时按 `@priority`，仍相同则按 `id`。同一插件连续崩溃 3 次会被自动禁用。
+
+插件目录变化（新增 / 修改 / 删除）约 1 秒内自动热重载：按插件增量重建，未变更插件的 Runtime、事件订阅与状态栏文本段保持不变；「设置 → 插件 → 重载全部插件」可手动全量重载。
 
 ## 头部清单
 
@@ -40,7 +42,7 @@ Feather 为绿色便携软件，插件与数据目录均位于 exe 同级，不�
 | `@name` | 否 | 显示名称，缺省为文件名 |
 | `@version` | 否 | 语义化版本，供「检查插件更新」比较 |
 | `@api` | 否 | 最低宿主 API 版本（点分数字），高于宿主则拒绝加载 |
-| `@match` | 否 | 文件匹配模式（`*`、`*.md`、具体文件名），逗号分隔 |
+| `@match` | 否 | 文件匹配模式（`*`、`*.md`、具体文件名），逗号分隔，留空 = 全部；不匹配当前文件名时不接收事件、命令不进命令面板（菜单栏「插件」菜单不受影响）。未保存文档按显示名匹配 |
 | `@when` | 否 | 语言作用域；只有当前文档语言匹配时才出现在命令面板、才接收事件。`*` 或留空表示全部 |
 | `@events` | 否 | 订阅的事件；`事件名:数字` 指定优先级（越大越先收到，缺省 0） |
 | `@grant` | 否 | 能力授权列表，见下表；未声明的能力调用会抛 `PermissionError` |
@@ -81,7 +83,7 @@ commands.register("sort-lines", function () {
 });
 ```
 
-- 命令出现在命令面板，标题形如「插件: <插件名> / <命令 id>」
+- 命令出现在命令面板，标题形如「插件: <插件名> / <命令 id>」；当前文档的 `@when` 语言或 `@match` 文件名不匹配时，该插件的命令不出现在面板（快捷键仍有效）
 - `@keybinding` 只作用于第一条注册的命令；其余命令可在「选项 → 设置 → 快捷键」中绑定，键名为 `plugin:<id>:<command>`
 - `commands.execute(id, ...args)` 直接在当前沙箱内同步调用函数（不会经过 Host 线程）
 - `commands.getAll()` 返回已注册命令 id 数组
@@ -116,14 +118,15 @@ events.on("beforeSave", function (ev) {
 | `beforeSave` | 写入磁盘前 | `path` | 返回 `false` 否决保存 |
 | `afterSave` | 写入磁盘后 | `path` | 忽略 |
 | `change` | 文本变化（按 `plugins.on_change_budget_ms` 节流） | 无 | 忽略 |
-| `cursorMove` | 光标 / 选区变化 | 无 | 忽略 |
+| `cursorMove` | 光标 / 选区变化（键盘导航、鼠标选择、切换或开关标签页） | 无 | 忽略 |
 | `command` | 任意菜单 / 面板命令执行后 | `command`（命令键名） | 忽略 |
 
 补充规则：
 
-- `change` 在文档大于 4MB 时会跳过（宿主侧节流），单次事件快照大于 16MB 时整条事件不发送
+- `change` / `cursorMove` 在文档大于 4MB 时会跳过（每次事件都要克隆全文做快照），单次事件快照大于 16MB 时整条事件不发送
+- `cursorMove` 由宿主定时器合并派发：连续移动 / 拖选在两次派发之间只收到一次事件
 - 多个插件订阅同一事件时，按 `事件名:优先级` 从高到低调用；同优先级按加载顺序
-- `@when` 不匹配当前语言时，插件不会收到事件
+- `@when` 不匹配当前语言、或 `@match` 不匹配当前文件名时，插件不会收到事件
 - 事件处理函数内同样可以排队编辑、装饰、写状态栏、写 storage
 
 ## 能力授权（默认全关）
@@ -200,11 +203,11 @@ decorations.clear(handle);                            // 当前版本为占位�
 
 ### 状态栏中部提示（ui.notify）
 
-`ui.notify(msg, level)` 的文本显示在状态栏中部（左侧文件名与提示之间），并**一直保留到被新的提示覆盖**。适合显示模式、字数、构建状态等常驻信息。内置示例插件 `word-count` 就是以此在状态栏中部常驻显示词数与选区统计。
+`ui.notify(msg, level)` 的文本显示在状态栏中部（左侧文件名与文本段之间），并**一直保留到被新的提示覆盖**（级别前缀：`warn` 显示 `⚠ `，`error` 显示 `✖ `）。提示与文本段共存：插件文本段始终显示在提示之后。
 
 ```javascript
-ui.notify("词 1234", "info");        // 常驻显示，无前缀
-ui.notify("请先选中文本", "warn");    // 带警告前缀 ⚠
+ui.notify("已保存", "info");          // 常驻显示，无前缀
+ui.notify("请先选中文本", "warn");     // 带警告前缀 ⚠
 ```
 
 ### status（状态栏文本段）
@@ -229,25 +232,32 @@ status.clearAll();
 - 多个插件 / 多个段按写入顺序显示，用 ` · ` 分隔
 - 插件被停用或卸载后，其文本段不会自动清理，建议在 `@events start` 或命令中主动 `clearAll()`
 
-示例：状态栏中部常驻显示当前字数，并随 `change` 事件刷新：
+示例：状态栏中部常驻显示词数与选区统计（即内置插件 `word-count` 2.1.0 的实现方式），并随事件刷新：
 
 ```javascript
 // ==FeatherPlugin==
 // @id word-count
 // @name 字数统计
-// @events change:1 open:1
-// @grant editor.read ui.status
+// @events start open change cursorMove
+// @grant editor.read ui.status ui.notify
 // ==/FeatherPlugin==
 
-function refresh() {
-  const n = editor.getText().replace(/\s/g, "").length;
-  status.set("word-count", "字数: " + n);
+function refresh(ev) {
+  const all = editor.getText();
+  if (all.length > 4 * 1024 * 1024) return; // 与宿主事件守卫一致
+  const sel = editor.getSelection();
+  if (sel && !sel.empty) {
+    // 选区偏移是字节，须换算成 JS 下标再切片（见「API」一节）
+    status.set("word-count", "已选 " + selChars(all, sel) + " 字符");
+  } else {
+    status.set("word-count", "词 " + countWords(all));
+  }
 }
 
+events.on("start", refresh);
 events.on("open", refresh);
 events.on("change", refresh);
-
-commands.register("word-count-now", refresh);
+events.on("cursorMove", refresh);
 ```
 
 ### ui.input / ui.pick
@@ -289,7 +299,14 @@ storage.set("hits", hits);
 
 ### console
 
-`console.log/info/warn/error` 输出到状态栏与插件日志（保留最近 200 条）。
+`console.log/info/warn/error` 输出到插件日志（保留最近 200 条）与状态栏提示。查看方式：菜单「插件 → 查看插件日志」。
+
+## 插件日志与排障入口
+
+- 菜单「插件 → 查看插件日志」：全部插件的 `console.*` 输出与宿主记录的运行信息（最近 200 条）
+- 菜单「插件 → 查看加载失败…」：清单错误（缺少 `@id`、`@api` 高于宿主、JSON 损坏等）与失败原因
+- 「设置 → 插件」：启停各插件、安装 zip、检查更新、重载全部
+- 对应命令键 `plugin.log` / `plugin.errors`，可在「设置 → 快捷键」绑定
 
 ## 执行与隔离
 
@@ -344,11 +361,12 @@ commands.register("highlight-todos", function () {
 
 ## 调试建议
 
-1. 先只声明 `@grant editor.read`，用 `console.log` + 状态栏确认快照内容（语言、路径、选区）
+1. 先只声明 `@grant editor.read`，用 `console.log` + 「插件 → 查看插件日志」确认快照内容（语言、路径、选区）
 2. 用 `commands.register` 暴露一个手动命令，在命令面板中反复触发，缩短反馈循环
 3. 写入类操作执行后用 `status.set` 显示计划写入的范围，便于排查偏移
-4. 插件清单错误会显示在「设置 → 插件 → 加载失败」，先修复 `@id` / `@api` / JSON 格式
-5. 发布前运行 `python tools/verify_plugins.py`
+4. 插件清单错误见「插件 → 查看加载失败…」，先修复 `@id` / `@api` / JSON 格式
+5. 修改插件后无需重启：约 1 秒内自动热重载（只重建该插件）
+6. 发布前运行 `python tools/verify_plugins.py`
 
 ## 已知限制
 
@@ -356,3 +374,4 @@ commands.register("highlight-todos", function () {
 - `decorations.clear(handle)` 目前是占位实现；使用 `decorations.clearAll()` 清除全部装饰
 - `ui.panel` 目前是状态栏 + 日志视图，没有独立可停靠面板
 - 写入类 API 的 `Promise` 在操作入队时即完成，不代表 UI 已应用；需要读取结果时请在后续事件 / 命令中重新读取
+- 命令面板按当前文档的 `@when` / `@match` 过滤插件命令；菜单栏「插件」菜单始终列出全部（不随文档变化）
