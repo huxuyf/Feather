@@ -71,6 +71,8 @@ pub struct PluginInfo {
     pub order: i32,
     pub api: Option<String>,
     pub when: Vec<String>,
+    /// `@match` 文件匹配模式（空 = 全部文件）。
+    pub matches: Vec<String>,
     pub menu: MenuPlacement,
     pub error: Option<String>,
 }
@@ -670,6 +672,7 @@ fn info_with_error(manifest: &PluginManifest, err: String) -> PluginInfo {
         order: manifest.order,
         api: manifest.api.clone(),
         when: manifest.when.clone(),
+        matches: manifest.matches.clone(),
         menu: manifest.menu,
         error: Some(err),
     }
@@ -799,6 +802,7 @@ fn load_instance(
         order: manifest.order,
         api: manifest.api.clone(),
         when: manifest.when.clone(),
+        matches: manifest.matches.clone(),
         menu: manifest.menu,
         error: error.clone(),
     };

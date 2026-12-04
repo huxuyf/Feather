@@ -1,16 +1,17 @@
 // ==FeatherPlugin==
 // @id          word-count
 // @name        字数统计
-// @version     2.0.0
+// @version     2.1.0
 // @api         1.2
 // @match       *
-// @grant       editor.read ui.notify
+// @grant       editor.read ui.status ui.notify
 // @events      start open change cursorMove
 // @order       140
 // @menu        main
 // ==/FeatherPlugin==
 
-// 词数与选区统计常驻显示在状态栏中部（ui.notify 提示会保留到被新提示覆盖）。
+// 词数与选区统计常驻显示在状态栏中部（status.set 文本段，独立于 ui.notify
+// 提示，不会被其他提示顶掉）。
 // 词数口径与原内置统计一致：中日韩字符一字一词；英数按连续串计词；
 // 其余非 ASCII 字符按词字符近似处理（个别符号的归类可能与原内置略有出入）。
 // 文本超过 4MB 时跳过统计，与宿主 change/cursorMove 事件的 4MB 守卫一致。
@@ -100,9 +101,9 @@ function showStats(recount, ev) {
   if (sel && !sel.empty) {
     var piece = all.slice(byteIndex(all, sel.start), byteIndex(all, sel.end));
     var s = countText(piece);
-    ui.notify("已选 " + s.chars + " 字符 · " + s.words + " 词", "info");
+    status.set("word-count", "已选 " + s.chars + " 字符 · " + s.words + " 词");
   } else {
-    ui.notify("词 " + cachedWords, "info");
+    status.set("word-count", "词 " + cachedWords);
   }
 }
 
@@ -111,6 +112,7 @@ events.on("open", function (ev) { showStats(true, ev); });
 events.on("change", function (ev) { showStats(true, ev); });
 events.on("cursorMove", function (ev) { showStats(false, ev); });
 
+// 手动命令：一次性查看字符/词/行汇总（走 ui.notify 提示）。
 commands.register("word-count", function () {
   var all = editor.getText();
   if (all.length > MAX_UNITS) {

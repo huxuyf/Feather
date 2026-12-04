@@ -129,6 +129,10 @@ pub const CMD_THEME_FOLLOW_SYSTEM: u16 = 1120;
 pub const CMD_FULLSCREEN: u16 = 1121;
 /// 显示不可见字符（空格点、Tab 箭头、行尾标记）。
 pub const CMD_SHOW_INVISIBLES: u16 = 1122;
+/// 查看插件日志（console 输出缓冲）。
+pub const CMD_PLUGIN_LOG: u16 = 1123;
+/// 查看插件加载失败详情。
+pub const CMD_PLUGIN_ERRORS: u16 = 1124;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -318,6 +322,8 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_PLUGIN_INSTALL, key: "plugin.install", label: "安装插件（zip）…", accel: None },
     CmdDef { id: CMD_PLUGIN_UPDATE, key: "plugin.checkUpdates", label: "检查插件更新", accel: None },
     CmdDef { id: CMD_PLUGIN_UNINSTALL, key: "plugin.uninstall", label: "卸载插件…", accel: None },
+    CmdDef { id: CMD_PLUGIN_LOG, key: "plugin.log", label: "查看插件日志", accel: None },
+    CmdDef { id: CMD_PLUGIN_ERRORS, key: "plugin.errors", label: "查看插件加载失败", accel: None },
     CmdDef { id: CMD_SETTINGS, key: "view.settings", label: "设置…", accel: None },
     CmdDef { id: CMD_PLUGIN_DIR, key: "view.pluginDir", label: "打开插件目录", accel: None },
     CmdDef { id: CMD_ABOUT, key: "help.about", label: "关于", accel: None },
@@ -2328,12 +2334,29 @@ impl App {
     }
 
     fn wants_event_for(&self, name: &str, language: &str) -> bool {
+        let file_name = self.active_file_name();
         self.plugin_infos.iter().any(|info| {
             info.error.is_none()
                 && info.events.iter().any(|e| e == name)
                 && (info.when.is_empty()
                     || info.when.iter().any(|w| w == "*" || w.eq_ignore_ascii_case(language)))
+                && plugin_matches_file(info, &file_name)
         })
+    }
+
+    /// 当前活动文档的文件名（未保存用显示名），供 `@match` 匹配。
+    fn active_file_name(&self) -> String {
+        self.tabs
+            .get(self.active)
+            .map(|t| {
+                t.doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| t.doc.display_name())
+            })
+            .unwrap_or_default()
     }
 
     fn emit_vetoable_at(
@@ -4249,6 +4272,8 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
             }
+            CMD_PLUGIN_LOG => self.show_plugin_log(),
+            CMD_PLUGIN_ERRORS => self.show_plugin_errors(),
             CMD_ABOUT => {
                 self.message(
                     "关于 Feather",
@@ -6379,6 +6404,7 @@ impl App {
             .tab()
             .map(|t| t.doc.language.clone())
             .unwrap_or_default();
+        let file_name = self.active_file_name();
         let mut defs: Vec<&CmdDef> = COMMANDS.iter().collect();
         // 最近使用的命令排在前面。
         defs.sort_by_key(|def| {
@@ -6417,7 +6443,7 @@ impl App {
                 || info.when.iter().any(|w| {
                     w == "*" || w.eq_ignore_ascii_case(&language)
                 });
-            if !scoped {
+            if !scoped || !plugin_matches_file(info, &file_name) {
                 continue;
             }
             for cmd in &info.commands {
@@ -6968,6 +6994,51 @@ impl App {
     pub fn toast(&mut self, msg: impl Into<String>) {
         self.status = Some(msg.into());
         self.invalidate();
+    }
+
+    /// 「插件 → 查看插件日志」：console 输出与状态栏段等插件日志缓冲。
+    pub fn show_plugin_log(&mut self) {
+        if self.console.is_empty() {
+            self.message(
+                "插件日志",
+                "暂无日志。\n\n插件里的 console.log/info/warn/error 与面板输出\n会显示在这里（保留最近 200 条）。",
+            );
+            return;
+        }
+        let mut text = String::new();
+        for line in &self.console {
+            text.push_str(line);
+            text.push_str("\r\n");
+        }
+        self.message("插件日志（最近 200 条）", &text);
+    }
+
+    /// 「插件 → 查看加载失败」：列出加载出错的插件与原因，无失败时给出确认。
+    pub fn show_plugin_errors(&mut self) {
+        let failures: Vec<(String, String)> = self
+            .plugin_infos
+            .iter()
+            .filter_map(|info| {
+                info.error
+                    .as_ref()
+                    .map(|err| (info.name.clone(), err.clone()))
+            })
+            .collect();
+        if failures.is_empty() {
+            self.message(
+                "插件加载失败",
+                "没有加载失败的插件。\n\n清单错误（缺少 @id、@api 高于宿主、JSON 损坏等）\n会显示在这里。",
+            );
+            return;
+        }
+        let mut text = String::new();
+        for (name, err) in &failures {
+            text.push_str(&format!("{name}\r\n    {err}\r\n\r\n"));
+        }
+        self.message(
+            &format!("插件加载失败（{} 个）", failures.len()),
+            &text,
+        );
     }
 
     pub fn message(&mut self, title: &str, text: &str) {
@@ -9133,6 +9204,29 @@ pub fn next_word_boundary(buf: &feather_core::Buffer, offset: usize) -> usize {
     len
 }
 
+/// `@match` 文件匹配（语义与 `feather_plugin::manifest::matches_file` 一致，
+/// 针对 UI 侧的 `PluginInfo`）：空模式 = 全部；`*` = 全部；`*.ext` 按扩展名；
+/// 其余按文件名全等（不区分大小写）。
+pub fn plugin_matches_file(info: &PluginInfo, file_name: &str) -> bool {
+    if info.matches.is_empty() {
+        return true;
+    }
+    info.matches.iter().any(|m| {
+        let pattern = m.trim();
+        if pattern == "*" {
+            return true;
+        }
+        if let Some(ext) = pattern.strip_prefix("*.") {
+            return file_name
+                .rsplit('.')
+                .next()
+                .map(|e| e.eq_ignore_ascii_case(ext))
+                .unwrap_or(false);
+        }
+        file_name.eq_ignore_ascii_case(pattern)
+    })
+}
+
 /// `cursorMove` 是否需要派发：有活动文档，且（标签总数、活动下标、锚点、光标）
 /// 较上次派发有变化。
 fn cursor_move_due(
@@ -9744,6 +9838,8 @@ impl App {
                 );
             }
             let _ = AppendMenuW(menu, MF_POPUP, plugins.0 as usize, w!("插件"));
+            self.append_menu_item(plugins, CMD_PLUGIN_LOG, "查看插件日志");
+            self.append_menu_item(plugins, CMD_PLUGIN_ERRORS, "查看加载失败…");
 
             self.append_menu_item(help, CMD_ABOUT, "关于");
             let _ = AppendMenuW(menu, MF_POPUP, help.0 as usize, w!("帮助"));
@@ -9945,9 +10041,31 @@ mod plugin_menu_tests {
             order: 0,
             api: None,
             when: Vec::new(),
+            matches: Vec::new(),
             menu,
             error: None,
         }
+    }
+
+    #[test]
+    fn plugin_match_filters_by_file() {
+        let mut info = info("p", feather_plugin::MenuPlacement::Main, &["cmd"]);
+        // 空模式 = 全部文件。
+        assert!(plugin_matches_file(&info, "a.md"));
+        assert!(plugin_matches_file(&info, "未命名 1"));
+        // 通配与扩展名。
+        info.matches = vec!["*".into()];
+        assert!(plugin_matches_file(&info, "anything.txt"));
+        info.matches = vec!["*.md".into(), "*.markdown".into()];
+        assert!(plugin_matches_file(&info, "note.md"));
+        assert!(plugin_matches_file(&info, "NOTE.MD"));
+        assert!(plugin_matches_file(&info, "a.b.markdown"));
+        assert!(!plugin_matches_file(&info, "script.py"));
+        assert!(!plugin_matches_file(&info, "无扩展名"));
+        // 具体文件名（不区分大小写）。
+        info.matches = vec!["Makefile".into()];
+        assert!(plugin_matches_file(&info, "makefile"));
+        assert!(!plugin_matches_file(&info, "Makefile.bak"));
     }
 
     #[test]

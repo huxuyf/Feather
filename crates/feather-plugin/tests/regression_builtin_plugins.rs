@@ -81,6 +81,13 @@ fn notify_msg(ops: &[PluginOp]) -> Option<String> {
     })
 }
 
+fn status_text_of(ops: &[PluginOp]) -> Option<String> {
+    ops.iter().find_map(|o| match o {
+        PluginOp::Status { text, .. } => Some(text.clone()),
+        _ => None,
+    })
+}
+
 fn wait_ops(host: &PluginHost, plugin: &str) -> Vec<PluginOp> {
     for _ in 0..300 {
         for ev in host.poll() {
@@ -398,8 +405,9 @@ fn insert_date_and_word_count_still_work() {
 
 #[test]
 fn word_count_driven_by_events() {
-    // 词数/选区统计由 word-count 插件写入状态栏中部提示：
-    // 内核已不再显示词数与「已选 N」，插件靠 change/cursorMove 事件刷新。
+    // 词数/选区统计由 word-count 插件经 status.set 写入状态栏文本段
+    // （常驻，不被提示覆盖）；内核不再显示词数与「已选 N」，
+    // 插件靠 change/cursorMove 事件刷新。
     let mut host = PluginHost::spawn(
         vec![plugins_dir()],
         std::env::temp_dir().join("feather-builtin-plugin-data"),
@@ -414,8 +422,8 @@ fn word_count_driven_by_events() {
         serde_json::json!({}),
         snap("中文 abc\n", vec!["中文 abc", ""], 9, None),
     );
-    let msg = notify_msg(&wait_ops(&host, "word-count")).expect("应产生通知");
-    assert!(msg.contains("词 3"), "{msg}");
+    let msg = status_text_of(&wait_ops(&host, "word-count")).expect("应写状态栏文本段");
+    assert_eq!(msg, "词 3", "{msg}");
 
     // 有选区：显示选区字符数与词数（全选 "中文 abc" = 6 码点 / 3 词）。
     host.post_event(
@@ -423,7 +431,7 @@ fn word_count_driven_by_events() {
         serde_json::json!({}),
         snap("中文 abc", vec!["中文 abc"], 10, Some((0, 10))),
     );
-    let msg = notify_msg(&wait_ops(&host, "word-count")).expect("应产生通知");
+    let msg = status_text_of(&wait_ops(&host, "word-count")).expect("应写状态栏文本段");
     assert!(msg.contains("已选 6"), "{msg}");
     assert!(msg.contains("3 词"), "{msg}");
 
@@ -433,8 +441,8 @@ fn word_count_driven_by_events() {
         serde_json::json!({}),
         snap("中文 abcdef\n", vec!["中文 abcdef", ""], 13, None),
     );
-    let msg = notify_msg(&wait_ops(&host, "word-count")).expect("应产生通知");
-    assert!(msg.contains("词 3"), "{msg}");
+    let msg = status_text_of(&wait_ops(&host, "word-count")).expect("应写状态栏文本段");
+    assert_eq!(msg, "词 3", "{msg}");
     host.shutdown();
 }
 

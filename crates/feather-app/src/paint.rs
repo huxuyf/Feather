@@ -1197,10 +1197,25 @@ impl App {
             &[],
             w * 0.34,
         );
-        // 中部显示最近一条提示，一直保留到被新提示覆盖；不展示插件状态与插件数量。
+        // 中部显示最近一条提示，一直保留到被新提示覆盖；其后是插件
+        // status.set 写入的文本段（用 ` · ` 连接），剩余空间不够时截断。
+        let mut middle = String::new();
         if let Some(text) = &self.status {
-            let msg = text.clone();
-            let msg = self.elide_text(&msg, font, "Segoe UI", w * 0.34);
+            middle.push_str(text);
+        }
+        for (_, seg) in &self.plugin_status {
+            if seg.is_empty() {
+                continue;
+            }
+            if middle.is_empty() {
+                middle.push_str(seg);
+            } else {
+                middle.push_str(" · ");
+                middle.push_str(seg);
+            }
+        }
+        if !middle.is_empty() {
+            let msg = self.elide_text(&middle, font, "Segoe UI", w * 0.4);
             let _ = self.renderer.draw_text(
                 &msg,
                 w * 0.35,
@@ -1210,7 +1225,7 @@ impl App {
                 false,
                 status_fg,
                 &[],
-                w * 0.34,
+                w * 0.4,
             );
         }
         let lang_name = {

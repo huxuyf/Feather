@@ -23,7 +23,7 @@ Feather 为绿色便携软件，插件与数据目录均位于 exe 同级，不�
 // @name        我的插件
 // @version     1.0.0
 // @api         1.2
-// @match       *.md,*.markdown      // 文件匹配（当前仅记录，见「已知限制」）
+// @match       *.md,*.markdown      // 文件匹配（事件与命令按当前文件名过滤）
 // @when        markdown,python      // 语言作用域，缺省 = 全部
 // @events      command open change:5 beforeSave:10
 // @grant       editor.read editor.write ui.notify ui.status
@@ -134,7 +134,7 @@ events.on("beforeSave", function (ev) {
 | `editor.write` | `setSelection/insertText/replaceRange/applyEdits/format` |
 | `editor.decorate` | `decorations.add/clear/clearAll` |
 | `ui.notify` | `ui.notify(msg, level)`（文本显示在状态栏中部，保留到被新提示覆盖） |
-| `ui.status` | `status.set/clear/clearAll`（当前版本仅存储，见「status」一节） |
+| `ui.status` | `status.set/clear/clearAll`（状态栏文本段，常驻显示） |
 | 未声明 | 调用时抛 `PermissionError: <capability>`，插件不会静默降级 |
 
 ## API
@@ -209,16 +209,25 @@ ui.notify("请先选中文本", "warn");    // 带警告前缀 ⚠
 
 ### status（状态栏文本段）
 
-`status.set/clear/clearAll` 按插件维护命名文本段（相同 `id` 覆盖）。当前版本文本段仅存储、暂不显示（见「已知限制」）；要在状态栏显示信息请使用 `ui.notify`。
+`status.set/clear/clearAll` 按插件维护命名文本段，显示在状态栏中部（`ui.notify` 提示之后，多个段用 ` · ` 连接），不会像提示一样被新消息覆盖——适合常驻信息（模式、字数、构建状态等）。
 
 ```javascript
-status.set("word-count", "字数: 1234");  // 存储，暂不显示
-status.clear("word-count");              // 移除一段
-status.clearAll();                       // 移除本插件的全部文本段
+// @grant ui.status
+
+// 设置或更新一个文本段（同 id 覆盖）
+status.set("word-count", "字数: 1234");
+
+// 移除一个文本段
+status.clear("word-count");
+
+// 移除本插件写入的全部文本段
+status.clearAll();
 ```
 
+- `id` 为插件内的文本段标识；相同 `id` 再次 `set` 会覆盖原文本
 - `text` 为空字符串等价于移除该段
-- 插件被停用或卸载后，其文本段不会自动清理
+- 多个插件 / 多个段按写入顺序显示，用 ` · ` 分隔
+- 插件被停用或卸载后，其文本段不会自动清理，建议在 `@events start` 或命令中主动 `clearAll()`
 
 示例：状态栏中部常驻显示当前字数，并随 `change` 事件刷新：
 
@@ -227,12 +236,12 @@ status.clearAll();                       // 移除本插件的全部文本段
 // @id word-count
 // @name 字数统计
 // @events change:1 open:1
-// @grant editor.read ui.notify
+// @grant editor.read ui.status
 // ==/FeatherPlugin==
 
 function refresh() {
   const n = editor.getText().replace(/\s/g, "").length;
-  ui.notify("字数: " + n, "info");
+  status.set("word-count", "字数: " + n);
 }
 
 events.on("open", refresh);
@@ -343,10 +352,7 @@ commands.register("highlight-todos", function () {
 
 ## 已知限制
 
-- `@match` 文件匹配目前只解析记录，加载与事件过滤实际以 `@when`（语言作用域）为准
-- `status.set` 写入的文本段当前仅存储、不在状态栏显示；状态栏中部显示的是 `ui.notify` 提示（保留到被新提示覆盖）
 - `formatters.register` / `syntax.registerRules` 已接收但暂未接入格式化与高亮流程
 - `decorations.clear(handle)` 目前是占位实现；使用 `decorations.clearAll()` 清除全部装饰
 - `ui.panel` 目前是状态栏 + 日志视图，没有独立可停靠面板
-- 插件重启后加载，暂不支持脚本热重载
 - 写入类 API 的 `Promise` 在操作入队时即完成，不代表 UI 已应用；需要读取结果时请在后续事件 / 命令中重新读取
