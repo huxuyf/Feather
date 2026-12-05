@@ -3,6 +3,7 @@
 mod app;
 mod paint;
 mod preview;
+mod preview_formats;
 mod types;
 
 use std::path::PathBuf;
@@ -29,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetWindowLongPtrW,
     GetWindowRect, HICON, HMENU, IDC_ARROW, IDC_SIZEALL, IsIconic, LoadCursorW, MSG, PostQuitMessage,
     RegisterClassW, SendMessageW, ASFW_ANY, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
     LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
     WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_INITMENUPOPUP,
@@ -294,7 +295,8 @@ fn main() {
         let class_name = w!("FeatherWindowClass");
         let icon = load_app_icon(32, 32);
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            // CS_DBLCLKS：注册后系统才会投递 WM_LBUTTONDBLCLK，双击/三击判定依赖它。
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -509,14 +511,15 @@ unsafe fn handle(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
-            app.on_lbutton_down(x, y, shift);
+            app.on_lbutton_down(x, y, shift, false);
             Some(LRESULT(0))
         }
         WM_LBUTTONDBLCLK => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            app.on_lbutton_down(x, y, shift);
+            windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+            app.on_lbutton_down(x, y, shift, true);
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {

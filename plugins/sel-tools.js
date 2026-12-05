@@ -122,16 +122,16 @@ function transformSelection(transform) {
 
 commands.register("b64-encode", function () {
   transformSelection(function (t) { return bytesToBase64(utf8Bytes(t)); });
-});
+}, "Base64 编码");
 
 commands.register("b64-decode", function () {
   transformSelection(function (t) { return bytesToUtf8(base64ToBytes(t)); });
-});
+}, "Base64 解码");
 
 commands.register("url-encode", function () {
   transformSelection(function (t) { return encodeURIComponent(t); });
-});
+}, "URL 编码");
 
 commands.register("url-decode", function () {
   transformSelection(function (t) { return decodeURIComponent(t); });
-});
+}, "URL 解码");

@@ -2,8 +2,10 @@
 
 pub mod highlight;
 pub mod language;
+pub mod symbols;
 
 pub use highlight::{EditInfo, HighlightSpan, Style, Syntax};
 pub use language::{
     LangAssociation, LangKind, LangSettings, LangSpec, LanguageRegistry, RegexRule,
 };
+pub use symbols::{document_symbols, Symbol, SymbolKind};

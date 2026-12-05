@@ -96,9 +96,14 @@ pub fn message_box(hwnd: HWND, title: &str, text: &str, kind: MsgBoxKind) -> boo
 
 /// 用系统默认浏览器打开 URL（预览内链接外开）。
 pub fn shell_open_url(url: &str) {
+    let _ = shell_open_url_checked(url);
+}
+
+/// 用系统默认浏览器打开 URL；返回是否成功交给 ShellExecute。
+pub fn shell_open_url_checked(url: &str) -> bool {
     let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        let _ = ShellExecuteW(
+        let result = ShellExecuteW(
             HWND::default(),
             w!("open"),
             windows::core::PCWSTR(target.as_ptr()),
@@ -106,6 +111,7 @@ pub fn shell_open_url(url: &str) {
             windows::core::PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+        result.0 as isize > 32
     }
 }
 

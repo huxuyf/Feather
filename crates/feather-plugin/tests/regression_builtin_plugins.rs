@@ -5,7 +5,7 @@
 //! JS `.length`（UTF-16 码元）累加，插件里也普遍用 `getText().slice` 解释
 //! 字节偏移——纯 ASCII 文档两者相等、全部正常，含中文文档则算错范围：
 //! sort-lines/md-table-align 可损坏文档，
-//! duplicate-line/increment-number 功能失效，todo-highlight 错位。
+//! line-ops 的复制行/increment-number 功能失效，todo-highlight 错位。
 //! 本文件用仓库 `plugins/` 下的真实插件 + 含中文快照锁定修复后行为。
 //! （smart-home / trim-trailing-space 已并入内核原生实现，不再有对应插件，
 //! 其行为由 feather-app 的单元测试锁定。）
@@ -115,12 +115,11 @@ fn all_loaded_without_error() {
     let infos = wait_loaded(&host);
     let ids: Vec<&str> = infos.iter().map(|i| i.id.as_str()).collect();
     for id in [
-        "duplicate-line",
         "increment-number",
         "insert-date",
+        "line-ops",
         "md-table-align",
         "sel-tools",
-        "sort-lines",
         "todo-highlight",
         "word-count",
     ] {
@@ -130,6 +129,17 @@ fn all_loaded_without_error() {
             .unwrap_or_else(|| panic!("缺少插件 {id}，实际: {ids:?}"));
         assert!(info.error.is_none(), "插件 {id} 加载报错: {:?}", info.error);
         assert!(!info.commands.is_empty(), "插件 {id} 未注册任何命令");
+        // 声明了显示名的命令应带回中文名，供「插件」菜单使用。
+        if id == "line-ops" {
+            assert_eq!(
+                info.command_labels.get("sort-lines").map(|s| s.as_str()),
+                Some("排序选中行")
+            );
+            assert_eq!(
+                info.command_bindings.get("join-lines").map(|s| s.as_str()),
+                Some("Ctrl+J")
+            );
+        }
     }
     host.shutdown();
 }
@@ -194,7 +204,7 @@ fn sort_lines_cjk_and_trailing_eol() {
     // 含中文前置行：选第 2~3 行 "b\na"（字节 7..10），应得 "a\nb"。
     let ops = run_cmd(
         &host,
-        "sort-lines",
+        "line-ops",
         "sort-lines",
         snap("中文\nb\na", vec!["中文", "b", "a"], 7, Some((7, 10))),
     );
@@ -202,7 +212,7 @@ fn sort_lines_cjk_and_trailing_eol() {
     // 选区含末尾换行：空段不应被排到最前。
     let ops = run_cmd(
         &host,
-        "sort-lines",
+        "line-ops",
         "sort-lines",
         snap("b\na\n", vec!["b", "a", ""], 0, Some((0, 4))),
     );
@@ -222,19 +232,90 @@ fn duplicate_line_cjk_and_midline() {
     // 前置行含中文：光标在第 2 行行首（字节 7），应复制 "AB"。
     let ops = run_cmd(
         &host,
-        "duplicate-line",
+        "line-ops",
         "duplicate-line",
         snap("中文\nAB\n", vec!["中文", "AB", ""], 7, None),
     );
-    assert_eq!(replace_of(&ops), Some((9, 9, "\nAB")), "{ops:?}");
+    assert_eq!(replace_of(&ops), Some((10, 10, "AB\n")), "{ops:?}");
     // 光标在行中：复制整行插到行尾，不得截断原文。
     let ops = run_cmd(
         &host,
-        "duplicate-line",
+        "line-ops",
         "duplicate-line",
         snap("ABCD\n", vec!["ABCD", ""], 2, None),
     );
-    assert_eq!(replace_of(&ops), Some((4, 4, "\nABCD")), "{ops:?}");
+    assert_eq!(replace_of(&ops), Some((5, 5, "ABCD\n")), "{ops:?}");
+    host.shutdown();
+}
+
+#[test]
+fn line_ops_block_commands_match_kernel_behavior() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+    let cases: Vec<(&str, PluginSnapshot, (usize, usize, &str))> = vec![
+        // 合并：当前行与下一行以单个空格连接，替换到下一行内容末尾。
+        (
+            "join-lines",
+            snap("abc\ndef\nghi", vec!["abc", "def", "ghi"], 1, None),
+            (0, 7, "abc def"),
+        ),
+        // 下移 / 上移首行：两行交换，末行无换行时保持无换行。
+        (
+            "move-line-down",
+            snap("a\nb", vec!["a", "b"], 0, None),
+            (0, 3, "b\na"),
+        ),
+        (
+            "move-line-up",
+            snap("a\nb", vec!["a", "b"], 2, None),
+            (0, 3, "b\na"),
+        ),
+        // 删除当前行：连同行尾换行一起移除。
+        (
+            "delete-line",
+            snap("abc\n", vec!["abc", ""], 1, None),
+            (0, 4, ""),
+        ),
+        (
+            "sort-numeric",
+            snap(
+                "item 12\nitem 3\nitem -1",
+                vec!["item 12", "item 3", "item -1"],
+                0,
+                Some((0, 22)),
+            ),
+            (0, 22, "item -1\nitem 3\nitem 12"),
+        ),
+        (
+            "reverse-lines",
+            snap("a\nb\nc", vec!["a", "b", "c"], 0, Some((0, 5))),
+            (0, 5, "c\nb\na"),
+        ),
+        (
+            "unique-lines",
+            snap("b\na\nb\na\nc", vec!["b", "a", "b", "a", "c"], 0, Some((0, 9))),
+            (0, 9, "b\na\nc"),
+        ),
+        (
+            "delete-blank-lines",
+            snap(
+                "a\n \nb\n\t\nc",
+                vec!["a", " ", "b", "\t", "c"],
+                0,
+                Some((0, 9)),
+            ),
+            (0, 9, "a\nb\nc"),
+        ),
+    ];
+    for (cmd, snapshot, expected) in cases {
+        let ops = run_cmd(&host, "line-ops", cmd, snapshot);
+        assert_eq!(replace_of(&ops), Some(expected), "{cmd}: {ops:?}");
+    }
     host.shutdown();
 }
 

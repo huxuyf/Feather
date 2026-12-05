@@ -538,7 +538,8 @@ mod tests {
     }
 
     #[test]
-    fn embedded_samples_highlight_without_panic() {        let reg = LanguageRegistry::builtin();
+    fn embedded_samples_highlight_without_panic() {
+        let reg = LanguageRegistry::builtin();
         for spec in reg.all() {
             let Some(sample) = spec.sample.as_deref() else {
                 continue;

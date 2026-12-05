@@ -85,5 +85,5 @@ function bump(delta) {
   return true;
 }
 
-commands.register("increment", function () { return bump(1); });
-commands.register("decrement", function () { return bump(-1); });
+commands.register("increment", function () { return bump(1); }, "递增 (+1)");
+commands.register("decrement", function () { return bump(-1); }, "递减 (-1)");

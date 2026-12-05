@@ -3,7 +3,7 @@
 Feather 插件是「油猴式」JavaScript：一个 `.js` 文件（或含 `plugin.json` 的目录）放进插件目录即可加载。脚本运行在与 UI 隔离的 QuickJS 沙箱中，默认没有任何宿主能力；只有清单里 `@grant` 声明的能力才可用。
 
 - 当前宿主 API 版本：`1.2`（脚本内可读 `feather.apiVersion`）
-- 插件用 `@api` 声明最低要求；要求高于宿主的插件不会加载，错误显示在「设置 → 插件 → 加载失败」，也可通过菜单「插件 → 查看加载失败…」查看
+- 插件用 `@api` 声明最低要求；要求高于宿主的插件不会加载，错误显示在「设置 → 插件 → 诊断 → 查看插件加载失败」
 - 执行模型：每个插件独占 Runtime + Context，全部 JS 在独立 Host 线程运行；UI 线程在帧边界批量应用插件产生的操作
 - 同步 / 异步：读取类 API 同步返回快照；写入类 API 立即返回 `Promise`，操作排队到本命令结束后由 UI 线程应用
 
@@ -46,7 +46,7 @@ Feather 为绿色便携软件，插件与数据目录均位于 exe 同级，不�
 | `@when` | 否 | 语言作用域；只有当前文档语言匹配时才出现在命令面板、才接收事件。`*` 或留空表示全部 |
 | `@events` | 否 | 订阅的事件；`事件名:数字` 指定优先级（越大越先收到，缺省 0） |
 | `@grant` | 否 | 能力授权列表，见下表；未声明的能力调用会抛 `PermissionError` |
-| `@keybinding` | 否 | 插件第一条命令的默认快捷键，如 `Ctrl+Alt+T` |
+| `@keybinding` | 否 | 默认快捷键。`命令id=组合键` 为指定命令绑定（可多行）；只写组合键时绑定插件第一条命令。如 `Ctrl+Alt+T` 或 `sort-lines=Ctrl+Alt+S` |
 | `@order` | 否 | 加载顺序，越大越靠后，缺省 100 |
 | `@priority` | 否 | 加载排序的第二关键字，缺省 0 |
 | `@menu` | 否 | 命令去处：`main`（命令面板 + 快捷键）、`settings`（仅设置页）、`palette`（仅命令面板）、`hidden`（静默，仅快捷键 / `commands.execute`） |
@@ -71,7 +71,8 @@ Feather 为绿色便携软件，插件与数据目录均位于 exe 同级，不�
 
 ## 命令
 
-插件用 `commands.register(id, fn)` 注册命令，命令 id 在单个插件内唯一：
+插件用 `commands.register(id, fn, label?)` 注册命令，命令 id 在单个插件内唯一；
+可选的 `label` 是界面显示名（「插件」菜单与命令面板），缺省显示命令 id：
 
 ```javascript
 commands.register("sort-lines", function () {
@@ -80,11 +81,11 @@ commands.register("sort-lines", function () {
   const text = editor.getText().slice(sel.start, sel.end);
   const lines = text.split(/\r\n|\n|\r/).sort((a, b) => a.localeCompare(b));
   return editor.replaceRange(sel.start, sel.end, lines.join(editor.eol()));
-});
+}, "排序选中行");
 ```
 
-- 命令出现在命令面板，标题形如「插件: <插件名> / <命令 id>」；当前文档的 `@when` 语言或 `@match` 文件名不匹配时，该插件的命令不出现在面板（快捷键仍有效）
-- `@keybinding` 只作用于第一条注册的命令；其余命令可在「选项 → 设置 → 快捷键」中绑定，键名为 `plugin:<id>:<command>`
+- 命令出现在命令面板，标题形如「插件: <插件名> / <显示名或命令 id>」；当前文档的 `@when` 语言或 `@match` 文件名不匹配时，该插件的命令不出现在面板（快捷键仍有效）
+- `@keybinding 命令id=组合键` 为指定命令声明默认快捷键；只写 `@keybinding 组合键` 时作用于第一条注册的命令；其余命令可在「选项 → 设置 → 快捷键」中绑定，键名为 `plugin:<id>:<command>`
 - `commands.execute(id, ...args)` 直接在当前沙箱内同步调用函数（不会经过 Host 线程）
 - `commands.getAll()` 返回已注册命令 id 数组
 
@@ -149,7 +150,7 @@ events.on("beforeSave", function (ev) {
 | `editor` | `getText()`、`getLine(n)`、`lineCount()`、`getSelection()`、`getCursor()`、`activeFile()`、`eol()`、`encoding()`、`language()` | 同步（命令开始时的快照） |
 | `editor` | `setSelection(a,b)`、`insertText(s)`、`replaceRange(a,b,s)`、`applyEdits([{from,to,text}])`、`format()` | `Promise`（帧边界应用） |
 | `decorations` | `add({from,to,style})`、`clear(h)`、`clearAll()` | 同步 |
-| `commands` | `register(id, fn)`、`execute(id, ...args)`、`getAll()` | 同步 |
+| `commands` | `register(id, fn, label?)`、`execute(id, ...args)`、`getAll()` | 同步 |
 | `events` | `on(name, fn)`、`off(name, fn)` | 同步 |
 | `ui` | `notify(msg, level)`、`input(prompt)`、`pick(items)`、`panel(id, spec)` | 见说明 |
 | `status` | `set(id, text)`、`clear(id)`、`clearAll()` | 同步（下一帧显示） |
@@ -299,14 +300,14 @@ storage.set("hits", hits);
 
 ### console
 
-`console.log/info/warn/error` 输出到插件日志（保留最近 200 条）与状态栏提示。查看方式：菜单「插件 → 查看插件日志」。
+`console.log/info/warn/error` 输出到插件日志（保留最近 200 条）与状态栏提示。查看方式：「设置 → 插件 → 诊断 → 查看插件日志」。
 
 ## 插件日志与排障入口
 
-- 菜单「插件 → 查看插件日志」：全部插件的 `console.*` 输出与宿主记录的运行信息（最近 200 条）
-- 菜单「插件 → 查看加载失败…」：清单错误（缺少 `@id`、`@api` 高于宿主、JSON 损坏等）与失败原因
+- 「设置 → 插件 → 诊断 → 查看插件日志」：全部插件的 `console.*` 输出与宿主记录的运行信息（最近 200 条）
+- 「设置 → 插件 → 诊断 → 查看插件加载失败」：清单错误（缺少 `@id`、`@api` 高于宿主、JSON 损坏等）与失败原因
 - 「设置 → 插件」：启停各插件、安装 zip、检查更新、重载全部
-- 对应命令键 `plugin.log` / `plugin.errors`，可在「设置 → 快捷键」绑定
+- 两者同时也是命令（`plugin.log` / `plugin.errors`），可从命令面板执行，并可在「设置 → 快捷键」绑定
 
 ## 执行与隔离
 
@@ -361,10 +362,10 @@ commands.register("highlight-todos", function () {
 
 ## 调试建议
 
-1. 先只声明 `@grant editor.read`，用 `console.log` + 「插件 → 查看插件日志」确认快照内容（语言、路径、选区）
+1. 先只声明 `@grant editor.read`，用 `console.log` + 「设置 → 插件 → 诊断 → 查看插件日志」确认快照内容（语言、路径、选区）
 2. 用 `commands.register` 暴露一个手动命令，在命令面板中反复触发，缩短反馈循环
 3. 写入类操作执行后用 `status.set` 显示计划写入的范围，便于排查偏移
-4. 插件清单错误见「插件 → 查看加载失败…」，先修复 `@id` / `@api` / JSON 格式
+4. 插件清单错误见「设置 → 插件 → 诊断 → 查看插件加载失败」，先修复 `@id` / `@api` / JSON 格式
 5. 修改插件后无需重启：约 1 秒内自动热重载（只重建该插件）
 6. 发布前运行 `python tools/verify_plugins.py`
 

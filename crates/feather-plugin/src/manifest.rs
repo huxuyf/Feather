@@ -39,6 +39,9 @@ pub struct PluginManifest {
     pub events: Vec<String>,
     pub grants: Vec<String>,
     pub keybinding: Option<String>,
+    /// 命令 id → 默认快捷键（`@keybinding 命令id=组合键`），优先于
+    /// 只作用于第一条命令的 `@keybinding 组合键`。
+    pub command_bindings: BTreeMap<String, String>,
     pub order: i32,
     pub main: PathBuf,
     /// 最低宿主 API 版本，如 `1.2`。
@@ -224,6 +227,7 @@ fn parse_js(path: &Path) -> Option<PluginManifest> {
         events: Vec::new(),
         grants: Vec::new(),
         keybinding: None,
+        command_bindings: BTreeMap::new(),
         order: 100,
         main: path.to_path_buf(),
         api: None,
@@ -275,7 +279,20 @@ fn parse_js(path: &Path) -> Option<PluginManifest> {
                     .map(|s| s.to_string())
                     .collect();
             }
-            "keybinding" => manifest.keybinding = Some(value.to_string()),
+            "keybinding" => {
+                // `命令id=组合键` 绑定指定命令；否则沿用「第一条命令」的简写。
+                if let Some((command, combo)) = value.split_once('=') {
+                    let command = command.trim();
+                    let combo = combo.trim();
+                    if !command.is_empty() && !combo.is_empty() {
+                        manifest
+                            .command_bindings
+                            .insert(command.to_string(), combo.to_string());
+                    }
+                } else {
+                    manifest.keybinding = Some(value.to_string());
+                }
+            }
             "order" => {
                 if let Ok(n) = value.parse::<i32>() {
                     manifest.order = n;
@@ -339,11 +356,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = write_plugin(
             &dir,
-            "// @id demo\n// @name 演示\n// @api 1.0\n// @priority 7\n// @when python markdown\n// @menu palette\n// @events change:5 beforeSave open\n// @keybinding Ctrl+Alt+D\n",
+            "// @id demo\n// @name 演示\n// @api 1.0\n// @priority 7\n// @when python markdown\n// @menu palette\n// @events change:5 beforeSave open\n// @keybinding Ctrl+Alt+D\n// @keybinding demo-cmd=Ctrl+J\n",
         );
         let m = parse_manifest(&path).unwrap();
         assert_eq!(m.id, "demo");
         assert_eq!(m.priority, 7);
+        assert_eq!(m.keybinding.as_deref(), Some("Ctrl+Alt+D"));
+        assert_eq!(m.command_bindings["demo-cmd"], "Ctrl+J");
         assert_eq!(m.when, vec!["python", "markdown"]);
         assert_eq!(m.menu, MenuPlacement::Palette);
         assert_eq!(m.event_priority["change"], 5);

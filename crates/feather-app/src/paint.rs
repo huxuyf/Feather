@@ -372,14 +372,16 @@ impl App {
         let scroll_x = if word_wrap { 0.0 } else { tab.scroll_x };
         let text_x_base = layout.text_left - scroll_x;
 
-        // 拖放指示线定位：投放点所在行的行内 UTF-16 列。
+        // 拖放指示线定位：投放点所在可视行的行内 UTF-16 列。
         let text_drag_active = self.text_drag.active;
         let (text_drag_line, text_drag_col) = if text_drag_active {
             let drop = self.text_drag.drop.unwrap_or(0);
             let line = tab.doc.buffer.line_of_byte(drop);
-            let ls = tab.doc.buffer.line_start(line);
-            let col = drop.saturating_sub(ls).min(tab.doc.buffer.line_end(line) - ls);
-            (line, tab.doc.buffer.utf16_col(line, col))
+            let col = drop.saturating_sub(tab.doc.buffer.line_start(line));
+            let col = col.min(tab.doc.buffer.line_end(line) - tab.doc.buffer.line_start(line));
+            let col = tab.doc.buffer.utf16_col(line, col);
+            // 软换行时只对投放点真正落在的折行段画线。
+            (line, col)
         } else {
             (usize::MAX, 0u32)
         };
@@ -866,17 +868,12 @@ impl App {
                 }
             }
 
-            // 选中文本拖放的投放指示线（双短竖线，醒目且不遮挡文本）。
+            // 选中文本拖放的投放指示线（横贯该行的短竖线对，醒目且不遮挡文本）。
             if text_drag_active && line == text_drag_line {
                 let lx = text_x_base
                     + self
                         .renderer
-                        .measure_text(
-                            &utf16_prefix(&row_text, text_drag_col),
-                            font,
-                            Some(&family),
-                            false,
-                        )
+                        .measure_text(&utf16_prefix(&row_text, text_drag_col), font, Some(&family), false)
                         .unwrap_or(0.0);
                 for dx in [0.0, 2.5 * self.scale] {
                     let _ = self.renderer.draw_line_seg(

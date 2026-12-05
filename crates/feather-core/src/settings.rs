@@ -8,6 +8,8 @@ pub struct Settings {
     pub theme: String,
     /// 主题是否跟随系统深浅色（开启后启动与系统主题变化时自动切换 light/dark）。
     pub follow_system_theme: bool,
+    /// 「查看 → 打开终端」使用的终端：`auto` / `cmd` / `powershell` / `wt`。
+    pub external_terminal: String,
     pub font: FontSettings,
     pub editor: EditorSettings,
     pub files: FilesSettings,
@@ -209,6 +211,7 @@ impl Default for Settings {
         Self {
             theme: "dark".to_string(),
             follow_system_theme: false,
+            external_terminal: "auto".to_string(),
             font: FontSettings::default(),
             editor: EditorSettings::default(),
             files: FilesSettings::default(),

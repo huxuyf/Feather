@@ -65,6 +65,10 @@ pub struct PluginInfo {
     pub version: String,
     pub path: PathBuf,
     pub commands: Vec<String>,
+    /// 命令 id → 界面显示名（`commands.register` 的第三个参数，缺省为空）。
+    pub command_labels: BTreeMap<String, String>,
+    /// 命令 id → 清单里声明的默认快捷键。
+    pub command_bindings: BTreeMap<String, String>,
     pub keybinding: Option<String>,
     pub events: Vec<String>,
     pub grants: Vec<String>,
@@ -666,6 +670,8 @@ fn info_with_error(manifest: &PluginManifest, err: String) -> PluginInfo {
         version: manifest.version.clone(),
         path: manifest.main.clone(),
         commands: Vec::new(),
+        command_labels: BTreeMap::new(),
+        command_bindings: manifest.command_bindings.clone(),
         keybinding: manifest.keybinding.clone(),
         events: manifest.events.clone(),
         grants: manifest.grants.clone(),
@@ -717,6 +723,7 @@ fn load_instance(
     );
 
     let mut commands: Vec<String> = Vec::new();
+    let mut command_labels: BTreeMap<String, String> = BTreeMap::new();
     let mut error = None;
     context.with(|ctx| {
         // 原生 UI 桥：插件线程阻塞等待 UI 线程返回结果。
@@ -781,8 +788,14 @@ fn load_instance(
         if let Ok(run) = run {
             let json: Result<String, _> = run.call(("list", "", "", ""));
             if let Ok(json) = json {
-                if let Ok(list) = serde_json::from_str::<Vec<String>>(&json) {
-                    commands = list;
+                // 每条命令返回 [id, 显示名]；显示名为空时界面回落到 id。
+                if let Ok(list) = serde_json::from_str::<Vec<(String, String)>>(&json) {
+                    for (id, label) in list {
+                        if !label.trim().is_empty() {
+                            command_labels.insert(id.clone(), label);
+                        }
+                        commands.push(id);
+                    }
                 }
             }
         }
@@ -796,6 +809,8 @@ fn load_instance(
         version: manifest.version.clone(),
         path: manifest.main.clone(),
         commands,
+        command_labels,
+        command_bindings: manifest.command_bindings.clone(),
         keybinding: manifest.keybinding.clone(),
         events: manifest.events.clone(),
         grants: manifest.grants.clone(),
@@ -949,6 +964,7 @@ const PRELUDE: &str = r#"
   var __snap = {text:"",lines:[],sel:null,cursor:0,path:null,eol:"\r\n",encoding:"UTF-8",language:"plain",storage:{}};
   var __ops = [];
   var __commands = {};
+  var __labels = {};
   var __events = {};
   var __storage = {};
   var __error = null;
@@ -1010,7 +1026,10 @@ const PRELUDE: &str = r#"
   };
 
   globalThis.commands = {
-    register: function (id, fn) { __commands[id] = fn; },
+    register: function (id, fn, label) {
+      __commands[id] = fn;
+      __labels[id] = typeof label === "string" ? label : "";
+    },
     execute: function (id) {
       const f = __commands[id];
       if (typeof f === "function") return f.apply(null, Array.prototype.slice.call(arguments, 1));
@@ -1127,7 +1146,9 @@ const PRELUDE: &str = r#"
         return JSON.stringify({ ops: __ops, error: __error, veto: __veto });
       }
       if (mode === "list") {
-        return JSON.stringify(Object.keys(__commands));
+        return JSON.stringify(Object.keys(__commands).map(function (id) {
+          return [id, __labels[id] || ""];
+        }));
       }
       try { __snap = JSON.parse(snapJson); } catch (e) { __snap = {text:"",lines:[],sel:null,cursor:0,path:null,eol:"\r\n",encoding:"UTF-8",language:"plain",storage:{}}; }
       __storage = __snap.storage || {};

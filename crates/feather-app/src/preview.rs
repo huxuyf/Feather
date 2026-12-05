@@ -46,7 +46,7 @@ pub struct PreviewTaskHit {
     pub checked: bool,
 }
 
-/// 独立预览窗口中的 Markdown 渲染状态。
+/// 独立预览窗口中的渲染状态（Markdown / CSV / JSON 等统一使用块模型）。
 pub struct PreviewWindow {
     pub hwnd: HWND,
     pub bound_tab: usize,
@@ -70,7 +70,7 @@ pub struct PreviewWindow {
 }
 
 pub enum PreviewOpenError {
-    NotMarkdown,
+    NotPreviewable,
     CreateFailed,
 }
 
@@ -84,12 +84,17 @@ impl App {
             self.show_preview();
             return Ok(());
         }
-        let is_markdown = self
+        let previewable = self
             .tab()
-            .map(|tab| tab.doc.language == "markdown")
+            .map(|tab| {
+                crate::preview_formats::native_previewable(
+                    &tab.doc.language,
+                    tab.doc.path.as_deref(),
+                )
+            })
             .unwrap_or(false);
-        if !is_markdown {
-            return Err(PreviewOpenError::NotMarkdown);
+        if !previewable {
+            return Err(PreviewOpenError::NotPreviewable);
         }
         if crate::create_preview_window(self).is_none() {
             return Err(PreviewOpenError::CreateFailed);
@@ -150,7 +155,7 @@ impl App {
         }
         match self.open_preview() {
             Ok(()) => {}
-            Err(PreviewOpenError::NotMarkdown) => self.toast("仅 Markdown 文件支持预览"),
+            Err(PreviewOpenError::NotPreviewable) => self.toast("当前文件格式不支持预览"),
             Err(PreviewOpenError::CreateFailed) => self.toast("预览窗口创建失败"),
         }
     }
@@ -171,13 +176,17 @@ impl App {
         if win.bound_tab == self.active {
             return;
         }
-        let is_markdown = self
+        let previewable = self
             .tab()
-            .map(|tab| tab.doc.language == "markdown")
+            .map(|tab| {
+                crate::preview_formats::native_previewable(
+                    &tab.doc.language,
+                    tab.doc.path.as_deref(),
+                )
+            })
             .unwrap_or(false);
-        if !is_markdown {
+        if !previewable {
             self.close_preview();
-            self.toast("仅 Markdown 文件支持预览");
             return;
         }
         if let Some(win) = self.preview.as_mut() {
@@ -523,7 +532,12 @@ impl App {
         let Some(tab) = self.tab() else {
             return;
         };
-        let blocks = feather_md::parse_blocks(&tab.doc.text());
+        let text = tab.doc.text();
+        let blocks = crate::preview_formats::build_preview_blocks(
+            &text,
+            &tab.doc.language,
+            tab.doc.path.as_deref(),
+        );
         let mut code_spans = Vec::with_capacity(blocks.len());
         for block in &blocks {
             let spans = match &block.kind {
@@ -695,8 +709,11 @@ impl App {
             return;
         }
         let Some(tab) = self.tab() else { return };
-        if tab.doc.language != "markdown" {
-            self.toast("仅 Markdown 文件可导出图片");
+        if !crate::preview_formats::native_previewable(
+            &tab.doc.language,
+            tab.doc.path.as_deref(),
+        ) {
+            self.toast("当前文件格式不支持导出预览图片");
             return;
         }
         let default = tab
@@ -715,7 +732,12 @@ impl App {
             return;
         };
 
-        let blocks = feather_md::parse_blocks(&tab.doc.text());
+        let text = tab.doc.text();
+        let blocks = crate::preview_formats::build_preview_blocks(
+            &text,
+            &tab.doc.language,
+            tab.doc.path.as_deref(),
+        );
         let theme = self.theme.clone();
         let family = self.settings.font.family.clone();
         let font = self.preview_font_px();

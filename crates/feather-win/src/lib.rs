@@ -18,5 +18,6 @@ pub use fileio::atomic_write;
 pub use image::{clipboard_has_image, clipboard_image_to_png};
 pub use window::{
     dpi_scale, enable_dpi_awareness, foreground_is_own_process, set_dark_title_bar,
-    set_dim_inactive, set_window_alpha, shell_open_url, system_prefers_dark,
+    set_dim_inactive, set_window_alpha, shell_open_url, shell_open_url_checked,
+    system_prefers_dark,
 };

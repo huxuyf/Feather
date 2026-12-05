@@ -1,7 +1,7 @@
 {
   "//": "示例插件更新源：放在 exe 同级或配置目录，供「检查插件更新」读取。",
   "plugins": {
-    "sort-lines": { "version": "0.1.0", "source": "builtin" },
+    "line-ops": { "version": "1.0.0", "source": "builtin" },
     "word-count": { "version": "0.1.0", "source": "builtin" }
   }
 }

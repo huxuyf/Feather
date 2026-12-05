@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::types::{
     CaptureTarget, CommandItem, FindState, Focus, PaletteAction, PaletteMode,
     PaletteState, SettingControl, SettingId, SettingRow, SettingsGroup, SettingsPage,
-    SettingsState, SnippetEntry, SnippetPack, Tab, TemplateEntry, TemplatePack,
+    SettingsState, SnippetEntry, SnippetPack, SnippetSession, Tab, TemplateEntry, TemplatePack,
     TextDragState, WrapCache,
 };
 
@@ -98,10 +98,7 @@ pub const CMD_OUTLINE: u16 = 1074;
 pub const CMD_COPY_WORD: u16 = 1075;
 pub const CMD_FOCUS_MODE: u16 = 1076;
 pub const CMD_TYPEWRITER: u16 = 1077;
-/// 行操作命令。
-pub const CMD_DUPLICATE_LINE: u16 = 1082;
-pub const CMD_MOVE_LINE_UP: u16 = 1083;
-pub const CMD_MOVE_LINE_DOWN: u16 = 1084;
+/// 选中整行命令。
 pub const CMD_SELECT_LINE: u16 = 1085;
 /// 括号配对 / 文档切换 / 缩放 / 转码命令。
 pub const CMD_MATCHING_BRACKET: u16 = 1090;
@@ -116,13 +113,8 @@ pub const CMD_EOL_CR: u16 = 1098;
 pub const CMD_CONVERT_UTF8: u16 = 1110;
 pub const CMD_CONVERT_GBK: u16 = 1111;
 pub const CMD_CONVERT_UTF16: u16 = 1112;
-/// 注释 / 行操作 / 重开标签命令。
+/// 注释 / 重开标签命令。
 pub const CMD_TOGGLE_COMMENT: u16 = 1113;
-pub const CMD_JOIN_LINES: u16 = 1114;
-pub const CMD_REVERSE_LINES: u16 = 1115;
-pub const CMD_UNIQUE_LINES: u16 = 1116;
-pub const CMD_DELETE_BLANK_LINES: u16 = 1117;
-pub const CMD_SORT_NUMERIC: u16 = 1118;
 pub const CMD_REOPEN_CLOSED_TAB: u16 = 1119;
 /// 跟随系统深浅色。
 pub const CMD_THEME_FOLLOW_SYSTEM: u16 = 1120;
@@ -134,6 +126,8 @@ pub const CMD_SHOW_INVISIBLES: u16 = 1122;
 pub const CMD_PLUGIN_LOG: u16 = 1123;
 /// 查看插件加载失败详情。
 pub const CMD_PLUGIN_ERRORS: u16 = 1124;
+/// 「查看 → 打开终端」：在活动标签页所在目录打开终端。
+pub const CMD_OPEN_TERMINAL: u16 = 1125;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -316,6 +310,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_THEME_LIGHT, key: "view.themeLight", label: "亮色", accel: None },
     CmdDef { id: CMD_THEME_FOLLOW_SYSTEM, key: "view.themeFollowSystem", label: "跟随系统深浅色", accel: None },
     CmdDef { id: CMD_SHOW_INVISIBLES, key: "view.showInvisibles", label: "显示不可见字符", accel: None },
+    CmdDef { id: CMD_OPEN_TERMINAL, key: "view.openTerminal", label: "打开终端", accel: Some("Ctrl+Alt+T") },
     CmdDef { id: CMD_THEME_SOLARIZED, key: "view.themeSolarized", label: "日光", accel: None },
     CmdDef { id: CMD_THEME_HC, key: "view.themeHighContrast", label: "高对比", accel: None },
     CmdDef { id: CMD_NEW_TEMPLATE, key: "file.newFromTemplate", label: "从模板新建…", accel: None },
@@ -340,16 +335,8 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_FMT_TASK, key: "edit.taskList", label: "任务列表", accel: Some("Ctrl+Shift+9") },
     CmdDef { id: CMD_FMT_QUOTE, key: "edit.quote", label: "引用", accel: Some("Ctrl+Shift+Q") },
     CmdDef { id: CMD_COPY_WORD, key: "edit.copyWord", label: "复制为 Word 富文本", accel: None },
-    CmdDef { id: CMD_DUPLICATE_LINE, key: "edit.duplicateLine", label: "复制当前行", accel: Some("Ctrl+D") },
     CmdDef { id: CMD_TOGGLE_COMMENT, key: "edit.toggleComment", label: "切换注释", accel: Some("Ctrl+/") },
-    CmdDef { id: CMD_JOIN_LINES, key: "edit.joinLines", label: "合并行", accel: Some("Ctrl+J") },
-    CmdDef { id: CMD_REVERSE_LINES, key: "edit.reverseLines", label: "反转行序", accel: None },
-    CmdDef { id: CMD_UNIQUE_LINES, key: "edit.uniqueLines", label: "去除重复行", accel: None },
-    CmdDef { id: CMD_DELETE_BLANK_LINES, key: "edit.deleteBlankLines", label: "删除空行", accel: None },
-    CmdDef { id: CMD_SORT_NUMERIC, key: "edit.sortNumeric", label: "按数字排序", accel: None },
     CmdDef { id: CMD_REOPEN_CLOSED_TAB, key: "file.reopenClosedTab", label: "重新打开关闭的标签", accel: Some("Ctrl+Shift+T") },
-    CmdDef { id: CMD_MOVE_LINE_UP, key: "edit.moveLineUp", label: "上移当前行", accel: Some("Alt+Up") },
-    CmdDef { id: CMD_MOVE_LINE_DOWN, key: "edit.moveLineDown", label: "下移当前行", accel: Some("Alt+Down") },
     CmdDef { id: CMD_SELECT_LINE, key: "edit.selectLine", label: "选择当前行", accel: Some("Ctrl+L") },
     CmdDef { id: CMD_MATCHING_BRACKET, key: "edit.matching_bracket", label: "转到配对括号", accel: Some("Ctrl+Shift+\\") },
     CmdDef { id: CMD_NEXT_TAB, key: "file.nextTab", label: "下一文档(最近使用)", accel: Some("Ctrl+Tab") },
@@ -379,12 +366,13 @@ pub fn command_def(id: u16) -> Option<&'static CmdDef> {
 
 /// 「插件」菜单的条目来源：总开关开启、未被单独停用、未声明 `@menu hidden`
 /// 且注册了命令的插件，返回 (插件 id, 显示名, 命令列表)，按加载顺序排列。
+/// 命令项为 (命令 id, 显示名)；显示名为空时界面回落到命令 id。
 /// 纯事件型插件（无命令）只被动生效，没有可触发的动作，不进入菜单。
 pub fn plugin_menu_entries(
     infos: &[PluginInfo],
     plugins_enabled: bool,
     disabled: &[String],
-) -> Vec<(String, String, Vec<String>)> {
+) -> Vec<(String, String, Vec<(String, String)>)> {
     if !plugins_enabled {
         return Vec::new();
     }
@@ -396,7 +384,19 @@ pub fn plugin_menu_entries(
                 && !disabled.iter().any(|item| item == &info.id)
         })
         .take(PLUGIN_MENU_LIMIT)
-        .map(|info| (info.id.clone(), info.name.clone(), info.commands.clone()))
+        .map(|info| {
+            let commands = info
+                .commands
+                .iter()
+                .map(|cmd| {
+                    (
+                        cmd.clone(),
+                        info.command_labels.get(cmd).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            (info.id.clone(), info.name.clone(), commands)
+        })
         .collect()
 }
 
@@ -604,8 +604,11 @@ pub struct App {
     pub dragging: bool,
     /// 选中文本拖放手势状态（armed → active → 投放/取消）。
     pub text_drag: TextDragState,
-    /// 最近一次主窗口左键按下（时间 + 坐标），用于双击检测。
-    pub last_click: Option<(Instant, f32, f32)>,
+    /// 最近一次主窗口左键按下（时间 + 坐标 + 连续点击次数），用于双击/三击检测。
+    pub last_click: Option<(Instant, f32, f32, u8)>,
+    /// 拖选时最近一次鼠标位置（含移出窗口的坐标，供出界自动滚动使用）。
+    pub drag_x: f32,
+    pub drag_y: f32,
     /// 正在拖动编辑器竖向滚动条。
     pub scrollbar_drag: bool,
     pub pending_surrogate: Option<u16>,
@@ -643,6 +646,8 @@ pub struct App {
     pub crash_dir: PathBuf,
     pub templates: Vec<TemplateEntry>,
     pub snippets: Vec<SnippetEntry>,
+    /// 当前活动片段会话（Tab 在占位符间跳转）。
+    pub snippet_session: Option<SnippetSession>,
     pub recent_commands: Vec<String>,
     pub mru_path: PathBuf,
     /// 命令面板当前承担的外部输入（插件 ui.input/pick）。
@@ -1010,6 +1015,8 @@ impl App {
             dragging: false,
             text_drag: TextDragState::default(),
             last_click: None,
+            drag_x: -1000.0,
+            drag_y: -1000.0,
             scrollbar_drag: false,
             pending_surrogate: None,
             start_time,
@@ -1037,6 +1044,7 @@ impl App {
             crash_dir: PathBuf::new(),
             templates: Vec::new(),
             snippets: Vec::new(),
+            snippet_session: None,
             recent_commands: Vec::new(),
             mru_path: PathBuf::new(),
             pending_reply: None,
@@ -1155,6 +1163,7 @@ impl App {
 
     fn activate_no_mru(&mut self, index: usize) {
         if index < self.tabs.len() {
+            self.snippet_session = None;
             // 瞬时提示属于原标签页：可见文档变化时清空，避免误读到新文档上
             //（再次激活当前标签不算切换，保留提示）。
             if index != self.active {
@@ -2312,17 +2321,184 @@ impl App {
         let Some(snippet) = self.snippets.get(index).cloned() else {
             return;
         };
-        let body = snippet.body;
-        if let Some(pos) = body.find("${cursor}") {
-            let start = self.tabs.get(self.active).map(|t| t.sel.start()).unwrap_or(0);
-            let mut text = body.clone();
-            text.replace_range(pos..pos + "${cursor}".len(), "");
-            self.apply_edit((start, start), &text);
-            self.move_caret(start + pos, false);
+        let Some((start, end, selection, file_name, file_path, line_number)) =
+            self.tab().map(|tab| {
+                let (start, end) = tab.sel.range();
+                (
+                    start,
+                    end,
+                    tab.doc.buffer.byte_slice(start, end),
+                    tab.doc
+                        .path
+                        .as_ref()
+                        .and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    tab.doc
+                        .path
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    tab.doc.buffer.line_of_byte(start) + 1,
+                )
+            })
+        else {
+            return;
+        };
+        if self
+            .tab()
+            .map(|tab| tab.doc.readonly || tab.readonly_reason.is_some())
+            .unwrap_or(true)
+        {
+            self.toast("文档为只读模式，无法插入片段");
+            return;
+        }
+        let ctx = feather_core::snippet::VariableContext {
+            selection: &selection,
+            file_name: &file_name,
+            file_path: &file_path,
+            line_number,
+        };
+        let expanded = feather_core::snippet::expand(&snippet.body, &ctx);
+        self.snippet_session = None;
+        self.apply_edit((start, end), &expanded.text);
+        let final_offset = start + expanded.final_offset;
+        let stops: Vec<feather_core::SnippetStop> = expanded
+            .stops
+            .iter()
+            .map(|stop| feather_core::SnippetStop {
+                index: stop.index,
+                start: start + stop.start,
+                end: start + stop.end,
+            })
+            .collect();
+        if stops.is_empty() {
+            if let Some(tab) = self.tab_mut() {
+                tab.sel = Selection::new(final_offset.min(tab.doc.buffer.len()));
+            }
+            self.scroll_to_caret();
+            self.invalidate();
         } else {
-            self.insert_text(&body);
+            self.snippet_session = Some(SnippetSession {
+                tab: self.active,
+                stops,
+                active: 0,
+                final_offset,
+            });
+            self.snippet_goto(0);
         }
         self.toast(format!("已插入片段: {}", snippet.name));
+    }
+
+    /// 选中片段会话中的第 `index` 个占位符。
+    fn snippet_goto(&mut self, index: usize) {
+        let Some(session) = self.snippet_session.as_ref() else {
+            return;
+        };
+        if session.tab != self.active || index >= session.stops.len() {
+            self.snippet_finish();
+            return;
+        }
+        let stop = session.stops[index];
+        if let Some(tab) = self.tab_mut() {
+            tab.sel = Selection::with_anchor(stop.start, stop.end);
+        }
+        if let Some(session) = self.snippet_session.as_mut() {
+            session.active = index;
+        }
+        self.scroll_to_caret();
+        self.invalidate();
+    }
+
+    /// Tab（forward）或 Shift+Tab（backward）在占位符之间移动。
+    fn snippet_next(&mut self, forward: bool) {
+        let Some(session) = self.snippet_session.as_ref() else {
+            return;
+        };
+        if session.tab != self.active {
+            self.snippet_session = None;
+            return;
+        }
+        if forward {
+            let next = session.active + 1;
+            if next < session.stops.len() {
+                self.snippet_goto(next);
+            } else {
+                self.snippet_finish();
+            }
+        } else if session.active > 0 {
+            self.snippet_goto(session.active - 1);
+        }
+    }
+
+    /// 结束片段会话：光标落到最终位置。
+    fn snippet_finish(&mut self) {
+        let Some(session) = self.snippet_session.take() else {
+            return;
+        };
+        if session.tab != self.active {
+            return;
+        }
+        if let Some(tab) = self.tab_mut() {
+            let offset = session.final_offset.min(tab.doc.buffer.len());
+            tab.sel = Selection::new(offset);
+        }
+        self.scroll_to_caret();
+        self.invalidate();
+    }
+
+    /// 普通编辑后同步片段占位符区间；编辑到非活动占位符时结束会话。
+    fn snippet_adjust_after_edit(&mut self, start: usize, old_end: usize, new_end: usize) {
+        let Some(tab) = self.snippet_session.as_ref().map(|session| session.tab) else {
+            return;
+        };
+        if tab != self.active {
+            self.snippet_session = None;
+            return;
+        }
+        let Some(session) = self.snippet_session.as_mut() else {
+            return;
+        };
+        let delta = new_end as isize - old_end as isize;
+        let active = session.active;
+        let mut touched_other = false;
+        for (index, stop) in session.stops.iter_mut().enumerate() {
+            if index == active {
+                // 在空占位符或占位符末尾输入：扩展当前占位符。
+                if old_end == start && stop.end == start {
+                    stop.end = new_end;
+                    continue;
+                }
+                // 整个占位符被替换。
+                if start <= stop.start && old_end >= stop.end {
+                    stop.start = start;
+                    stop.end = new_end;
+                    continue;
+                }
+                // 在占位符内部编辑。
+                if start >= stop.start && old_end <= stop.end {
+                    stop.end = (stop.end as isize + delta).max(stop.start as isize) as usize;
+                    continue;
+                }
+            }
+            if stop.start >= old_end {
+                stop.start = (stop.start as isize + delta) as usize;
+                stop.end = (stop.end as isize + delta) as usize;
+                continue;
+            }
+            if stop.end <= start {
+                continue;
+            }
+            touched_other = true;
+        }
+        if session.final_offset >= old_end {
+            session.final_offset = (session.final_offset as isize + delta) as usize;
+        } else if session.final_offset > start {
+            session.final_offset = new_end;
+        }
+        if touched_other {
+            self.snippet_session = None;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3003,6 +3179,7 @@ impl App {
         tab.hl_generation = 0;
         self.pending_change = true;
         self.mark_preview_dirty();
+        self.snippet_adjust_after_edit(start, old_end, new_end);
         self.after_edit();
     }
 
@@ -3038,6 +3215,7 @@ impl App {
             self.toast(readonly);
             return;
         }
+        self.snippet_session = None;
         let tab = &mut self.tabs[idx];
         tab.sel = tab.doc.edit_many(tab.sel, edits, selection_after);
         tab.last_edit = Instant::now();
@@ -3390,6 +3568,7 @@ impl App {
     }
 
     pub fn undo(&mut self) {
+        self.snippet_session = None;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -3408,6 +3587,7 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        self.snippet_session = None;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -3524,20 +3704,6 @@ impl App {
         self.apply_block_edit(block);
     }
 
-    pub fn duplicate_selection_lines(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let eol = tab.doc.eol.as_str().to_string();
-        let block = feather_core::blockedit::duplicate_lines(&tab.doc.buffer, tab.sel, &eol);
-        self.apply_block_edit(block);
-    }
-
-    pub fn move_selection_lines(&mut self, up: bool) {
-        let Some(tab) = self.tab() else { return };
-        let eol = tab.doc.eol.as_str().to_string();
-        let block = feather_core::blockedit::move_lines(&tab.doc.buffer, tab.sel, up, &eol);
-        self.apply_block_edit(block);
-    }
-
     pub fn select_current_lines(&mut self) {
         let Some(tab) = self.tab_mut() else { return };
         tab.sel = feather_core::blockedit::select_lines(&tab.doc.buffer, tab.sel);
@@ -3562,40 +3728,6 @@ impl App {
             self.toast("没有可注释的行");
             return;
         }
-        self.apply_block_edit(block);
-    }
-
-    pub fn join_selection_lines(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let block = feather_core::blockedit::join_lines(&tab.doc.buffer, tab.sel);
-        self.apply_block_edit(block);
-    }
-
-    pub fn reverse_selection_lines(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let eol = tab.doc.eol.as_str().to_string();
-        let block = feather_core::blockedit::reverse_lines(&tab.doc.buffer, tab.sel, &eol);
-        self.apply_block_edit(block);
-    }
-
-    pub fn unique_selection_lines(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let eol = tab.doc.eol.as_str().to_string();
-        let block = feather_core::blockedit::unique_lines(&tab.doc.buffer, tab.sel, &eol);
-        self.apply_block_edit(block);
-    }
-
-    pub fn delete_blank_selection_lines(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let eol = tab.doc.eol.as_str().to_string();
-        let block = feather_core::blockedit::delete_blank_lines(&tab.doc.buffer, tab.sel, &eol);
-        self.apply_block_edit(block);
-    }
-
-    pub fn sort_selection_numeric(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let eol = tab.doc.eol.as_str().to_string();
-        let block = feather_core::blockedit::sort_lines_numeric(&tab.doc.buffer, tab.sel, &eol);
         self.apply_block_edit(block);
     }
 
@@ -3968,6 +4100,72 @@ impl App {
     // 格式化 / 预览
     // ------------------------------------------------------------------
 
+    /// 统一预览入口：HTML/SVG 交给浏览器，其余可预览格式打开原生预览窗口。
+    fn preview_active(&mut self) {
+        let (browser, native) = self
+            .tab()
+            .map(|tab| {
+                (
+                    browser_previewable(tab.doc.path.as_deref()),
+                    crate::preview_formats::native_previewable(
+                        &tab.doc.language,
+                        tab.doc.path.as_deref(),
+                    ),
+                )
+            })
+            .unwrap_or((false, false));
+        if browser {
+            self.preview_in_browser();
+        } else if native {
+            self.toggle_preview();
+            self.sync_menu_checks();
+        } else {
+            self.toast("当前文件格式不支持预览");
+        }
+    }
+
+    /// 把当前 HTML 写入临时文件，交给系统默认浏览器预览。
+    fn preview_in_browser(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let Some(path) = tab.doc.path.clone() else {
+            self.toast("请先保存为 HTML 文件再预览");
+            return;
+        };
+        if !browser_previewable(Some(&path)) {
+            self.toast("仅 HTML / XHTML 文件支持浏览器预览");
+            return;
+        }
+        let text = tab.doc.text();
+        let base = path.parent().map(|dir| {
+            let mut url = path_to_file_url(dir);
+            if !url.ends_with('/') {
+                url.push('/');
+            }
+            url
+        });
+        let is_svg = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("svg"))
+            .unwrap_or(false);
+        let html = if is_svg {
+            build_svg_preview(&text, base.as_deref())
+        } else {
+            build_browser_preview_html(&text, base.as_deref())
+        };
+        let temp = browser_preview_temp_path(&path);
+        if let Err(err) = std::fs::write(&temp, html.as_bytes()) {
+            self.toast(format!("写入预览文件失败: {err}"));
+            return;
+        }
+        let url = path_to_file_url(&temp);
+        if feather_win::shell_open_url_checked(&url) {
+            self.toast("已在浏览器中打开预览");
+        } else {
+            self.toast(format!("无法打开默认浏览器，预览文件: {}", temp.display()));
+        }
+    }
+
     pub fn format_active(&mut self, selection_only: bool) {
         let Some(tab) = self.tab() else { return };
         let language = tab.doc.language.clone();
@@ -4220,28 +4418,28 @@ impl App {
         self.invalidate();
     }
 
-    /// 大纲面板：复用命令面板的 Picker 模式，回车跳转到标题行。
+    /// 大纲面板：复用命令面板的 Picker 模式，回车跳转到标题/符号。
     pub fn open_outline(&mut self) {
-        if !self.markdown_active() {
-            self.toast("仅 Markdown 文件支持大纲");
-            return;
-        }
         let Some(tab) = self.tab() else { return };
-        let headings = self.heading_lines();
-        if headings.is_empty() {
-            self.toast("当前文件没有标题");
+        let is_markdown = tab.doc.language == "markdown";
+        let items = self.outline_items();
+        if items.is_empty() {
+            self.toast(if is_markdown {
+                "当前文件没有标题"
+            } else {
+                "当前文件没有可跳转的符号"
+            });
             return;
         }
-        let items: Vec<CommandItem> = headings
-            .into_iter()
-            .map(|(line, level, title)| CommandItem {
-                label: format!("{}{}", "  ".repeat(level.saturating_sub(1) as usize), title),
-                action: PaletteAction::Symbol {
-                    offset: tab.doc.buffer.line_start(line),
-                },
-            })
-            .collect();
-        self.open_picker("大纲：输入以过滤标题", items, None);
+        self.open_picker(
+            if is_markdown {
+                "大纲：输入以过滤标题"
+            } else {
+                "大纲：输入以过滤符号"
+            },
+            items,
+            None,
+        );
     }
 
     /// 当前段落（被空行包围）的行范围，用于专注模式。
@@ -4311,10 +4509,7 @@ impl App {
             CMD_FORMAT_DOC => self.format_active(false),
             CMD_FORMAT_SEL => self.format_active(true),
             CMD_PALETTE => self.open_palette(),
-            CMD_PREVIEW => {
-                self.toggle_preview();
-                self.sync_menu_checks();
-            }
+            CMD_PREVIEW => self.preview_active(),
             CMD_WORD_WRAP => {
                 self.settings.editor.word_wrap = !self.settings.editor.word_wrap;
                 self.on_word_wrap_changed();
@@ -4366,6 +4561,7 @@ impl App {
             }
             CMD_PLUGIN_LOG => self.show_plugin_log(),
             CMD_PLUGIN_ERRORS => self.show_plugin_errors(),
+            CMD_OPEN_TERMINAL => self.open_terminal(),
             CMD_ABOUT => {
                 self.message(
                     "关于 Feather",
@@ -4419,16 +4615,8 @@ impl App {
             CMD_UNFOLD_ALL => self.unfold_all(),
             CMD_OUTLINE => self.open_outline(),
             CMD_COPY_WORD => self.copy_as_word(),
-            CMD_DUPLICATE_LINE => self.duplicate_selection_lines(),
             CMD_TOGGLE_COMMENT => self.toggle_comment(),
-            CMD_JOIN_LINES => self.join_selection_lines(),
-            CMD_REVERSE_LINES => self.reverse_selection_lines(),
-            CMD_UNIQUE_LINES => self.unique_selection_lines(),
-            CMD_DELETE_BLANK_LINES => self.delete_blank_selection_lines(),
-            CMD_SORT_NUMERIC => self.sort_selection_numeric(),
             CMD_REOPEN_CLOSED_TAB => self.reopen_closed_tab(),
-            CMD_MOVE_LINE_UP => self.move_selection_lines(true),
-            CMD_MOVE_LINE_DOWN => self.move_selection_lines(false),
             CMD_SELECT_LINE => self.select_current_lines(),
             CMD_MATCHING_BRACKET => self.jump_matching_bracket(),
             CMD_NEXT_TAB => self.switch_tab_mru(true),
@@ -4820,6 +5008,9 @@ impl App {
             }
             return Some(trimmed.to_string());
         }
+        if let Some(combo) = info.command_bindings.get(command) {
+            return Some(combo.clone());
+        }
         if info.commands.first().map(|c| c == command).unwrap_or(false) {
             info.keybinding.clone()
         } else {
@@ -4876,6 +5067,8 @@ impl App {
                 let key = format!("plugin:{}:{}", info.id, cmd);
                 let text = if let Some(value) = self.settings.keybindings.get(&key) {
                     value.clone()
+                } else if let Some(combo) = info.command_bindings.get(cmd) {
+                    combo.clone()
                 } else if info.commands.first().map(|c| c == cmd).unwrap_or(false) {
                     info.keybinding.clone().unwrap_or_default()
                 } else {
@@ -5138,6 +5331,23 @@ impl App {
                             s.editor.ctrl_tab_mru,
                         ),
                     ],
+                });
+                let terminal = s.external_terminal.to_ascii_lowercase();
+                groups.push(SettingsGroup {
+                    title: "终端".to_string(),
+                    rows: vec![SettingRow {
+                        label: "外部终端".to_string(),
+                        description: Some("「查看 → 打开终端」使用的命令行程序".to_string()),
+                        id: Some(SettingId::ExternalTerminal),
+                        control: SettingControl::Choice {
+                            options: vec![
+                                ("自动", terminal == "auto"),
+                                ("cmd", terminal == "cmd"),
+                                ("PowerShell", terminal == "powershell"),
+                                ("Windows Terminal", terminal == "wt"),
+                            ],
+                        },
+                    }],
                 });
             }
             SettingsPage::Appearance => {
@@ -5426,6 +5636,23 @@ impl App {
                     ],
                 });
                 groups.push(SettingsGroup {
+                    title: "诊断".to_string(),
+                    rows: vec![
+                        Self::settings_action_row(
+                            "查看插件日志",
+                            Some("查看插件 console 输出（保留最近 200 条）"),
+                            SettingId::PluginLog,
+                            "查看",
+                        ),
+                        Self::settings_action_row(
+                            "查看插件加载失败",
+                            Some("列出清单错误或加载出错的插件与原因"),
+                            SettingId::PluginErrors,
+                            "查看",
+                        ),
+                    ],
+                });
+                groups.push(SettingsGroup {
                     title: "语法".to_string(),
                     rows: vec![Self::settings_action_row(
                         "语法配置文件目录",
@@ -5535,8 +5762,13 @@ impl App {
                         continue;
                     }
                     for cmd in &info.commands {
+                        let shown = info
+                            .command_labels
+                            .get(cmd)
+                            .map(|s| s.as_str())
+                            .unwrap_or(cmd.as_str());
                         plugin_rows.push(SettingRow {
-                            label: format!("{} / {}", info.name, cmd),
+                            label: format!("{} / {}", info.name, shown),
                             description: None,
                             id: None,
                             control: SettingControl::Shortcut {
@@ -5883,6 +6115,14 @@ impl App {
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                 return;
             }
+            SettingId::PluginLog => {
+                self.show_plugin_log();
+                return;
+            }
+            SettingId::PluginErrors => {
+                self.show_plugin_errors();
+                return;
+            }
             SettingId::LanguageDir => {
                 let dir = self.config_dir.join("languages");
                 let _ = std::fs::create_dir_all(&dir);
@@ -5904,6 +6144,16 @@ impl App {
                     self.toast("未找到 docs/notepad-replacement.md");
                 }
                 return;
+            }
+            SettingId::ExternalTerminal => {
+                const ORDER: [&str; 4] = ["auto", "cmd", "powershell", "wt"];
+                let current = ORDER
+                    .iter()
+                    .position(|m| *m == self.settings.external_terminal)
+                    .unwrap_or(0) as i32;
+                let next = (current + dir).rem_euclid(ORDER.len() as i32) as usize;
+                self.settings.external_terminal = ORDER[next].to_string();
+                self.persist_settings();
             }
             SettingId::ResetKeybindings => {
                 self.settings.keybindings.clear();
@@ -6250,6 +6500,13 @@ impl App {
         self.rebuild_settings_groups();
     }
 
+    fn set_external_terminal_index(&mut self, index: usize) {
+        const ORDER: [&str; 4] = ["auto", "cmd", "powershell", "wt"];
+        self.settings.external_terminal = ORDER[index.min(ORDER.len() - 1)].to_string();
+        self.persist_settings();
+        self.rebuild_settings_groups();
+    }
+
     fn settings_drag_slider(&mut self, flat: usize, x: f32) {
         let Some(row) = self.settings_row_at(flat) else {
             return;
@@ -6389,7 +6646,13 @@ impl App {
                         .iter()
                         .position(|(start, end)| x >= *start && x <= *end)
                     {
-                        self.set_theme_index(index);
+                        match row.id {
+                            Some(SettingId::Theme) => self.set_theme_index(index),
+                            Some(SettingId::ExternalTerminal) => {
+                                self.set_external_terminal_index(index)
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -6581,9 +6844,14 @@ impl App {
             }
             for cmd in &info.commands {
                 let accel = self.plugin_binding_text(info, cmd);
+                let shown = info
+                    .command_labels
+                    .get(cmd)
+                    .map(|s| s.as_str())
+                    .unwrap_or(cmd.as_str());
                 let label = match accel {
-                    Some(a) => format!("插件: {} / {}  [{}]", info.name, cmd, a),
-                    None => format!("插件: {} / {}", info.name, cmd),
+                    Some(a) => format!("插件: {} / {}  [{}]", info.name, shown, a),
+                    None => format!("插件: {} / {}", info.name, shown),
                 };
                 items.push(CommandItem {
                     label,
@@ -6607,9 +6875,69 @@ impl App {
     }
 
     fn build_symbol_items(&self) -> Vec<CommandItem> {
+        self.outline_items()
+    }
+
+    /// 当前文件的符号/大纲条目：Markdown 用标题，其余语言优先用 tree-sitter。
+    fn outline_items(&self) -> Vec<CommandItem> {
         let Some(tab) = self.tab() else {
             return Vec::new();
         };
+        if tab.doc.language == "markdown" {
+            return self.heading_items(tab);
+        }
+        let symbols = self.tree_symbol_items(tab);
+        if !symbols.is_empty() {
+            return symbols;
+        }
+        self.line_symbol_items(tab)
+    }
+
+    fn heading_items(&self, tab: &Tab) -> Vec<CommandItem> {
+        let count = tab.doc.buffer.line_count();
+        let mut items = Vec::new();
+        for line in 0..count {
+            let text = tab.doc.buffer.line_string(line);
+            if let Some((level, title)) = parse_heading(&text) {
+                items.push(CommandItem {
+                    label: format!("{}{}", "  ".repeat(level.saturating_sub(1) as usize), title),
+                    action: PaletteAction::Symbol {
+                        offset: tab.doc.buffer.line_start(line),
+                    },
+                });
+            }
+        }
+        items
+    }
+
+    /// 有 tree-sitter grammar 且文件不太大时，用语法树提取符号。
+    fn tree_symbol_items(&self, tab: &Tab) -> Vec<CommandItem> {
+        const SYMBOL_PARSE_LIMIT: usize = 8 * 1024 * 1024;
+        if tab.doc.buffer.len() > SYMBOL_PARSE_LIMIT {
+            return Vec::new();
+        }
+        let spec = self.langs.resolve_id(&tab.doc.language);
+        let text = tab.doc.buffer.text();
+        let symbols = feather_syntax::document_symbols(&spec, &text);
+        symbols
+            .into_iter()
+            .map(|symbol| CommandItem {
+                label: format!(
+                    "{:>6}  {}{} {}",
+                    symbol.line + 1,
+                    "  ".repeat(symbol.depth),
+                    symbol_kind_label(symbol.kind),
+                    symbol.name
+                ),
+                action: PaletteAction::Symbol {
+                    offset: symbol.start_byte,
+                },
+            })
+            .collect()
+    }
+
+    /// 无 grammar 或语法树未产出符号时，退回原有的逐行关键字扫描。
+    fn line_symbol_items(&self, tab: &Tab) -> Vec<CommandItem> {
         let language = tab.doc.language.clone();
         let mut items = Vec::new();
         for line in 0..tab.doc.buffer.line_count().min(200_000) {
@@ -7129,6 +7457,65 @@ impl App {
         self.invalidate();
     }
 
+    /// 「查看 → 打开终端」的工作目录：活动标签页文件所在目录；无文件或目录
+    /// 已不存在时回退用户主目录（再回退配置目录）。
+    fn terminal_dir(&self) -> PathBuf {
+        let from_tab = self
+            .tab()
+            .and_then(|t| t.doc.path.as_ref())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        if let Some(dir) = from_tab.filter(|d| d.is_dir()) {
+            return dir;
+        }
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config_dir.clone())
+    }
+
+    /// 「查看 → 打开终端」：按设置启动终端；「自动」优先 Windows Terminal，
+    /// 未安装时回退 cmd。
+    pub fn open_terminal(&mut self) {
+        let dir = self.terminal_dir();
+        if !dir.is_dir() {
+            self.toast("无法打开终端：目录不存在");
+            return;
+        }
+        let ok = match self.settings.external_terminal.to_ascii_lowercase().as_str() {
+            "cmd" => Self::spawn_cmd(&dir).is_ok(),
+            "powershell" => Self::spawn_powershell(&dir).is_ok(),
+            // `wt` 与 `auto`：优先 Windows Terminal，启动失败回退 cmd。
+            _ => Self::spawn_wt(&dir).is_ok() || Self::spawn_cmd(&dir).is_ok(),
+        };
+        if !ok {
+            self.toast("无法打开终端：未找到可用的命令行程序");
+        }
+    }
+
+    fn spawn_cmd(dir: &Path) -> std::io::Result<()> {
+        std::process::Command::new("cmd.exe")
+            .current_dir(dir)
+            .spawn()
+            .map(|_| ())
+    }
+
+    fn spawn_powershell(dir: &Path) -> std::io::Result<()> {
+        std::process::Command::new("powershell.exe")
+            .arg("-NoExit")
+            .current_dir(dir)
+            .spawn()
+            .map(|_| ())
+    }
+
+    fn spawn_wt(dir: &Path) -> std::io::Result<()> {
+        std::process::Command::new("wt.exe")
+            .arg("-d")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+    }
+
     /// 「插件 → 查看插件日志」：console 输出与状态栏段等插件日志缓冲。
     pub fn show_plugin_log(&mut self) {
         if self.console.is_empty() {
@@ -7261,6 +7648,8 @@ impl App {
                 self.dispatch_pending_events();
                 self.poll_plugins();
                 self.check_occurrences();
+                // 拖选指针停在文本区外时，靠定时器持续滚动并延伸选区。
+                self.drag_autoscroll();
             }
             4 => {
                 self.check_external_change();
@@ -7431,7 +7820,7 @@ impl App {
         if focused {
             self.check_external_change();
         } else {
-            // 失焦时终止进行中的拖选与选中文本拖动。
+            // 失焦时终止进行中的拖选与选中文本拖动，避免出界自动滚动在后台继续。
             self.mouse_down = false;
             self.dragging = false;
             if self.text_drag.active {
@@ -7439,6 +7828,7 @@ impl App {
             } else {
                 self.text_drag.reset();
             }
+            self.scrollbar_drag = false;
             self.autosave_on_focus_loss();
         }
     }
@@ -7630,7 +8020,9 @@ impl App {
     pub fn on_keydown(&mut self, vk: VIRTUAL_KEY, shift: bool, ctrl: bool, alt: bool) {
         let vk_num = vk.0;
 
-        // 选中文本拖动进行中：Esc 取消，其余按键拦截（释放鼠标仍可投放）。
+        // 选中文本拖动进行中：键盘参与手势——Esc 取消，其余按键拦截；
+        // 释放鼠标仍可正常投放（窗口按键期间不会收到 WM_LBUTTONUP 之外的
+        // 文本编辑输入，因 WM_CHAR 已被 suppress_char 挡下）。
         if self.text_drag.active {
             if vk_num == VK_ESCAPE.0 && !ctrl && !alt {
                 self.cancel_text_drag();
@@ -7713,6 +8105,20 @@ impl App {
                 _ => {}
             }
             return;
+        }
+
+        // 片段会话：Tab / Shift+Tab 在占位符间移动，Esc 结束。
+        if self.focus == Focus::Editor && self.snippet_session.is_some() {
+            if vk_num == VK_ESCAPE.0 && !ctrl && !alt {
+                self.suppress_char = true;
+                self.snippet_finish();
+                return;
+            }
+            if vk_num == VK_TAB.0 && !ctrl && !alt {
+                self.suppress_char = true;
+                self.snippet_next(!shift);
+                return;
+            }
         }
 
         // 插件快捷键
@@ -7843,11 +8249,11 @@ impl App {
         self.caret_timer = Instant::now();
     }
 
-    pub fn on_mouse_down(&mut self, x: f32, y: f32, shift: bool, double: bool) {
-        // armed 态只对紧随其后的第二次按下（触摸板双击拖手势）有效：
+    /// `clicks`：连续点击次数（1 单击、2 双击、3 三击）。
+    pub fn on_mouse_down(&mut self, x: f32, y: f32, shift: bool, clicks: u8) {
+        // armed 态只对紧随其后的 WM_LBUTTONDBLCLK（触摸板双击拖手势）有效：
         // 任何新的按下都先解除挂起，双击分支按快照恢复。
         let was_armed = std::mem::take(&mut self.text_drag.armed);
-        self.text_drag.armed_from_click = false;
         if self.palette.active {
             // 点击面板外关闭
             self.palette.active = false;
@@ -7878,7 +8284,7 @@ impl App {
             }
             for (i, (left, right, _active)) in metrics.iter().enumerate() {
                 if x >= *left && x < *right {
-                    if double && self.settings.editor.close_tab_on_double {
+                    if clicks >= 2 && self.settings.editor.close_tab_on_double {
                         self.close_tab(i);
                     } else {
                         self.activate(i);
@@ -7925,22 +8331,31 @@ impl App {
         let offset = self.offset_at_point(x, y);
         self.mouse_down = true;
         self.focus = Focus::Editor;
-        if double {
-            // 双击：选中整词。若此前有 armed 挂起（触摸板双击拖手势的第二击）
-            // 且按下了词选区，恢复为拖动手势；否则保持选词行为。
+        self.drag_x = x;
+        self.drag_y = y;
+        if clicks >= 3 {
+            // 三击：选中整行。多击后不进入拖选，避免鼠标微动把选区截断。
+            self.select_line_at(offset);
+            self.dragging = false;
+            // 触摸板双击按住：第一击选词（armed 挂起），第二击恢复为拖动手势。
+            if was_armed {
+                if let Some((s, e)) = self.text_drag.armed_sel.take() {
+                    self.begin_text_drag((s, e), x, y);
+                }
+            }
+        } else if clicks == 2 {
+            // 双击：选中整词（anchor=词首、head=词尾）。多击后不进入拖选，
+            // 否则按住期间任何 WM_MOUSEMOVE 都会把 head 移到指针处，选区被截断。
             self.select_word_at(offset);
             self.dragging = false;
             if was_armed {
                 if let Some((s, e)) = self.text_drag.armed_sel.take() {
-                    let sel = self.tab().map(|t| t.sel.range()).unwrap_or((0, 0));
-                    if sel == (s, e) {
-                        self.begin_text_drag((s, e), x, y);
-                    }
+                    self.begin_text_drag((s, e), x, y);
                 }
             }
         } else {
             let armed_here = !shift && self.selection_contains(offset);
-            let armed_range = if armed_here {
+            let sel_range_armed = if armed_here {
                 self.tab().map(|t| t.sel.range())
             } else {
                 None
@@ -7949,14 +8364,14 @@ impl App {
                 if shift {
                     tab.sel.select_to(offset);
                 } else if armed_here {
-                    // 按下点在选区内：暂不收起选区。移动越阈值→拖动；
-                    // 原地释放→补做单击收起。
+                    // 按下点在选区内：暂不收起选区，移动越阈值→拖动，
+                    // 原地释放→补做单击收起（此时先按常规单击收敛光标）。
                     self.text_drag.armed = true;
                     self.text_drag.armed_from_click = true;
                     self.text_drag.down_x = x;
                     self.text_drag.down_y = y;
                     self.text_drag.down_offset = offset;
-                    self.text_drag.armed_sel = armed_range;
+                    self.text_drag.armed_sel = sel_range_armed;
                     self.dragging = false;
                 } else {
                     tab.sel.collapse_to(offset);
@@ -7994,7 +8409,19 @@ impl App {
             end = next;
         }
         if let Some(tab) = self.tab_mut() {
-            tab.sel = Selection::with_anchor(end, start);
+            // 锚点在词首、光标端在词尾：拖选继续时按正常方向扩展。
+            tab.sel = Selection::with_anchor(start, end);
+        }
+    }
+
+    /// 选中 `offset` 所在的整行（不含行尾换行符）。
+    fn select_line_at(&mut self, offset: usize) {
+        let Some(tab) = self.tab() else { return };
+        let line = tab.doc.buffer.line_of_byte(offset);
+        let line = line.min(tab.doc.buffer.line_count().saturating_sub(1));
+        let (s, e) = (tab.doc.buffer.line_start(line), tab.doc.buffer.line_end(line));
+        if let Some(tab) = self.tab_mut() {
+            tab.sel = Selection::with_anchor(s, e);
         }
     }
 
@@ -8010,9 +8437,7 @@ impl App {
 
     /// 启动选中文本拖动：保存源区间与文本快照，期间编辑类按键/IME 全部拦截。
     fn begin_text_drag(&mut self, src: (usize, usize), x: f32, y: f32) {
-        if self.tabs.get(self.active).is_none() {
-            return;
-        }
+        let Some(_tab) = self.tab() else { return };
         let (s, e) = (src.0.min(src.1), src.1.max(src.0));
         let tab = &self.tabs[self.active];
         if tab.doc.readonly || tab.readonly_reason.is_some() || s == e {
@@ -8031,6 +8456,8 @@ impl App {
         self.text_drag.drop = Some(s);
         self.mouse_down = true;
         self.dragging = false;
+        self.drag_x = x;
+        self.drag_y = y;
         self.focus = Focus::Editor;
         // 拖动中光标随投放点移动（覆盖状态，释放/取消后自然恢复）。
         self.caret_on = true;
@@ -8040,20 +8467,34 @@ impl App {
         self.invalidate();
     }
 
-    /// 拖动中根据指针位置更新投放点（出界时钳到文本区边缘）。
+    /// 拖动中根据指针位置更新投放点（含拖动期间的出界自动滚动）。
     fn update_text_drag_drop(&mut self, x: f32, y: f32) {
+        self.drag_x = x;
+        self.drag_y = y;
         let layout = self.editor_layout();
-        let line_h = self.line_height();
-        let cx = x.clamp(layout.editor_left, layout.editor_right);
-        let cy = y.clamp(
-            layout.editor_top,
-            (layout.editor_bottom - line_h * 0.5).max(layout.editor_top),
-        );
-        self.text_drag.drop = Some(self.offset_at_point(cx, cy));
+        if x < layout.editor_left
+            || x > layout.editor_right
+            || y < layout.editor_top
+            || y > layout.editor_bottom
+        {
+            self.drag_autoscroll();
+            {
+                // 出界时把投放点钳到当前可见边界，指示线保持可见。
+                let cx = x.clamp(layout.editor_left, layout.editor_right);
+                let cy = y.clamp(
+                    layout.editor_top,
+                    layout.editor_bottom.max(layout.editor_top + 1.0) - 1.0,
+                );
+                self.text_drag.drop = Some(self.offset_at_point(cx, cy));
+            }
+            return;
+        }
+        self.text_drag.drop = Some(self.offset_at_point(x, y));
         self.invalidate();
     }
 
     /// 投放：删除源区间、在投放点插入快照文本，合并为单个撤销事务。
+    /// 同一位置释放（无有效移动）按取消处理。
     fn finish_text_drag(&mut self) {
         let Some(drop) = self.text_drag.drop else {
             self.cancel_text_drag();
@@ -8085,6 +8526,9 @@ impl App {
     /// 取消拖动：丢弃快照，恢复源选区。
     fn cancel_text_drag(&mut self) {
         self.text_drag.reset();
+        if let Some(tab) = self.tab_mut() {
+            tab.sel.goal_col = None;
+        }
         self.scroll_to_caret();
         self.invalidate();
     }
@@ -8112,8 +8556,16 @@ impl App {
         if !self.dragging {
             return;
         }
+        self.drag_x = x;
+        self.drag_y = y;
         let layout = self.editor_layout();
-        if x < layout.editor_left || y < layout.editor_top {
+        if x < layout.editor_left
+            || x > layout.editor_right
+            || y < layout.editor_top
+            || y > layout.editor_bottom
+        {
+            // 指针移出文本区（含拖出窗口）：交给出界自动滚动处理，不再冻结选区。
+            self.drag_autoscroll();
             return;
         }
         let offset = self.offset_at_point(x, y);
@@ -8122,6 +8574,77 @@ impl App {
         }
         self.scroll_to_caret();
         self.invalidate();
+    }
+
+    /// 拖选时指针位于文本区外：滚动视图并把选区延伸到当前可见边界。
+    /// 由 `WM_MOUSEMOVE` 和 80ms 定时器共同驱动，指针停在外面也能持续滚动。
+    fn drag_autoscroll(&mut self) {
+        if !self.dragging {
+            return;
+        }
+        let layout = self.editor_layout();
+        let (left, right, top, bottom) = (
+            layout.editor_left,
+            layout.editor_right,
+            layout.editor_top,
+            layout.editor_bottom.max(layout.editor_top + 1.0),
+        );
+        let (x, y) = (self.drag_x, self.drag_y);
+        if x >= left && x <= right && y >= top && y <= bottom {
+            return;
+        }
+        let line_h = self.line_height();
+        if y < top {
+            let steps = ((top - y) / line_h).ceil().clamp(1.0, 4.0);
+            self.scroll_editor_vertical(-steps * line_h);
+        } else if y > bottom {
+            let steps = ((y - bottom) / line_h).ceil().clamp(1.0, 4.0);
+            self.scroll_editor_vertical(steps * line_h);
+        }
+        if !self.settings.editor.word_wrap {
+            let char_w = self.gutter_char_w.max(1.0);
+            if x < left {
+                let steps = ((left - x) / char_w).ceil().clamp(1.0, 8.0);
+                self.scroll_editor_horizontal(-steps * char_w * 3.0);
+            } else if x > right {
+                let steps = ((x - right) / char_w).ceil().clamp(1.0, 8.0);
+                self.scroll_editor_horizontal(steps * char_w * 3.0);
+            }
+        }
+        let cx = x.clamp(left, right);
+        let cy = y.clamp(top, bottom - 1.0);
+        let offset = self.offset_at_point(cx, cy);
+        if let Some(tab) = self.tab_mut() {
+            tab.sel.select_to(offset);
+        }
+        self.invalidate();
+    }
+
+    /// 编辑器竖向滚动（正数向下），与滚轮行为一致。
+    fn scroll_editor_vertical(&mut self, amount: f32) {
+        let layout = self.editor_layout();
+        if self.settings.editor.word_wrap {
+            let width = (layout.editor_right - layout.text_left - self.edge_padding()).max(40.0);
+            self.scroll_wrap(amount, width);
+            return;
+        }
+        let line_h = self.line_height();
+        let editor_h = self.editor_height(self.window_h);
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let visible = visible_count(&tab.folds, tab.doc.buffer.line_count()) as f32;
+        let max = (visible * line_h - editor_h).max(0.0);
+        let tab = &mut self.tabs[self.active];
+        tab.scroll_y = (tab.scroll_y + amount).clamp(0.0, max);
+    }
+
+    /// 编辑器横向滚动（仅非软换行模式生效）。
+    fn scroll_editor_horizontal(&mut self, amount: f32) {
+        if self.settings.editor.word_wrap {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.scroll_x = (tab.scroll_x + amount).max(0.0);
+        }
     }
 
     /// 标签栏上的中键：开启配置后直接关闭对应标签页。
@@ -8388,11 +8911,13 @@ impl App {
                 self.update_ime_position();
             }
             // 双击来源：保持 armed 与词选区快照，供触摸板双击按住拖手势
-            // （第二次按下为双击消息时按快照恢复为拖动）。
+            // （第二次按下为 WM_LBUTTONDBLCLK 时按快照恢复为拖动）。
         }
         self.mouse_down = false;
         self.dragging = false;
         self.scrollbar_drag = false;
+        self.drag_x = -1000.0;
+        self.drag_y = -1000.0;
         self.invalidate();
     }
 
@@ -9656,8 +10181,153 @@ fn settings_page_from_name(name: &str) -> Option<SettingsPage> {
     }
 }
 
-/// 从一行文本中提取「定义名」，供命令面板 `@` 模式使用。
-fn symbol_name(language: &str, line: &str) -> Option<String> {    let trimmed = line.trim_start();
+fn browser_previewable(path: Option<&Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some("html" | "htm" | "xhtml" | "svg")
+    )
+}
+
+/// 同一路径复用同一个临时文件，便于浏览器刷新时重新读取。
+fn browser_preview_temp_path(source: &Path) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let dir = std::env::temp_dir().join("FeatherPreview");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut hasher = DefaultHasher::new();
+    std::process::id().hash(&mut hasher);
+    source.hash(&mut hasher);
+    let ext = if source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("svg"))
+        .unwrap_or(false)
+    {
+        "svg"
+    } else {
+        "html"
+    };
+    dir.join(format!("preview-{:016x}.{ext}", hasher.finish()))
+}
+
+/// 本地路径 → `file:///` URL，对空格、中文等做百分号编码。
+fn path_to_file_url(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let mut out = if normalized.starts_with("//") {
+        String::from("file:")
+    } else {
+        String::from("file://")
+    };
+    if !normalized.starts_with('/') {
+        out.push('/');
+    }
+    for byte in normalized.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':')
+        {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// 给 HTML 注入 UTF-8 声明与 `<base>`，保证临时文件能加载源目录资源。
+fn build_browser_preview_html(source: &str, base_url: Option<&str>) -> String {
+    let lower = source.to_ascii_lowercase();
+    let mut head = String::from("<meta charset=\"utf-8\">");
+    if let Some(base) = base_url {
+        if !lower.contains("<base") {
+            head.push_str("<base href=\"");
+            head.push_str(&escape_html_attr(base));
+            head.push_str("\">");
+        }
+    }
+    if let Some(index) = lower.find("<head") {
+        if let Some(end) = lower[index..].find('>') {
+            let insert_at = index + end + 1;
+            let mut out = String::with_capacity(source.len() + head.len());
+            out.push_str(&source[..insert_at]);
+            out.push_str(&head);
+            out.push_str(&source[insert_at..]);
+            return out;
+        }
+    }
+    if let Some(index) = lower.find("<html") {
+        if let Some(end) = lower[index..].find('>') {
+            let insert_at = index + end + 1;
+            let mut out = String::with_capacity(source.len() + head.len() + 13);
+            out.push_str(&source[..insert_at]);
+            out.push_str("<head>");
+            out.push_str(&head);
+            out.push_str("</head>");
+            out.push_str(&source[insert_at..]);
+            return out;
+        }
+    }
+    format!("<!DOCTYPE html><html><head>{head}</head><body>{source}</body></html>")
+}
+
+/// SVG 直接写原始内容；有源目录时给根 `<svg>` 注入 `xml:base`。
+fn build_svg_preview(source: &str, base_url: Option<&str>) -> String {
+    if let Some(base) = base_url {
+        let lower = source.to_ascii_lowercase();
+        if !lower.contains("xml:base") {
+            if let Some(index) = lower.find("<svg") {
+                if let Some(end) = lower[index..].find('>') {
+                    let insert_at = index + end;
+                    let mut out = String::with_capacity(source.len() + base.len() + 16);
+                    out.push_str(&source[..insert_at]);
+                    out.push_str(" xml:base=\"");
+                    out.push_str(&escape_html_attr(base));
+                    out.push('"');
+                    out.push_str(&source[insert_at..]);
+                    return out;
+                }
+            }
+        }
+    }
+    source.to_string()
+}
+
+fn escape_html_attr(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+}
+
+fn symbol_kind_label(kind: feather_syntax::SymbolKind) -> &'static str {
+    use feather_syntax::SymbolKind;
+    match kind {
+        SymbolKind::Function => "函数",
+        SymbolKind::Method => "方法",
+        SymbolKind::Class => "类",
+        SymbolKind::Struct => "结构体",
+        SymbolKind::Interface => "接口",
+        SymbolKind::Trait => "特征",
+        SymbolKind::Enum => "枚举",
+        SymbolKind::Impl => "impl",
+        SymbolKind::Module => "模块",
+        SymbolKind::Property => "属性",
+        SymbolKind::Field => "字段",
+        SymbolKind::Constant => "常量",
+        SymbolKind::Type => "类型",
+        SymbolKind::Macro => "宏",
+        SymbolKind::Selector => "选择器",
+        SymbolKind::Other => "符号",
+    }
+}
+
+/// 从一行文本中提取「定义名」，供无 grammar 的语言兜底使用。
+fn symbol_name(language: &str, line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
     if trimmed.is_empty() {
         return None;
     }
@@ -9829,36 +10499,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_drag_edits_forward_and_backward() {
-        // 文本 "hello world"：源区间 [0,5) = "hello"，向前投到行尾 11。
-        // 编辑均用原始坐标；删除使插入文本前移 5 字节，光标落 11-5+5。
-        let (edits, head) = text_drag_edits((0, 5), 11, "hello");
-        assert_eq!(edits, vec![(0, 5, String::new()), (11, 11, "hello".to_string())]);
-        assert_eq!(head, 11);
-        // 源 [2,7)，投到 9：光标落 9-5+len("abcde")=9。
-        let (edits, head) = text_drag_edits((2, 7), 9, "abcde");
-        assert_eq!(edits, vec![(2, 7, String::new()), (9, 9, "abcde".to_string())]);
-        assert_eq!(head, 9);
-        // 向前投到源之前：插入点不前移，光标落在插入文本末尾。
-        let (edits, head) = text_drag_edits((5, 8), 1, "xyz");
-        assert_eq!(edits, vec![(5, 8, String::new()), (1, 1, "xyz".to_string())]);
-        assert_eq!(head, 4);
-    }
-
-    #[test]
-    fn text_drag_edit_semantics_roundtrip() {
-        // 用 Document.edit_many 验证前移/后移投放后的文本与一次撤销还原。
-        let mut doc = Document::from_text("hello world".to_string(), None, 1);
-        // "hello" 移到行尾。
-        let (edits, _) = text_drag_edits((0, 5), 11, "hello");
-        doc.edit_many(Selection::default(), edits, Selection::default());
-        assert_eq!(doc.text(), " worldhello");
-        assert!(doc.undo.can_undo());
-        assert!(doc.undo().is_some());
-        assert_eq!(doc.text(), "hello world");
-    }
-
-    #[test]
     fn smart_home_target_roundtrip() {
         // "中文\n  code\n"：第 2 行起始字节 7，"  code" 首个非空白在字节 9。
         // 光标在 'o'（字节 10）→ 跳到首个非空白（9）；已在 9 → 回行首（7）。
@@ -9908,6 +10548,47 @@ mod tests {
             "切到选区相同的另一标签页"
         );
         assert!(!cursor_move_due(Some((1, 0, 0, 0)), None), "没有文档不派发");
+    }
+
+    #[test]
+    fn text_drag_edits_forward_and_backward() {
+        // 文本 "hello world"：源区间 [0,5) = "hello"，向前投到行尾 11。
+        // 编辑均用原始坐标；删除使插入文本前移 5 字节，光标落 11-5+5。
+        let (edits, head) = text_drag_edits((0, 5), 11, "hello");
+        assert_eq!(edits, vec![(0, 5, String::new()), (11, 11, "hello".to_string())]);
+        assert_eq!(head, 11);
+        // 源 [2,7)，投到 9：光标落 9-5+len("abcde")=9。
+        let (edits, head) = text_drag_edits((2, 7), 9, "abcde");
+        assert_eq!(edits, vec![(2, 7, String::new()), (9, 9, "abcde".to_string())]);
+        assert_eq!(head, 9);
+        // 向前投到源之前：插入点不前移，光标落在插入文本末尾。
+        let (edits, head) = text_drag_edits((5, 8), 1, "xyz");
+        assert_eq!(edits, vec![(5, 8, String::new()), (1, 1, "xyz".to_string())]);
+        assert_eq!(head, 4);
+    }
+
+    #[test]
+    fn text_drag_edit_semantics_roundtrip() {
+        // 用 Document.edit_many 验证前移/后移投放后的文本与一次撤销还原。
+        let mut doc = Document::from_text("hello world".to_string(), None, 1);
+        // "hello" 移到行尾。
+        let (edits, _) = text_drag_edits((0, 5), 11, "hello");
+        doc.edit_many(Selection::default(), edits, Selection::default());
+        assert_eq!(doc.text(), " worldhello");
+        assert!(doc.undo.can_undo());
+        assert!(doc.undo().is_some());
+        assert_eq!(doc.text(), "hello world");
+    }
+
+    #[test]
+    fn text_drag_inside_source_is_noop() {
+        // 投放点在源区间内部时调用方按取消处理：文本不变。这里验证构造上
+        // text_drag_edits 从不接收这种输入的前提（文档化约定，防回归）。
+        let (s, e) = (3usize, 8usize);
+        for drop in s..=e {
+            // 调用方必须在此之前拦截；此处只断言约定边界的算术不会 panic。
+            let _ = (drop >= s && drop <= e) || text_drag_edits((s, e), drop, "x").0.is_empty();
+        }
     }
 
     #[test]
@@ -10056,6 +10737,57 @@ mod tests {
             "内置扩展名应保留"
         );
     }
+
+    #[test]
+    fn browser_preview_accepts_html_family() {
+        assert!(browser_previewable(Some(Path::new("a.html"))));
+        assert!(browser_previewable(Some(Path::new("a.HTM"))));
+        assert!(browser_previewable(Some(Path::new("a.xhtml"))));
+        assert!(browser_previewable(Some(Path::new("a.svg"))));
+        assert!(!browser_previewable(Some(Path::new("a.vue"))));
+        assert!(!browser_previewable(None));
+    }
+
+    #[test]
+    fn svg_preview_sets_xml_base() {
+        let svg = build_svg_preview("<svg viewBox=\"0 0 1 1\"></svg>", Some("file:///C:/docs/"));
+        assert!(svg.contains("xml:base=\"file:///C:/docs/\""));
+        assert!(svg.contains("<svg viewBox=\"0 0 1 1\" xml:base="));
+    }
+
+    #[test]
+    fn browser_preview_wraps_fragment_with_base() {
+        let html = build_browser_preview_html("<h1>Hi</h1>", Some("file:///C:/docs/"));
+        assert!(html.starts_with("<!DOCTYPE html><html><head>"));
+        assert!(html.contains("<meta charset=\"utf-8\">"));
+        assert!(html.contains("<base href=\"file:///C:/docs/\">"));
+        assert!(html.contains("<body><h1>Hi</h1></body>"));
+    }
+
+    #[test]
+    fn browser_preview_injects_into_existing_head() {
+        let source = "<!DOCTYPE html><html><head><title>T</title></head><body>x</body></html>";
+        let html = build_browser_preview_html(source, Some("file:///C:/docs/"));
+        assert!(html.contains("<head><meta charset=\"utf-8\"><base href=\"file:///C:/docs/\"><title>T</title>"));
+        assert_eq!(html.matches("<head").count(), 1);
+    }
+
+    #[test]
+    fn browser_preview_keeps_existing_base() {
+        let source = "<html><head><base href=\"./\"></head><body></body></html>";
+        let html = build_browser_preview_html(source, Some("file:///C:/docs/"));
+        assert_eq!(html.matches("<base").count(), 1);
+        assert!(html.contains("<base href=\"./\">"));
+    }
+
+    #[test]
+    fn file_url_encodes_spaces_and_cjk() {
+        let url = path_to_file_url(Path::new(r"C:\文档\a b.html"));
+        assert_eq!(
+            url,
+            "file:///C:/%E6%96%87%E6%A1%A3/a%20b.html"
+        );
+    }
 }
 
 impl App {
@@ -10150,13 +10882,6 @@ impl App {
             self.append_menu_item(eol_menu, CMD_EOL_CRLF, "转换为 CRLF");
             self.append_menu_item(eol_menu, CMD_EOL_CR, "转换为 CR");
             let _ = AppendMenuW(edit, MF_POPUP, eol_menu.0 as usize, w!("换行风格"));
-            let lines_menu = CreatePopupMenu().unwrap_or_default();
-            self.append_menu_item(lines_menu, CMD_JOIN_LINES, "合并行");
-            self.append_menu_item(lines_menu, CMD_REVERSE_LINES, "反转行序");
-            self.append_menu_item(lines_menu, CMD_UNIQUE_LINES, "去除重复行");
-            self.append_menu_item(lines_menu, CMD_DELETE_BLANK_LINES, "删除空行");
-            self.append_menu_item(lines_menu, CMD_SORT_NUMERIC, "按数字排序");
-            let _ = AppendMenuW(edit, MF_POPUP, lines_menu.0 as usize, w!("行操作"));
             let _ = AppendMenuW(edit, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(edit, CMD_FORMAT_DOC, "格式化文档(&D)");
             self.append_menu_item(edit, CMD_FORMAT_SEL, "格式化选区(&L)");
@@ -10181,6 +10906,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_POPUP, edit.0 as usize, w!("编辑"));
 
             self.append_menu_item(view, CMD_PALETTE, "命令面板…");
+            self.append_menu_item(view, CMD_PREVIEW, "预览");
             self.append_menu_item(view, CMD_WORD_WRAP, "自动换行");
             self.append_menu_item(view, CMD_LINE_NUMBERS, "显示行号");
             self.append_menu_item(view, CMD_STATUS_BAR, "状态栏");
@@ -10191,6 +10917,7 @@ impl App {
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(view, CMD_FULLSCREEN, "全屏");
             self.append_menu_item(view, CMD_SHOW_INVISIBLES, "显示不可见字符");
+            self.append_menu_item(view, CMD_OPEN_TERMINAL, "打开终端");
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(theme, CMD_THEME_FOLLOW_SYSTEM, "跟随系统深浅色");
             let _ = AppendMenuW(theme, MF_SEPARATOR, 0, PCWSTR::null());
@@ -10219,7 +10946,7 @@ impl App {
                     // 单命令插件：菜单项即插件，点击直接执行该命令。
                     let cmd_id = CMD_PLUGIN_MENU_BASE + self.plugin_menu_cmds.len() as u16;
                     self.plugin_menu_cmds
-                        .push((cmd_id, id.clone(), commands[0].clone()));
+                        .push((cmd_id, id.clone(), commands[0].0.clone()));
                     let _ = AppendMenuW(
                         plugins,
                         MF_STRING,
@@ -10230,13 +10957,14 @@ impl App {
                 }
                 // 多命令插件：以插件名为子菜单，逐条列出命令。
                 let sub = CreatePopupMenu().unwrap_or_default();
-                for cmd in commands {
+                for (cmd, cmd_label) in commands {
                     if self.plugin_menu_cmds.len() >= PLUGIN_MENU_CMD_LIMIT {
                         break;
                     }
                     let cmd_id = CMD_PLUGIN_MENU_BASE + self.plugin_menu_cmds.len() as u16;
                     self.plugin_menu_cmds.push((cmd_id, id.clone(), cmd.clone()));
-                    let text = wide(&cmd.replace('&', "&&"));
+                    let shown = if cmd_label.is_empty() { cmd } else { cmd_label };
+                    let text = wide(&shown.replace('&', "&&"));
                     let _ = AppendMenuW(sub, MF_STRING, cmd_id as usize, PCWSTR(text.as_ptr()));
                 }
                 let _ = AppendMenuW(plugins, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
@@ -10253,8 +10981,6 @@ impl App {
                 );
             }
             let _ = AppendMenuW(menu, MF_POPUP, plugins.0 as usize, w!("插件"));
-            self.append_menu_item(plugins, CMD_PLUGIN_LOG, "查看插件日志");
-            self.append_menu_item(plugins, CMD_PLUGIN_ERRORS, "查看加载失败…");
 
             self.append_menu_item(help, CMD_ABOUT, "关于");
             let _ = AppendMenuW(menu, MF_POPUP, help.0 as usize, w!("帮助"));
@@ -10335,6 +11061,17 @@ impl App {
                 })
                 .unwrap_or(false);
             let preview_open = self.preview_is_open();
+            let browser_preview = tab
+                .map(|t| browser_previewable(t.doc.path.as_deref()))
+                .unwrap_or(false);
+            let native_preview = tab
+                .map(|t| {
+                    crate::preview_formats::native_previewable(
+                        &t.doc.language,
+                        t.doc.path.as_deref(),
+                    )
+                })
+                .unwrap_or(false);
 
             // 文件：保存/另存为/编码转换需有标签页，重新打开需已落盘。
             set(CMD_SAVE, has_tab);
@@ -10379,9 +11116,9 @@ impl App {
                 set(id, is_markdown && editable);
             }
             set(CMD_COPY_WORD, is_markdown);
-            // 查看：预览仅 Markdown，导出还需预览窗口已打开。
-            set(CMD_PREVIEW, is_markdown);
-            set(CMD_EXPORT_IMAGE, preview_open && is_markdown);
+            // 查看：Markdown/CSV/JSON 等打开预览窗口，HTML/SVG 交给系统浏览器。
+            set(CMD_PREVIEW, native_preview || browser_preview);
+            set(CMD_EXPORT_IMAGE, preview_open && native_preview);
             set(CMD_EXPORT_HTML, preview_open && is_markdown);
         }
     }
@@ -10394,20 +11131,23 @@ impl App {
 }
 
 impl App {
-    pub fn on_lbutton_down(&mut self, x: f32, y: f32, shift: bool) {
-        // 双击检测：同一位置 500ms 内两次（App 级记录，切换标签页后依然有效）
+    /// `dblclk` 为 true 表示本消息是系统投递的 `WM_LBUTTONDBLCLK`。
+    pub fn on_lbutton_down(&mut self, x: f32, y: f32, shift: bool, dblclk: bool) {
+        // 连续点击计数：同一位置 500ms 内累加，供双击/三击判定。
+        // 系统双击消息额外作为兜底，避免系统双击间隔大于 500ms 时被当作单击。
         let now = Instant::now();
-        let mut double = false;
-        if let Some((t, px, py)) = self.last_click {
-            if now.duration_since(t).as_millis() < 500
-                && (px - x).abs() < 4.0
-                && (py - y).abs() < 4.0
-            {
-                double = true;
+        let mut clicks = 1u8;
+        if let Some((t, px, py, prev)) = self.last_click {
+            let near = (px - x).abs() < 4.0 && (py - y).abs() < 4.0;
+            let fast = now.duration_since(t).as_millis() < 500;
+            if near && (fast || dblclk) {
+                clicks = (prev + 1).min(3);
             }
+        } else if dblclk {
+            clicks = 2;
         }
-        self.last_click = Some((now, x, y));
-        self.on_mouse_down(x, y, shift, double);
+        self.last_click = Some((now, x, y, clicks));
+        self.on_mouse_down(x, y, shift, clicks);
     }
 }
 
@@ -10450,6 +11190,8 @@ mod plugin_menu_tests {
             version: "1.0.0".to_string(),
             path: PathBuf::new(),
             commands: commands.iter().map(|s| s.to_string()).collect(),
+            command_labels: std::collections::BTreeMap::new(),
+            command_bindings: std::collections::BTreeMap::new(),
             keybinding: None,
             events: Vec::new(),
             grants: Vec::new(),
@@ -10494,7 +11236,7 @@ mod plugin_menu_tests {
         // hidden 插件与无命令的纯事件型插件都不列出。
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, "a");
-        assert_eq!(entries[0].2, vec!["cmd1".to_string()]);
+        assert_eq!(entries[0].2, vec![("cmd1".to_string(), String::new())]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use feather_core::{Document, SearchOptions, Selection};
+use feather_core::{Document, SearchOptions, Selection, SnippetStop};
 use feather_syntax::{HighlightSpan, LangSpec, Syntax};
 
 /// 软换行布局缓存：按行缓存折行后的字节区间。
@@ -105,15 +105,6 @@ impl Tab {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    Editor,
-    FindQuery,
-    FindReplace,
-    Palette,
-    Settings,
-}
-
 /// 选中文本拖放的手势状态机：按下（选区内）→ 移动越阈值 → 拖动 → 释放投放。
 #[derive(Default)]
 pub struct TextDragState {
@@ -143,6 +134,27 @@ impl TextDragState {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// 片段插入后的占位符会话：Tab / Shift+Tab 在占位符之间移动。
+#[derive(Debug, Clone)]
+pub struct SnippetSession {
+    /// 会话所属的标签页下标；切换标签后自动失效。
+    pub tab: usize,
+    /// 绝对字节区间，按 Tab 顺序排列。
+    pub stops: Vec<SnippetStop>,
+    pub active: usize,
+    /// 没有更多占位符时的落点。
+    pub final_offset: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Editor,
+    FindQuery,
+    FindReplace,
+    Palette,
+    Settings,
 }
 
 pub struct FindState {
@@ -322,8 +334,11 @@ pub enum SettingId {
     PluginUninstall,
     PluginReloadAll,
     PluginOpenDir,
+    PluginLog,
+    PluginErrors,
     LanguageDir,
     NotepadReplacement,
+    ExternalTerminal,
     ResetKeybindings,
 }
 

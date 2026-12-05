@@ -13,6 +13,7 @@ pub mod mdformat;
 pub mod search;
 pub mod selection;
 pub mod settings;
+pub mod snippet;
 pub mod stats;
 pub mod undo;
 
@@ -25,5 +26,6 @@ pub use mdformat::{FormatEdit, FormatKind};
 pub use search::{search_all, SearchOptions};
 pub use selection::Selection;
 pub use settings::{canonical_combo, Association, EffectiveEditor, LanguageOverride, Settings};
+pub use snippet::{SnippetExpansion, SnippetStop, VariableContext};
 pub use stats::{text_stats, TextStats};
 pub use undo::{EditOp, Transaction, UndoStack};
