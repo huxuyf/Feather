@@ -15,20 +15,23 @@ Feather（羽毛）是面向 Windows 10/11 的**绿色便携**轻量文本编辑
 
 ### 现代编辑体验
 
-- 多标签页，`Ctrl+Tab` 按最近使用顺序切换，中键/右键/双击关闭方式自选
-- 语法高亮覆盖 31 种格式（Python / Rust / JavaScript / TypeScript / C# / Go / HTML / CSS / Bash…），tree-sitter 精准着色，超大文件自动切片解析保持流畅
-- 正则查找替换、转到行、配对括号跳转、行操作（排序 / 去重 / 合并 / 反转）
+- 多标签页，`Ctrl+Tab` 按最近使用顺序切换，`Ctrl+Shift+T` 找回刚关闭的标签，中键/右键/双击关闭方式自选
+- 语法高亮内置 22 个语言包（Python / Rust / C / C++ / C# / Go / Java / JavaScript / TypeScript / HTML / CSS / Bash / PowerShell / SQL…），覆盖 60 多种扩展名；tree-sitter 精准着色，超大文件自动切片解析保持流畅
+- 正则查找替换（边输入边跳到最近匹配，上下键调出搜索历史）、转到行、配对括号高亮与跳转、选中词全文高亮、`Ctrl+/` 切换注释
+- 行操作：排序 / 按数字排序 / 去重 / 反转 / 删除空行，合并行（`Ctrl+J`）、复制当前行（`Ctrl+D`）、上下移动行（`Alt+↑` / `Alt+↓`）
+- 选中即可拖：按住选中文本拖到目标位置释放即移动；三击选中整行；拖选到窗口外自动滚动
 - 编辑器字号缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+滚轮`）、`F11` 全屏、显示不可见字符
-- 自动换行、行号、当前行高亮、自动缩进、混合换行符检测提示、UTF-8 / UTF-16 / GBK 自动识别与转码
+- 自动换行、行号、当前行高亮、缩进参考线、自动缩进、混合换行符检测提示，UTF-8 / UTF-16 / GBK 自动识别，换行风格与编码一键转换
 - 回车智能续行：列表（`1. ` 续 `2. `、`- `/`* ` 同前缀）、任务列表（`- [ ] `）、行注释（`// ` `# ` `-- `）、Markdown 引用（`> `）与代码围栏；空项回车即退出；代码语言里光标夹在 `{|}` 中间回车展开为三行
+- 贴心开关按需开启（默认关闭，不影响原有习惯）：智能 Home、保存时去除行尾空白、自动保存、窗口失焦时变暗
 
 ### Markdown 写作
 
 ![Markdown 预览](docs/screenshots/markdown-preview.jpg)
 
 - 独立预览窗口实时渲染：表格网格、代码块按语言着色、任务框点击直接回写源码
-- 选中文字弹出格式工具条：粗体 / 斜体 / 删除线 / 行内代码 / 标题 / 列表
-- 标题折叠与大纲面板，粘贴图片自动保存到 `assets\` 并插入引用
+- 选中文字一键加格式：粗体、斜体、删除线、行内代码、标题、列表 / 任务列表、引用（快捷键或命令面板，如 `Ctrl+B` `Ctrl+I` `Ctrl+1`）
+- 标题折叠，粘贴图片自动保存到 `assets\` 并插入引用
 - 一键导出 HTML / PNG，或复制为 Word 兼容富文本
 - 专注模式（淡化非当前段落）与打字机模式（光标行居中）
 
@@ -37,6 +40,7 @@ Feather（羽毛）是面向 Windows 10/11 的**绿色便携**轻量文本编辑
 ![命令面板](docs/screenshots/command-palette.jpg)
 
 - `Ctrl+Shift+.` 唤起：直接输入即混合搜索，`>` 只搜命令、`@` 跳文件内符号、`:` 跳转行号
+- `@` 符号列表不限于 Markdown 标题：代码文件按语法树列出函数 / 类 / 方法 / 结构体 / 常量等，按嵌套层级缩进显示，回车即跳转
 - 最近使用自动排序，插件命令同样可被检索
 
 ### 界面随心
@@ -46,17 +50,18 @@ Feather（羽毛）是面向 Windows 10/11 的**绿色便携**轻量文本编辑
 ![全屏模式](docs/screenshots/fullscreen.jpg)
 
 - 亮色 / 暗色 / 日光 / 高对比四套内置主题，可跟随系统深浅色自动切换
+- 标题栏显示「文件名 - 所在目录」；状态栏左侧是操作提示与插件信息，右侧是行 / 列、字符数、行数、缩放比例、编码、换行符和语言
 - 行号、状态栏等界面元素随时开关；记住窗口位置与大小，显示器拔掉后自动移回可见区域
 
 ### 油猴式插件
 
-把 `.js` 文件放进 exe 同级的 `plugins\` 目录，重启后生效。头部注释声明元信息，能力按需授权：
+把 `.js` 文件放进 exe 同级的 `plugins\` 目录，约 1 秒内自动加载，无需重启。头部注释声明元信息，能力按需授权：
 
 ```javascript
 // ==FeatherPlugin==
 // @name        选中行排序
 // @grant       editor.read editor.write ui.notify
-// @keybinding  Ctrl+Alt+S
+// @keybinding  sort-lines=Ctrl+Alt+S
 // ==/FeatherPlugin==
 
 commands.register("sort-lines", function () {
@@ -65,18 +70,22 @@ commands.register("sort-lines", function () {
   const text = editor.getText().slice(sel.start, sel.end);
   const sorted = text.split(/\r\n|\n|\r/).sort((a, b) => a.localeCompare(b)).join(editor.eol());
   editor.replaceRange(sel.start, sel.end, sorted).then(() => ui.notify("已排序"));
-});
+}, "排序选中行");
 ```
 
-内置示例插件：字数统计（常驻状态栏）、选中行排序、插入日期、Markdown 表格对齐、TODO 下划线等，可直接删除或改造。完整 API 见 [docs/plugin-api.md](docs/plugin-api.md)。
+命令的第三个参数是界面显示名，「插件」菜单、命令面板和快捷键设置里都显示它；`@keybinding 命令=组合键` 可为插件的每条命令声明默认快捷键。
+
+内置 7 个示例插件：行操作、字数统计（状态栏常驻）、数字递增 / 递减、插入日期时间、Markdown 表格对齐、TODO 下划线高亮、Base64 / URL 编解码，均可直接删除或改造。完整 API 见 [docs/plugin-api.md](docs/plugin-api.md)。
 
 ## 便捷细节
 
 - **图形化设置面板**：字体、缩进、主题、快捷键（含插件命令、按语言覆盖）全部可视化修改，无需手改配置
 - **文件关联**：31 种格式一键设为「默认由 Feather 打开」，每种格式可自定义图标
-- **崩溃无忧**：1 秒粒度自动快照，意外退出后自动恢复未保存内容
+- **崩溃无忧**：1 秒粒度自动快照，意外退出后自动恢复未保存内容；文件被其他程序修改或删除时及时提示
+- **统一预览入口**：`Ctrl+Shift+P` 或「查看 → 预览」按当前文件格式分流——Markdown、CSV/TSV（表格呈现）、JSON（自动美化）、Jupyter Notebook（按单元格渲染）打开内置预览窗口；HTML / XHTML / SVG（需已保存）交给系统默认浏览器，相对路径资源照常加载
 - **格式化**：内置 JSON / TOML / HTML / CSS 格式化，并可对接 black、rustfmt、prettier、gofmt 等外部工具（`Shift+Alt+F`）
-- **新建模板**与**代码片段**
+- **新建模板**与**代码片段**（`Ctrl+Shift+I`）：片段支持 `${1:默认值}` 占位符、`$SELECTION` / `$TM_FILENAME` 等变量，插入后按 `Tab` / `Shift+Tab` 在占位符间跳转
+- **打开终端**（`Ctrl+Alt+T`）：在当前文件所在目录启动 Windows Terminal / PowerShell / cmd，默认自动选择，可在设置中指定
 
 ### 常用快捷键
 
@@ -84,11 +93,19 @@ commands.register("sort-lines", function () {
 |--------|------|
 | `Ctrl+N / O / S` | 新建 / 打开 / 保存 |
 | `Ctrl+F / H` | 查找 / 替换 |
+| `Ctrl+G` | 转到行 |
+| `Ctrl+L` | 选择当前行 |
+| `Ctrl+/` | 切换注释 |
+| `Ctrl+D` / `Ctrl+J` | 复制当前行 / 合并行 |
+| `Alt+↑` / `Alt+↓` | 上移 / 下移当前行 |
+| `Ctrl+Shift+T` | 重新打开关闭的标签 |
+| `Ctrl+Shift+I` | 插入代码片段 |
 | `Ctrl+Shift+.` | 命令面板 |
 | `Ctrl+Tab` | 按最近使用切换文档 |
 | `Ctrl+= / Ctrl+- / Ctrl+0` | 编辑器缩放 |
 | `F11` | 全屏 |
-| `Ctrl+Shift+P` | Markdown 预览 |
+| `Ctrl+Shift+P` | 预览（按当前文件格式自动分流） |
+| `Ctrl+Alt+T` | 在当前文件所在目录打开终端 |
 | `Shift+Alt+F` | 格式化文档 |
 
 全部快捷键可在设置界面中修改。
@@ -108,6 +125,7 @@ commands.register("sort-lines", function () {
 
 - **下载**：前往 [Releases](https://github.com/huxuyf/Feather/releases) 获取便携完整包（含文档与示例插件，解压即用）或单个 `feather.exe`；开发构建见 Actions 页面的 artifact
 - **运行**：`feather.exe` 直接启动并恢复上次会话；`feather.exe 文件路径` 打开指定文件；`feather.exe --settings` 直接打开设置窗口
+- **从 0.3.0 或更早版本升级**：行操作改由内置插件 `line-ops.js` 提供（取代原「编辑 → 行操作」菜单及 `sort-lines.js`、`duplicate-line.js` 两个示例插件）。请用完整包升级，或手动把 `plugins\line-ops.js` 复制到原有的 `plugins\` 目录并删除这两个旧插件；只替换 exe 会缺少这些命令
 
 首次运行会在 exe 同级生成 `settings.jsonc`（支持注释）、`languages\`、`themes\`、`plugins\` 等数据目录——全部可直接编辑、随目录整体迁移。若 exe 所在目录不可写（如 `Program Files`），启动时会明确提示。
 
@@ -120,7 +138,7 @@ $env:RUSTFLAGS = "-C target-feature=+crt-static"
 cargo build --release -p feather-app
 ```
 
-单测：`cargo test -p feather-core`、`cargo test -p feather-syntax`（核心不依赖 Windows，任意平台可跑）。
+单测：`cargo test --workspace`（其中 `feather-core`、`feather-syntax` 等核心 crate 不依赖 Windows，任意平台可跑）。
 
 ## 文档
 
