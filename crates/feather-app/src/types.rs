@@ -114,6 +114,37 @@ pub enum Focus {
     Settings,
 }
 
+/// 选中文本拖放的手势状态机：按下（选区内）→ 移动越阈值 → 拖动 → 释放投放。
+#[derive(Default)]
+pub struct TextDragState {
+    /// 已按下且未判定是拖动还是原地释放（移动越阈值→拖动，释放→按来源收尾）。
+    pub armed: bool,
+    /// armed 的进入来源：true=单击按在选区内（原地释放补做单击收起）；
+    /// false=双击选词后按住（原地释放保持词选区）。
+    pub armed_from_click: bool,
+    /// armed 时按下的坐标与字节偏移（阈值判定 / 释放收起光标用）。
+    pub down_x: f32,
+    pub down_y: f32,
+    pub down_offset: usize,
+    /// armed 时的选区快照：触摸板双击（第二击落回原选区内）可恢复为拖动手势。
+    pub armed_sel: Option<(usize, usize)>,
+    /// 拖动进行中（已越过阈值，源文本保持选中显示）。
+    pub active: bool,
+    /// 拖动源区间（字节偏移），启动后不再变化。
+    pub src: (usize, usize),
+    /// 源文本快照；期间编辑被取消路径拦截，投放时不会失效。
+    pub text: String,
+    /// 当前投放点（字节偏移）；None 表示尚未定位。
+    pub drop: Option<usize>,
+}
+
+impl TextDragState {
+    /// 清空 armed/active 两种中间态（投放与取消共用）。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub struct FindState {
     pub active: bool,
     pub replace_mode: bool,

@@ -36,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::types::{
     CaptureTarget, CommandItem, FindState, Focus, PaletteAction, PaletteMode,
     PaletteState, SettingControl, SettingId, SettingRow, SettingsGroup, SettingsPage,
-    SettingsState, SnippetEntry, SnippetPack, Tab, TemplateEntry, TemplatePack, WrapCache,
+    SettingsState, SnippetEntry, SnippetPack, Tab, TemplateEntry, TemplatePack,
+    TextDragState, WrapCache,
 };
 
 pub const CMD_NEW: u16 = 1001;
@@ -601,6 +602,8 @@ pub struct App {
     pub suppress_char: bool,
     pub mouse_down: bool,
     pub dragging: bool,
+    /// 选中文本拖放手势状态（armed → active → 投放/取消）。
+    pub text_drag: TextDragState,
     /// 最近一次主窗口左键按下（时间 + 坐标），用于双击检测。
     pub last_click: Option<(Instant, f32, f32)>,
     /// 正在拖动编辑器竖向滚动条。
@@ -1005,6 +1008,7 @@ impl App {
             suppress_char: false,
             mouse_down: false,
             dragging: false,
+            text_drag: TextDragState::default(),
             last_click: None,
             scrollbar_drag: false,
             pending_surrogate: None,
@@ -7402,6 +7406,14 @@ impl App {
         if focused {
             self.check_external_change();
         } else {
+            // 失焦时终止进行中的拖选与选中文本拖动。
+            self.mouse_down = false;
+            self.dragging = false;
+            if self.text_drag.active {
+                self.cancel_text_drag();
+            } else {
+                self.text_drag.reset();
+            }
             self.autosave_on_focus_loss();
         }
     }
@@ -7552,6 +7564,11 @@ impl App {
             self.insert_newline();
             return;
         }
+        // 选中文本拖动进行中：源区间偏移已失效，禁止任何文本输入（防御性，
+        // 常规路径已在 on_keydown 置 suppress_char）。
+        if self.text_drag.active {
+            return;
+        }
         if ch == '\t' {
             self.insert_tab();
             return;
@@ -7587,6 +7604,20 @@ impl App {
 
     pub fn on_keydown(&mut self, vk: VIRTUAL_KEY, shift: bool, ctrl: bool, alt: bool) {
         let vk_num = vk.0;
+
+        // 选中文本拖动进行中：Esc 取消，其余按键拦截（释放鼠标仍可投放）。
+        if self.text_drag.active {
+            if vk_num == VK_ESCAPE.0 && !ctrl && !alt {
+                self.cancel_text_drag();
+            }
+            self.suppress_char = true;
+            return;
+        }
+        // armed 挂起中：Esc 取消挂起，其余放行走常规流程（会先解除 armed）。
+        if self.text_drag.armed && vk_num == VK_ESCAPE.0 && !ctrl && !alt {
+            self.text_drag.reset();
+            return;
+        }
 
         if self.palette.active {
             match vk_num {
@@ -7788,6 +7819,10 @@ impl App {
     }
 
     pub fn on_mouse_down(&mut self, x: f32, y: f32, shift: bool, double: bool) {
+        // armed 态只对紧随其后的第二次按下（触摸板双击拖手势）有效：
+        // 任何新的按下都先解除挂起，双击分支按快照恢复。
+        let was_armed = std::mem::take(&mut self.text_drag.armed);
+        self.text_drag.armed_from_click = false;
         if self.palette.active {
             // 点击面板外关闭
             self.palette.active = false;
@@ -7863,19 +7898,48 @@ impl App {
             return;
         }
         let offset = self.offset_at_point(x, y);
-        if let Some(tab) = self.tab_mut() {
-            if shift {
-                tab.sel.select_to(offset);
-            } else {
-                tab.sel.collapse_to(offset);
-            }
-        }
         self.mouse_down = true;
-        self.dragging = true;
         self.focus = Focus::Editor;
-
         if double {
+            // 双击：选中整词。若此前有 armed 挂起（触摸板双击拖手势的第二击）
+            // 且按下了词选区，恢复为拖动手势；否则保持选词行为。
             self.select_word_at(offset);
+            self.dragging = false;
+            if was_armed {
+                if let Some((s, e)) = self.text_drag.armed_sel.take() {
+                    let sel = self.tab().map(|t| t.sel.range()).unwrap_or((0, 0));
+                    if sel == (s, e) {
+                        self.begin_text_drag((s, e), x, y);
+                    }
+                }
+            }
+        } else {
+            let armed_here = !shift && self.selection_contains(offset);
+            let armed_range = if armed_here {
+                self.tab().map(|t| t.sel.range())
+            } else {
+                None
+            };
+            if let Some(tab) = self.tab_mut() {
+                if shift {
+                    tab.sel.select_to(offset);
+                } else if armed_here {
+                    // 按下点在选区内：暂不收起选区。移动越阈值→拖动；
+                    // 原地释放→补做单击收起。
+                    self.text_drag.armed = true;
+                    self.text_drag.armed_from_click = true;
+                    self.text_drag.down_x = x;
+                    self.text_drag.down_y = y;
+                    self.text_drag.down_offset = offset;
+                    self.text_drag.armed_sel = armed_range;
+                    self.dragging = false;
+                } else {
+                    tab.sel.collapse_to(offset);
+                }
+            }
+            if !armed_here {
+                self.dragging = true;
+            }
         }
         self.caret_on = true;
         self.caret_timer = Instant::now();
@@ -7909,9 +7973,115 @@ impl App {
         }
     }
 
+    /// 按下点是否落在当前选区（非空）内部。
+    fn selection_contains(&self, offset: usize) -> bool {
+        self.tab()
+            .map(|t| {
+                let (s, e) = t.sel.range();
+                !t.sel.is_empty() && offset >= s && offset <= e
+            })
+            .unwrap_or(false)
+    }
+
+    /// 启动选中文本拖动：保存源区间与文本快照，期间编辑类按键/IME 全部拦截。
+    fn begin_text_drag(&mut self, src: (usize, usize), x: f32, y: f32) {
+        if self.tabs.get(self.active).is_none() {
+            return;
+        }
+        let (s, e) = (src.0.min(src.1), src.1.max(src.0));
+        let tab = &self.tabs[self.active];
+        if tab.doc.readonly || tab.readonly_reason.is_some() || s == e {
+            return;
+        }
+        let text = tab.doc.buffer.byte_slice(s, e);
+        if text.is_empty() {
+            return;
+        }
+        self.text_drag.armed = false;
+        self.text_drag.armed_from_click = false;
+        self.text_drag.armed_sel = None;
+        self.text_drag.active = true;
+        self.text_drag.src = (s, e);
+        self.text_drag.text = text;
+        self.text_drag.drop = Some(s);
+        self.mouse_down = true;
+        self.dragging = false;
+        self.focus = Focus::Editor;
+        // 拖动中光标随投放点移动（覆盖状态，释放/取消后自然恢复）。
+        self.caret_on = true;
+        self.caret_timer = Instant::now();
+        self.suppress_char = true;
+        self.update_text_drag_drop(x, y);
+        self.invalidate();
+    }
+
+    /// 拖动中根据指针位置更新投放点（出界时钳到文本区边缘）。
+    fn update_text_drag_drop(&mut self, x: f32, y: f32) {
+        let layout = self.editor_layout();
+        let line_h = self.line_height();
+        let cx = x.clamp(layout.editor_left, layout.editor_right);
+        let cy = y.clamp(
+            layout.editor_top,
+            (layout.editor_bottom - line_h * 0.5).max(layout.editor_top),
+        );
+        self.text_drag.drop = Some(self.offset_at_point(cx, cy));
+        self.invalidate();
+    }
+
+    /// 投放：删除源区间、在投放点插入快照文本，合并为单个撤销事务。
+    fn finish_text_drag(&mut self) {
+        let Some(drop) = self.text_drag.drop else {
+            self.cancel_text_drag();
+            return;
+        };
+        let (s, e) = self.text_drag.src;
+        let text = std::mem::take(&mut self.text_drag.text);
+        self.text_drag.reset();
+        // 投放点落在源区间内部：等价于取消（删了再插回原处）。
+        if drop >= s && drop <= e {
+            if let Some(tab) = self.tab_mut() {
+                tab.sel = Selection::with_anchor(s, e);
+            }
+            self.scroll_to_caret();
+            self.invalidate();
+            return;
+        }
+        let sel_before = self.tab().map(|t| t.sel).unwrap_or_default();
+        let (edits, head) = text_drag_edits((s, e), drop, &text);
+        self.apply_edits(edits, sel_before);
+        if let Some(tab) = self.tab_mut() {
+            let len = tab.doc.buffer.len();
+            tab.sel = Selection::with_anchor(head.min(len), head.min(len));
+        }
+        self.scroll_to_caret();
+        self.invalidate();
+    }
+
+    /// 取消拖动：丢弃快照，恢复源选区。
+    fn cancel_text_drag(&mut self) {
+        self.text_drag.reset();
+        self.scroll_to_caret();
+        self.invalidate();
+    }
+
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
         if self.scrollbar_drag {
             self.scrollbar_drag_to(y);
+            return;
+        }
+        // 选中文本拖放：armed 越过阈值即启动；active 时只更新投放点。
+        if self.text_drag.active {
+            self.update_text_drag_drop(x, y);
+            return;
+        }
+        if self.text_drag.armed {
+            const DRAG_THRESHOLD: f32 = 6.0;
+            let dx = x - self.text_drag.down_x;
+            let dy = y - self.text_drag.down_y;
+            if dx * dx + dy * dy >= DRAG_THRESHOLD * DRAG_THRESHOLD {
+                let src = self.text_drag.armed_sel.take().unwrap_or_default();
+                self.begin_text_drag(src, x, y);
+            }
             return;
         }
         if !self.dragging {
@@ -8176,6 +8346,25 @@ impl App {
     }
 
     pub fn on_mouse_up(&mut self) {
+        // 拖放释放：按 armed 来源收尾。
+        if self.text_drag.active {
+            self.finish_text_drag();
+        } else if self.text_drag.armed {
+            let from_click = self.text_drag.armed_from_click;
+            let down = self.text_drag.down_offset;
+            if from_click {
+                // 原地单击：补做选区收起（此前按下时被暂挂）。
+                self.text_drag.armed = false;
+                self.text_drag.armed_from_click = false;
+                if let Some(tab) = self.tab_mut() {
+                    let off = tab.doc.buffer.floor_char_boundary(down);
+                    tab.sel.collapse_to(off);
+                }
+                self.update_ime_position();
+            }
+            // 双击来源：保持 armed 与词选区快照，供触摸板双击按住拖手势
+            // （第二次按下为双击消息时按快照恢复为拖动）。
+        }
         self.mouse_down = false;
         self.dragging = false;
         self.scrollbar_drag = false;
@@ -9231,6 +9420,26 @@ fn normalize_newlines(text: &str, eol: &str) -> String {
     out
 }
 
+/// 选中文本拖放的编辑构造：删除源区间 `[s,e)`，在 `drop` 处插入快照文本（调用方
+/// 已保证 `drop` 不落在源区间内）。返回合并后的编辑列表与投放后光标位置。
+/// 两编辑均用原始坐标（`edit_many` 内部按起始位置降序应用）；`drop` 在源之后时
+/// 删除使插入文本前移 `(e-s)` 字节，故光标落点为 `drop-(e-s)+len`。
+fn text_drag_edits(
+    src: (usize, usize),
+    drop: usize,
+    text: &str,
+) -> (Vec<(usize, usize, String)>, usize) {
+    let (s, e) = src;
+    if drop > e {
+        (
+            vec![(s, e, String::new()), (drop, drop, text.to_string())],
+            drop - (e - s) + text.len(),
+        )
+    } else {
+        (vec![(s, e, String::new()), (drop, drop, text.to_string())], drop + text.len())
+    }
+}
+
 /// 智能 Home：在「行首第 0 列」与「首个非空白字符」间往返。
 /// `content` 为去掉行尾换行符的行内容。空行/纯空白行恒回行首。
 fn smart_home_target(line_start: usize, content: &str, cursor: usize) -> usize {
@@ -9593,6 +9802,36 @@ fn version_lt(current: &str, latest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_drag_edits_forward_and_backward() {
+        // 文本 "hello world"：源区间 [0,5) = "hello"，向前投到行尾 11。
+        // 编辑均用原始坐标；删除使插入文本前移 5 字节，光标落 11-5+5。
+        let (edits, head) = text_drag_edits((0, 5), 11, "hello");
+        assert_eq!(edits, vec![(0, 5, String::new()), (11, 11, "hello".to_string())]);
+        assert_eq!(head, 11);
+        // 源 [2,7)，投到 9：光标落 9-5+len("abcde")=9。
+        let (edits, head) = text_drag_edits((2, 7), 9, "abcde");
+        assert_eq!(edits, vec![(2, 7, String::new()), (9, 9, "abcde".to_string())]);
+        assert_eq!(head, 9);
+        // 向前投到源之前：插入点不前移，光标落在插入文本末尾。
+        let (edits, head) = text_drag_edits((5, 8), 1, "xyz");
+        assert_eq!(edits, vec![(5, 8, String::new()), (1, 1, "xyz".to_string())]);
+        assert_eq!(head, 4);
+    }
+
+    #[test]
+    fn text_drag_edit_semantics_roundtrip() {
+        // 用 Document.edit_many 验证前移/后移投放后的文本与一次撤销还原。
+        let mut doc = Document::from_text("hello world".to_string(), None, 1);
+        // "hello" 移到行尾。
+        let (edits, _) = text_drag_edits((0, 5), 11, "hello");
+        doc.edit_many(Selection::default(), edits, Selection::default());
+        assert_eq!(doc.text(), " worldhello");
+        assert!(doc.undo.can_undo());
+        assert!(doc.undo().is_some());
+        assert_eq!(doc.text(), "hello world");
+    }
 
     #[test]
     fn smart_home_target_roundtrip() {

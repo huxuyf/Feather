@@ -27,8 +27,8 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HICON, HMENU, IDC_ARROW, IsIconic, LoadCursorW, MSG, PostQuitMessage,
-    RegisterClassW, SendMessageW, ASFW_ANY, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    GetWindowRect, HICON, HMENU, IDC_ARROW, IDC_SIZEALL, IsIconic, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassW, SendMessageW, ASFW_ANY, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
     LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
     WM_CHAR, WM_CLOSE,
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_SETFOCUS, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 /// 从嵌入的 .ico 目录中挑选最贴近目标尺寸的帧（优先不小于目标的帧），
@@ -437,6 +437,16 @@ unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_SETCURSOR => {
+            // 选中文本拖动中：把 I 形光标换成移动光标（命中客户区时接管）。
+            if app.text_drag.active && (lparam.0 & 0xFFFF) == 1 /* HTCLIENT */ {
+                let cur = LoadCursorW(HINSTANCE::default(), IDC_SIZEALL).unwrap_or_default();
+                let _ = SetCursor(cur);
+                Some(LRESULT(1))
+            } else {
+                None
+            }
+        }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
