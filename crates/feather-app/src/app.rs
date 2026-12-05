@@ -2014,19 +2014,16 @@ impl App {
     }
 
     pub fn update_title(&mut self) {
-        // 完整路径只在标题栏显示（文件名在前、所在目录在后：任务栏与 Alt+Tab
-        // 从右截断标题，路径在前会看不到文件名）；状态栏左区留给提示信息。
+        // 标题栏只显示当前标签页文件的完整路径（未命名标签没有路径，退回显示名）。
         let title = if let Some(tab) = self.tab() {
-            let mut name = tab.doc.display_name();
-            if let Some(dir) = tab.doc.path.as_ref().and_then(|p| p.parent()) {
-                name.push_str(" - ");
-                name.push_str(&Self::display_path(dir));
-            }
+            let mut name = match &tab.doc.path {
+                Some(p) => Self::display_path(p),
+                None => tab.doc.display_name(),
+            };
             if tab.doc.is_dirty() {
-                format!("● {name} - Feather")
-            } else {
-                format!("{name} - Feather")
+                name.insert_str(0, "● ");
             }
+            name
         } else {
             "Feather".to_string()
         };
