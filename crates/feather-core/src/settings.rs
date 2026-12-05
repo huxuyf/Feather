@@ -45,6 +45,8 @@ pub struct LanguageOverride {
     pub auto_indent: Option<bool>,
     /// 回车时列表自动续行（`1. ` → `2. `、`- ` → `- `）；缺省跟随全局。
     pub continue_lists: Option<bool>,
+    /// 回车时行注释自动续行（`// ` → `// `）；缺省跟随全局。
+    pub continue_comments: Option<bool>,
     /// 键为命令标识；空字符串表示在该语言下解除绑定。
     pub keybindings: BTreeMap<String, String>,
 }
@@ -57,6 +59,8 @@ pub struct EffectiveEditor {
     pub auto_indent: bool,
     /// 回车时列表自动续行。
     pub continue_lists: bool,
+    /// 回车时行注释自动续行。
+    pub continue_comments: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -82,6 +86,8 @@ pub struct EditorSettings {
     pub auto_indent: bool,
     /// 回车时列表自动续行：`1. ` → `2. `、`- `/`* `/`+ ` → 同前缀；空列表项退出。
     pub continue_lists: bool,
+    /// 回车时行注释自动续行：整行为注释时下一行续接同一注释前缀；空注释行退出。
+    pub continue_comments: bool,
     /// 在标签页上点击鼠标中键直接关闭标签页（默认关闭）。
     pub close_tab_on_middle: bool,
     /// 在标签页上点击鼠标右键直接关闭标签页；开启后 Shift+右键弹出菜单（默认关闭）。
@@ -241,6 +247,7 @@ impl Default for EditorSettings {
             highlight_current_line: true,
             auto_indent: true,
             continue_lists: true,
+            continue_comments: true,
             close_tab_on_middle: false,
             close_tab_on_right: false,
             close_tab_on_double: false,
@@ -358,6 +365,9 @@ impl Settings {
             continue_lists: over
                 .and_then(|o| o.continue_lists)
                 .unwrap_or(self.editor.continue_lists),
+            continue_comments: over
+                .and_then(|o| o.continue_comments)
+                .unwrap_or(self.editor.continue_comments),
         }
     }
 
@@ -526,6 +536,23 @@ mod tests {
         assert!(!s.editor.continue_lists);
         assert!(!s.editor_for("python").continue_lists);
         assert!(s.editor_for("markdown").continue_lists);
+    }
+
+    #[test]
+    fn continue_comments_default_on_and_overridable() {
+        // 旧配置缺 continue_comments 字段：serde 默认补 true。
+        let src = r#"{ "editor": { "tab_width": 4 } }"#;
+        let s = Settings::from_str(src);
+        assert!(s.editor.continue_comments);
+        assert!(s.editor_for("rust").continue_comments);
+
+        // 全局开启；语言覆盖可单独关闭。
+        let src = r#"{
+          "languages": { "python": { "continue_comments": false } }
+        }"#;
+        let s = Settings::from_str(src);
+        assert!(!s.editor_for("python").continue_comments);
+        assert!(s.editor_for("rust").continue_comments);
     }
 
     #[test]

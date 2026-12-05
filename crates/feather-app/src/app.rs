@@ -3306,6 +3306,9 @@ impl App {
         if let Some(value) = spec.settings.continue_lists {
             eff.continue_lists = value;
         }
+        if let Some(value) = spec.settings.continue_comments {
+            eff.continue_comments = value;
+        }
         eff
     }
 
@@ -3316,18 +3319,30 @@ impl App {
             .map(|t| t.doc.language.clone())
             .unwrap_or_default();
         let eff = self.editor_cfg(&language);
+        let spec = self.langs.resolve_id(&language);
+        // 括号对展开只对代码语言生效，且跟随自动缩进开关
+        // （关掉自动缩进 = 回车保持朴素换行）。
+        let expand_pairs = eff.auto_indent && spec.kind == feather_syntax::LangKind::Code;
+        let indent_unit = if eff.use_spaces {
+            " ".repeat(eff.tab_width)
+        } else {
+            "\t".to_string()
+        };
         let Some(tab) = self.tab() else { return };
         let eol = tab.doc.eol.as_str().to_string();
-        // 列表自动续行：Markdown 恒启用（含代码围栏语义）；
-        // 其他语言按设置 continue_lists（全局开关或语言覆盖）续接列表。
-        let cont = if language == "markdown" {
-            feather_core::blockedit::markdown_continue(&tab.doc.buffer, tab.sel, &eol)
-        } else if eff.continue_lists {
-            feather_core::blockedit::list_continue(&tab.doc.buffer, tab.sel, &eol)
-        } else {
-            None
+        // 回车上下文动作：括号对展开 → Markdown 续行（围栏 / 引用 / 列表）
+        // 或列表续行 → 行注释续行；均未命中走默认换行。
+        let opts = feather_core::blockedit::NewlineOpts {
+            markdown: language == "markdown",
+            continue_lists: eff.continue_lists,
+            continue_comments: eff.continue_comments,
+            comment_tokens: &spec.line_comments,
+            expand_pairs,
+            indent_unit: &indent_unit,
         };
-        if let Some(block) = cont {
+        if let Some(block) =
+            feather_core::blockedit::newline_block(&tab.doc.buffer, tab.sel, &eol, &opts)
+        {
             self.apply_block_edit(block);
             return;
         }
@@ -5247,9 +5262,15 @@ impl App {
                         ),
                         Self::settings_toggle_row(
                             "列表自动续行",
-                            Some("回车续接 1. / - / * 等列表前缀（Markdown 另含围栏续行）"),
+                            Some("回车续接 1. / - / * 等列表前缀（Markdown 另含引用与围栏续行）"),
                             SettingId::ContinueLists,
                             s.editor.continue_lists,
+                        ),
+                        Self::settings_toggle_row(
+                            "注释自动续行",
+                            Some("在整行注释的行尾回车，下一行续接同一注释前缀（// # -- 等）"),
+                            SettingId::ContinueComments,
+                            s.editor.continue_comments,
                         ),
                         Self::settings_toggle_row(
                             "缩进参考线",
@@ -5730,6 +5751,10 @@ impl App {
             }
             SettingId::ContinueLists => {
                 self.settings.editor.continue_lists = !self.settings.editor.continue_lists;
+                self.persist_settings();
+            }
+            SettingId::ContinueComments => {
+                self.settings.editor.continue_comments = !self.settings.editor.continue_comments;
                 self.persist_settings();
             }
             SettingId::FocusMode => {

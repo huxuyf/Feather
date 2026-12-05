@@ -47,8 +47,10 @@ pub struct LangSettings {
     pub tab_width: Option<usize>,
     pub use_spaces: Option<bool>,
     pub auto_indent: Option<bool>,
-    /// 回车时列表自动续行；缺省跟随全局设置（Markdown 恒启用，另含围栏续行）。
+    /// 回车时列表自动续行；缺省跟随全局设置（Markdown 另含围栏与引用续行，不受此开关影响）。
     pub continue_lists: Option<bool>,
+    /// 回车时行注释自动续行；缺省跟随全局设置。Markdown 无行注释语义，不受影响。
+    pub continue_comments: Option<bool>,
 }
 
 /// 一种语言的高亮配置。对应 `languages/<id>.json`。

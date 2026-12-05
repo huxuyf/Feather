@@ -490,26 +490,122 @@ fn unordered_prefix(line: &str) -> Option<(&str, char, &str)> {
     Some((line.get(..indent_len)?, bullet, after.get(..sep_len)?))
 }
 
-/// Markdown 列表/代码围栏自动续行（借自 CudaText Markdown Auto Continue）。
-///
-/// 仅当光标为空选区且位于行尾时触发；返回 `None` 表示走默认换行：
-/// - 代码围栏内空行且上一行是开启围栏、下一行不是围栏 → 自动补围栏收尾
-/// - 开启围栏行尾 → 插入空行并自动补闭合围栏，光标停在空行
-/// - 列表项尾 → 续一行同前缀（有序列表序号 +1）
-/// - 空列表项尾 → 清除前缀退出列表
-///
-/// 列表部分与语言无关，委托 [`list_continue`]；围栏语义仅 Markdown 有。
-pub fn markdown_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<BlockEdit> {
+/// 行首前缀类结构（列表项、引用、行注释）的续行决策。
+enum Continue {
+    /// 空项：清除整行内容退出。
+    Exit,
+    /// 下一行续接该前缀。
+    Prefix(String),
+}
+
+/// 光标所在行的行号、内容末尾与整行文本；仅当光标为空选区且位于行尾时返回。
+fn caret_line_end(buf: &Buffer, sel: Selection) -> Option<(usize, usize, String)> {
     if !sel.is_empty() {
         return None;
     }
-    let head = sel.head;
-    let line = buf.line_of_byte(head);
+    let line = buf.line_of_byte(sel.head);
     let content_end = buf.line_content_end(line);
-    if head != content_end {
+    if sel.head != content_end {
         return None;
     }
-    let text = buf.line_string(line);
+    Some((line, content_end, buf.line_string(line)))
+}
+
+/// 按 [`Continue`] 生成块编辑：退出时清除整行内容、光标回到行首；
+/// 续接时在行尾插入换行与前缀，光标停在前缀之后。
+fn continue_edit(
+    buf: &Buffer,
+    line: usize,
+    content_end: usize,
+    eol: &str,
+    cont: Continue,
+) -> BlockEdit {
+    match cont {
+        Continue::Exit => {
+            let line_start = buf.line_start(line);
+            BlockEdit {
+                edits: vec![(line_start, content_end, String::new())],
+                selection: Selection::new(line_start),
+            }
+        }
+        Continue::Prefix(prefix) => {
+            let inserted = format!("{eol}{prefix}");
+            let head = content_end + inserted.len();
+            BlockEdit {
+                edits: vec![(content_end, content_end, inserted)],
+                selection: Selection::new(head),
+            }
+        }
+    }
+}
+
+/// 任务列表标记：正文以 `[ ]` / `[x]` / `[X]` 开头且其后是空白或行尾时，
+/// 返回标记之后的正文。
+fn task_body(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix('[')?;
+    let rest = match rest.chars().next()? {
+        ' ' | 'x' | 'X' => &rest[1..],
+        _ => return None,
+    };
+    let rest = rest.strip_prefix(']')?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+/// 列表项前缀之后的续行决策：任务列表项（`- [ ] 待办`）续接未勾选的复选框；
+/// 前缀后无内容或任务项为空（`- [ ]`）时退出。
+fn list_continue_of(prefix: String, body: &str) -> Continue {
+    if body.trim().is_empty() {
+        return Continue::Exit;
+    }
+    match task_body(body) {
+        Some(rest) if rest.trim().is_empty() => Continue::Exit,
+        Some(_) => Continue::Prefix(format!("{prefix}[ ] ")),
+        None => Continue::Prefix(prefix),
+    }
+}
+
+/// Markdown 引用续行决策：`> 引用` 续 `> `（保留分隔空白，`>引用` 补一个空格），
+/// 嵌套引用逐层保留（`> > ` 续 `> > `）；空引用项（只有 `>`）退出；
+/// 非引用行返回 `None`。
+fn quote_continue(line: &str) -> Option<Continue> {
+    let indent_len = line.len() - line.trim_start().len();
+    let mut rest = &line[indent_len..];
+    let mut prefix = line.get(..indent_len)?.to_string();
+    loop {
+        rest = rest.strip_prefix('>')?;
+        let sep_len = rest.len() - rest.trim_start().len();
+        let sep = &rest[..sep_len];
+        rest = &rest[sep_len..];
+        prefix.push('>');
+        // 紧跟正文时补一个空格，方便继续输入。
+        prefix.push_str(if sep.is_empty() { " " } else { sep });
+        if !rest.starts_with('>') {
+            break;
+        }
+    }
+    if rest.trim().is_empty() {
+        Some(Continue::Exit)
+    } else {
+        Some(Continue::Prefix(prefix))
+    }
+}
+
+/// Markdown 续行（借自 CudaText Markdown Auto Continue）：代码围栏、引用块与
+/// 列表（含任务列表）的回车续接；围栏与引用是 Markdown 专属语义，列表部分
+/// 与语言无关（[`list_continue`]）。等价于 `continue_lists` 开启时的
+/// [`newline_block`] Markdown 分支。
+pub fn markdown_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<BlockEdit> {
+    markdown_continue_opts(buf, sel, eol, true)
+}
+
+/// 同 [`markdown_continue`]，`lists` 为 `false` 时列表不续行（围栏与引用照常）。
+fn markdown_continue_opts(
+    buf: &Buffer,
+    sel: Selection,
+    eol: &str,
+    lists: bool,
+) -> Option<BlockEdit> {
+    let (line, content_end, text) = caret_line_end(buf, sel)?;
     let fence_before = (0..line)
         .filter(|i| fence_marker(&buf.line_string(*i)).is_some())
         .count();
@@ -547,24 +643,23 @@ pub fn markdown_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<Bloc
         return None;
     }
 
+    // 引用块：`> 引用` 续 `> `，空引用项退出。
+    if let Some(cont) = quote_continue(&text) {
+        return Some(continue_edit(buf, line, content_end, eol, cont));
+    }
+
     // 列表续行与语言无关，委托 list_continue。
-    list_continue(buf, sel, eol)
+    if lists {
+        list_continue(buf, sel, eol)
+    } else {
+        None
+    }
 }
 
-/// 列表自动续行（与语言无关）：有序列表序号 +1、无序列表同前缀；
-/// 空列表项（前缀后无内容）清除前缀退出列表。
-/// 内核对启用 `continue_lists` 的语言在回车时调用，Markdown 恒启用。
+/// 列表自动续行（与语言无关）：有序列表序号 +1、无序列表同前缀；任务列表项
+/// 续接未勾选的复选框；空列表项（前缀后无内容）清除前缀退出列表。
 pub fn list_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<BlockEdit> {
-    if !sel.is_empty() {
-        return None;
-    }
-    let head = sel.head;
-    let line = buf.line_of_byte(head);
-    let content_end = buf.line_content_end(line);
-    if head != content_end {
-        return None;
-    }
-    let text = buf.line_string(line);
+    let (line, content_end, text) = caret_line_end(buf, sel)?;
 
     if let Some((indent, num, sep)) = ordered_prefix(&text) {
         let Some(next) = num.checked_add(1) else {
@@ -574,43 +669,143 @@ pub fn list_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<BlockEdi
         let rest = &text[indent_len..];
         let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
         let body = &rest[digits + 1 + sep.len()..];
-        if body.trim().is_empty() {
-            // 空列表项：清除前缀退出列表。
-            return Some(BlockEdit {
-                edits: vec![(buf.line_start(line), content_end, String::new())],
-                selection: Selection::new(buf.line_start(line)),
-            });
-        }
-        let prefix = format!("{indent}{next}.{sep}");
-        let inserted = format!("{eol}{prefix}");
-        let at = content_end;
-        let head = at + inserted.len();
-        return Some(BlockEdit {
-            edits: vec![(at, at, inserted)],
-            selection: Selection::new(head),
-        });
+        let cont = list_continue_of(format!("{indent}{next}.{sep}"), body);
+        return Some(continue_edit(buf, line, content_end, eol, cont));
     }
 
     if let Some((indent, bullet, sep)) = unordered_prefix(&text) {
         let indent_len = text.len() - text.trim_start().len();
         let rest = &text[indent_len..];
         let body = &rest[bullet.len_utf8() + sep.len()..];
-        if body.trim().is_empty() {
-            return Some(BlockEdit {
-                edits: vec![(buf.line_start(line), content_end, String::new())],
-                selection: Selection::new(buf.line_start(line)),
-            });
-        }
-        let prefix = format!("{indent}{bullet}{sep}");
-        let inserted = format!("{eol}{prefix}");
-        let at = content_end;
-        let head = at + inserted.len();
-        return Some(BlockEdit {
-            edits: vec![(at, at, inserted)],
-            selection: Selection::new(head),
-        });
+        let cont = list_continue_of(format!("{indent}{bullet}{sep}"), body);
+        return Some(continue_edit(buf, line, content_end, eol, cont));
     }
 
+    None
+}
+
+/// 行注释自动续行（与语言无关）：整行为行注释（缩进 + token + 延伸符如
+/// `///`、`//!`、`---` + 分隔空白 + 正文）且光标在行尾时，下一行续接同前缀
+/// （`#注释` 这种紧跟正文的写法续行时补一个空格）；空注释行（只有前缀）
+/// 回车清除前缀退出。`tokens` 为语言的行注释起始串，多个时取行首匹配的最长一个。
+pub fn comment_continue(
+    buf: &Buffer,
+    sel: Selection,
+    eol: &str,
+    tokens: &[String],
+) -> Option<BlockEdit> {
+    let (line, content_end, text) = caret_line_end(buf, sel)?;
+    let indent_len = text.len() - text.trim_start().len();
+    let rest = &text[indent_len..];
+    let token = tokens
+        .iter()
+        .filter(|t| !t.is_empty() && rest.starts_with(t.as_str()))
+        .max_by_key(|t| t.len())?;
+    let after = &rest[token.len()..];
+    // token 的延伸写法（`///`、`////`、`---`、`##`）原样续接；`!` 只跟在 `/` 后（`//!`）。
+    let last = token.chars().next_back()?;
+    let ext_len: usize = after
+        .chars()
+        .take_while(|c| *c == last || (last == '/' && *c == '!'))
+        .map(char::len_utf8)
+        .sum();
+    let ext = &after[..ext_len];
+    let after = &after[ext_len..];
+    let sep_len = after.len() - after.trim_start().len();
+    let cont = if after[sep_len..].trim().is_empty() {
+        Continue::Exit
+    } else {
+        let sep = if sep_len == 0 { " " } else { &after[..sep_len] };
+        Continue::Prefix(format!("{}{token}{ext}{sep}", &text[..indent_len]))
+    };
+    Some(continue_edit(buf, line, content_end, eol, cont))
+}
+
+/// 光标夹在空括号对中间（`{|}`、`(|)`、`[|]`）时，回车展开为三行：
+/// 开括号行 / 多缩进一级的空行（光标停此）/ 与开括号同缩进的闭合括号行。
+pub fn expand_pair(
+    buf: &Buffer,
+    sel: Selection,
+    eol: &str,
+    indent_unit: &str,
+) -> Option<BlockEdit> {
+    if !sel.is_empty() {
+        return None;
+    }
+    let head = sel.head;
+    if head == 0 || head >= buf.len() {
+        return None;
+    }
+    let open = buf
+        .byte_slice(buf.floor_char_boundary(head - 1), head)
+        .chars()
+        .next()?;
+    let close = match open {
+        '{' => '}',
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    if buf.byte_slice(head, head + close.len_utf8()) != close.to_string() {
+        return None;
+    }
+    let indent = buf.leading_whitespace(buf.line_of_byte(head));
+    let inner = format!("{indent}{indent_unit}");
+    let inserted = format!("{eol}{inner}{eol}{indent}");
+    let head = head + eol.len() + inner.len();
+    Some(BlockEdit {
+        edits: vec![(sel.head, sel.head, inserted)],
+        selection: Selection::new(head),
+    })
+}
+
+/// 回车时上下文动作的开关与参数（见 [`newline_block`]）。
+#[derive(Debug, Clone, Default)]
+pub struct NewlineOpts<'a> {
+    /// 当前为 Markdown：启用围栏、引用、任务列表等 Markdown 专属续行。
+    pub markdown: bool,
+    /// 列表自动续行（设置 `continue_lists`）。
+    pub continue_lists: bool,
+    /// 行注释自动续行（设置 `continue_comments`）；`comment_tokens` 为空时无效。
+    pub continue_comments: bool,
+    /// 语言的行注释起始串（语言配置的 `line_comments`）。
+    pub comment_tokens: &'a [String],
+    /// 光标夹在空括号对中间时展开为三行（代码语言且开启自动缩进）。
+    pub expand_pairs: bool,
+    /// 一级缩进的文本（Tab 或 `tab_width` 个空格），括号对展开时使用。
+    pub indent_unit: &'a str,
+}
+
+/// 回车时的上下文动作，依次尝试：括号对展开 → Markdown 续行（围栏 / 引用 /
+/// 列表）或列表续行 → 行注释续行（Markdown 除外：`#` 是标题不是注释）。
+/// 全部未命中返回 `None`，走默认换行。
+pub fn newline_block(
+    buf: &Buffer,
+    sel: Selection,
+    eol: &str,
+    opts: &NewlineOpts,
+) -> Option<BlockEdit> {
+    if opts.expand_pairs {
+        if let Some(block) = expand_pair(buf, sel, eol, opts.indent_unit) {
+            return Some(block);
+        }
+    }
+    if opts.markdown {
+        if let Some(block) = markdown_continue_opts(buf, sel, eol, opts.continue_lists) {
+            return Some(block);
+        }
+    } else {
+        if opts.continue_lists {
+            if let Some(block) = list_continue(buf, sel, eol) {
+                return Some(block);
+            }
+        }
+        if opts.continue_comments {
+            if let Some(block) = comment_continue(buf, sel, eol, opts.comment_tokens) {
+                return Some(block);
+            }
+        }
+    }
     None
 }
 
@@ -863,6 +1058,213 @@ mod tests {
         let buf = Buffer::new("1. abc");
         let mid = buf.byte_of_line_col(0, 3);
         assert!(list_continue(&buf, Selection::new(mid), "\n").is_none());
+    }
+
+    fn continued(line: &str) -> String {
+        let buf = Buffer::new(line);
+        let edit = list_continue(&buf, Selection::new(buf.len()), "\n").expect("应续行");
+        apply_text(line, &edit)
+    }
+
+    #[test]
+    fn task_list_items_keep_unchecked_box() {
+        assert_eq!(continued("- [ ] 待办"), "- [ ] 待办\n- [ ] ");
+        // 已勾选项续出未勾选的新项；符号与缩进保留。
+        assert_eq!(continued("* [x] 已完成"), "* [x] 已完成\n* [ ] ");
+        assert_eq!(continued("  + [X] 大写勾选"), "  + [X] 大写勾选\n  + [ ] ");
+        assert_eq!(continued("1. [ ] 有序任务"), "1. [ ] 有序任务\n2. [ ] ");
+        // 空任务项退出列表（清除整行）。
+        for empty in ["- [ ]", "* [x]", "- [ ]  "] {
+            let buf = Buffer::new(empty);
+            let edit = list_continue(&buf, Selection::new(buf.len()), "\n").expect("应退出");
+            assert_eq!(apply_text(empty, &edit), "");
+        }
+        // `[` 开头但不是任务标记的正文按普通列表续行。
+        assert_eq!(continued("- [链接] 文字"), "- [链接] 文字\n- ");
+    }
+
+    #[test]
+    fn markdown_continues_blockquote() {
+        let cases = [
+            ("> 引用", "> 引用\n> "),
+            (">  两个空格保留", ">  两个空格保留\n>  "),
+            (">紧跟正文补空格", ">紧跟正文补空格\n> "),
+            ("  > 缩进引用", "  > 缩进引用\n  > "),
+            ("> > 嵌套引用", "> > 嵌套引用\n> > "),
+        ];
+        for (line, want) in cases {
+            let buf = Buffer::new(line);
+            let edit = markdown_continue(&buf, Selection::new(buf.len()), "\n").expect("应续行");
+            assert_eq!(apply_text(line, &edit), want);
+        }
+        // 空引用项退出。
+        for empty in [">", "> "] {
+            let buf = Buffer::new(empty);
+            let edit = markdown_continue(&buf, Selection::new(buf.len()), "\n").expect("应退出");
+            assert_eq!(apply_text(empty, &edit), "");
+        }
+        // 引用里的列表按引用续行，不升级为列表续行。
+        assert_eq!(continued_quote("> - 列表项"), "> - 列表项\n> ");
+        // 围栏内的 `>` 不是引用。
+        let buf = Buffer::new("```\n> 不是引用");
+        assert!(markdown_continue(&buf, Selection::new(buf.len()), "\n").is_none());
+    }
+
+    fn continued_quote(line: &str) -> String {
+        let buf = Buffer::new(line);
+        let edit = markdown_continue(&buf, Selection::new(buf.len()), "\n").expect("应续行");
+        apply_text(line, &edit)
+    }
+
+    #[test]
+    fn comment_lines_continue_with_same_prefix() {
+        let cases: [(&str, &[&str], &str); 9] = [
+            ("// 说明", &["//"], "// 说明\n// "),
+            ("/// 文档注释", &["//"], "/// 文档注释\n/// "),
+            ("//! 内部文档", &["//"], "//! 内部文档\n//! "),
+            ("#注释无空格", &["#"], "#注释无空格\n# "),
+            ("## 分节标题", &["#"], "## 分节标题\n## "),
+            ("-- SQL 注释", &["--"], "-- SQL 注释\n-- "),
+            ("; ini 注释", &[";", "#"], "; ini 注释\n; "),
+            ("# ini 注释", &[";", "#"], "# ini 注释\n# "),
+            ("    // 缩进注释", &["//"], "    // 缩进注释\n    // "),
+        ];
+        for (line, tokens, want) in cases {
+            let tokens: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+            let buf = Buffer::new(line);
+            let edit =
+                comment_continue(&buf, Selection::new(buf.len()), "\n", &tokens).expect("应续行");
+            assert_eq!(apply_text(line, &edit), want);
+        }
+        // 空注释行退出（清除整行，含缩进）。
+        for empty in ["//", "//   ", "    #"] {
+            let buf = Buffer::new(empty);
+            let edit =
+                comment_continue(&buf, Selection::new(buf.len()), "\n", &["//".into(), "#".into()])
+                    .expect("应退出");
+            assert_eq!(apply_text(empty, &edit), "");
+        }
+        // 行尾注释（行首不是注释）、光标不在行尾、无 token、空行：都不续。
+        let buf = Buffer::new("int x; // 行尾注释");
+        assert!(comment_continue(&buf, Selection::new(buf.len()), "\n", &["//".into()]).is_none());
+        let buf = Buffer::new("// 说明");
+        let mid = buf.byte_of_line_col(0, 4);
+        assert!(comment_continue(&buf, Selection::new(mid), "\n", &["//".into()]).is_none());
+        let buf = Buffer::new("// 说明");
+        assert!(comment_continue(&buf, Selection::new(buf.len()), "\n", &[]).is_none());
+        let buf = Buffer::new("");
+        assert!(comment_continue(&buf, Selection::new(0), "\n", &["//".into()]).is_none());
+    }
+
+    #[test]
+    fn enter_between_empty_bracket_pair_expands() {
+        // `fn f() {|}`：光标在闭合括号前。
+        let src = "fn f() {}";
+        let buf = Buffer::new(src);
+        let edit = expand_pair(&buf, Selection::new(buf.len() - 1), "\n", "    ").expect("应展开");
+        assert_eq!(apply_text(src, &edit), "fn f() {\n    \n}");
+        assert_eq!(edit.selection.head, "fn f() {\n    ".len());
+
+        // 与开括号同行缩进的闭合括号；Tab 缩进；括号后还有内容。
+        let src = "    if x {}";
+        let buf = Buffer::new(src);
+        let at = buf.byte_of_line_col(0, 10);
+        let edit = expand_pair(&buf, Selection::new(at), "\n", "\t").expect("应展开");
+        assert_eq!(apply_text(src, &edit), "    if x {\n    \t\n    }");
+        let src = "call();";
+        let buf = Buffer::new(src);
+        let edit = expand_pair(&buf, Selection::new(5), "\r\n", "").expect("应展开");
+        assert_eq!(apply_text(src, &edit), "call(\r\n\r\n);");
+
+        // 不展开：括号对之间有内容、光标在 `}` 之后、括号不配对、非括号、非空选区。
+        let src = "fn f() {x}";
+        let buf = Buffer::new(src);
+        assert!(expand_pair(&buf, Selection::new(buf.len()), "\n", "    ").is_none());
+        assert!(expand_pair(&buf, Selection::new(8), "\n", "    ").is_none());
+        let buf = Buffer::new("{]");
+        assert!(expand_pair(&buf, Selection::new(1), "\n", "    ").is_none());
+        let buf = Buffer::new("a|b");
+        assert!(expand_pair(&buf, Selection::new(2), "\n", "    ").is_none());
+        let buf = Buffer::new("{}");
+        assert!(expand_pair(&buf, Selection::with_anchor(0, 2), "\n", "    ").is_none());
+        // 含多字节字符时光标前后按字符边界取括号。
+        let src = "f(「中文」){}";
+        let buf = Buffer::new(src);
+        let edit = expand_pair(&buf, Selection::new(buf.len() - 1), "\n", "  ").expect("应展开");
+        assert_eq!(apply_text(src, &edit), "f(「中文」){\n  \n}");
+    }
+
+    #[test]
+    fn newline_block_dispatches_by_options() {
+        let hash = ["#".to_string()];
+        let slash = ["//".to_string()];
+        let none = NewlineOpts {
+            markdown: false,
+            continue_lists: false,
+            continue_comments: false,
+            comment_tokens: &hash,
+            expand_pairs: false,
+            indent_unit: "    ",
+        };
+        // 全关：一律默认换行。
+        for src in ["- 项", "// 说明", "{}"] {
+            let buf = Buffer::new(src);
+            let at = if src == "{}" { 1 } else { buf.len() };
+            assert!(newline_block(&buf, Selection::new(at), "\n", &none).is_none());
+        }
+
+        // 列表开关关闭时 Markdown 列表不再续行，但围栏与引用照常。
+        let md_off = NewlineOpts {
+            markdown: true,
+            ..none.clone()
+        };
+        let buf = Buffer::new("1. 项");
+        assert!(newline_block(&buf, Selection::new(buf.len()), "\n", &md_off).is_none());
+        let buf = Buffer::new("> 引用");
+        let edit = newline_block(&buf, Selection::new(buf.len()), "\n", &md_off).expect("引用续行");
+        assert_eq!(apply_text("> 引用", &edit), "> 引用\n> ");
+        let buf = Buffer::new("```");
+        let edit = newline_block(&buf, Selection::new(buf.len()), "\n", &md_off).expect("围栏续行");
+        assert_eq!(apply_text("```", &edit), "```\n\n```");
+        // Markdown 不走行注释续行：`#` 是标题而非注释，即使配置了该 token。
+        let md_comment = NewlineOpts {
+            continue_comments: true,
+            ..md_off.clone()
+        };
+        let buf = Buffer::new("# 标题");
+        assert!(newline_block(&buf, Selection::new(buf.len()), "\n", &md_comment).is_none());
+
+        // 非 Markdown：列表与注释各自受开关控制。
+        let lists = NewlineOpts {
+            continue_lists: true,
+            ..none.clone()
+        };
+        let buf = Buffer::new("- 项");
+        let edit = newline_block(&buf, Selection::new(buf.len()), "\n", &lists).expect("列表续行");
+        assert_eq!(apply_text("- 项", &edit), "- 项\n- ");
+        let buf = Buffer::new("# 注释");
+        assert!(newline_block(&buf, Selection::new(buf.len()), "\n", &lists).is_none());
+        let comments = NewlineOpts {
+            continue_comments: true,
+            ..none.clone()
+        };
+        let buf = Buffer::new("# 注释");
+        let edit = newline_block(&buf, Selection::new(buf.len()), "\n", &comments).expect("注释续行");
+        assert_eq!(apply_text("# 注释", &edit), "# 注释\n# ");
+
+        // 括号对展开优先于续行，且受 expand_pairs 控制。
+        let src = "// [x] {}";
+        let buf = Buffer::new(src);
+        let at = buf.len() - 1;
+        let expanded = NewlineOpts {
+            expand_pairs: true,
+            continue_lists: true,
+            continue_comments: true,
+            comment_tokens: &slash,
+            ..none.clone()
+        };
+        let edit = newline_block(&buf, Selection::new(at), "\n", &expanded).expect("应展开");
+        assert_eq!(apply_text(src, &edit), "// [x] {\n    \n}");
     }
 
     #[test]
