@@ -90,7 +90,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "feather-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "embed-resource",
  "feather-core",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "feather-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "encoding_rs",
  "regex",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "feather-format"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "feather-core",
  "feather-win",
@@ -130,14 +130,14 @@ dependencies = [
 
 [[package]]
 name = "feather-md"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pulldown-cmark",
 ]
 
 [[package]]
 name = "feather-plugin"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "rquickjs",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "feather-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "feather-syntax"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "feather-core",
  "regex",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "feather-win"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows",
 ]
