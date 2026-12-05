@@ -3263,23 +3263,34 @@ impl App {
         if let Some(value) = spec.settings.auto_indent {
             eff.auto_indent = value;
         }
+        if let Some(value) = spec.settings.continue_lists {
+            eff.continue_lists = value;
+        }
         eff
     }
 
     pub fn insert_newline(&mut self) {
+        // 先取语言与配置（&self），再取 &mut Tab，避免借用冲突。
+        let language = self
+            .tab()
+            .map(|t| t.doc.language.clone())
+            .unwrap_or_default();
+        let eff = self.editor_cfg(&language);
         let Some(tab) = self.tab() else { return };
         let eol = tab.doc.eol.as_str().to_string();
-        // Markdown 列表/代码围栏自动续行；不匹配时走默认换行。
-        if tab.doc.language == "markdown" {
-            let sel = tab.sel;
-            if let Some(block) =
-                feather_core::blockedit::markdown_continue(&tab.doc.buffer, sel, &eol)
-            {
-                self.apply_block_edit(block);
-                return;
-            }
+        // 列表自动续行：Markdown 恒启用（含代码围栏语义）；
+        // 其他语言按设置 continue_lists（全局开关或语言覆盖）续接列表。
+        let cont = if language == "markdown" {
+            feather_core::blockedit::markdown_continue(&tab.doc.buffer, tab.sel, &eol)
+        } else if eff.continue_lists {
+            feather_core::blockedit::list_continue(&tab.doc.buffer, tab.sel, &eol)
+        } else {
+            None
+        };
+        if let Some(block) = cont {
+            self.apply_block_edit(block);
+            return;
         }
-        let eff = self.editor_cfg(&tab.doc.language);
         let mut indent = if eff.auto_indent {
             let line = tab.doc.buffer.line_of_byte(tab.sel.head);
             tab.doc.buffer.leading_whitespace(line)
@@ -5195,6 +5206,12 @@ impl App {
                             s.editor.auto_indent,
                         ),
                         Self::settings_toggle_row(
+                            "列表自动续行",
+                            Some("回车续接 1. / - / * 等列表前缀（Markdown 另含围栏续行）"),
+                            SettingId::ContinueLists,
+                            s.editor.continue_lists,
+                        ),
+                        Self::settings_toggle_row(
                             "缩进参考线",
                             Some("按每行前导缩进绘制竖直参考线"),
                             SettingId::IndentGuides,
@@ -5669,6 +5686,10 @@ impl App {
             }
             SettingId::AutoIndent => {
                 self.settings.editor.auto_indent = !self.settings.editor.auto_indent;
+                self.persist_settings();
+            }
+            SettingId::ContinueLists => {
+                self.settings.editor.continue_lists = !self.settings.editor.continue_lists;
                 self.persist_settings();
             }
             SettingId::FocusMode => {

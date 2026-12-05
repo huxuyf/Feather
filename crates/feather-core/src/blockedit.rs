@@ -497,6 +497,8 @@ fn unordered_prefix(line: &str) -> Option<(&str, char, &str)> {
 /// - 开启围栏行尾 → 插入空行并自动补闭合围栏，光标停在空行
 /// - 列表项尾 → 续一行同前缀（有序列表序号 +1）
 /// - 空列表项尾 → 清除前缀退出列表
+///
+/// 列表部分与语言无关，委托 [`list_continue`]；围栏语义仅 Markdown 有。
 pub fn markdown_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<BlockEdit> {
     if !sel.is_empty() {
         return None;
@@ -544,6 +546,25 @@ pub fn markdown_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<Bloc
         }
         return None;
     }
+
+    // 列表续行与语言无关，委托 list_continue。
+    list_continue(buf, sel, eol)
+}
+
+/// 列表自动续行（与语言无关）：有序列表序号 +1、无序列表同前缀；
+/// 空列表项（前缀后无内容）清除前缀退出列表。
+/// 内核对启用 `continue_lists` 的语言在回车时调用，Markdown 恒启用。
+pub fn list_continue(buf: &Buffer, sel: Selection, eol: &str) -> Option<BlockEdit> {
+    if !sel.is_empty() {
+        return None;
+    }
+    let head = sel.head;
+    let line = buf.line_of_byte(head);
+    let content_end = buf.line_content_end(line);
+    if head != content_end {
+        return None;
+    }
+    let text = buf.line_string(line);
 
     if let Some((indent, num, sep)) = ordered_prefix(&text) {
         let Some(next) = num.checked_add(1) else {
@@ -818,6 +839,30 @@ mod tests {
         let sel = Selection::new(buf.len());
         let edit = markdown_continue(&buf, sel, "\n").expect("应续行");
         assert_eq!(apply_text("* 中文内容", &edit), "* 中文内容\n* ");
+    }
+
+    #[test]
+    fn list_continue_is_language_agnostic() {
+        // 任意语言（非 markdown）都可用：有序 +1、无序同前缀、带缩进保留。
+        let buf = Buffer::new("1. 第一项");
+        let edit = list_continue(&buf, Selection::new(buf.len()), "\n").expect("应续行");
+        assert_eq!(apply_text("1. 第一项", &edit), "1. 第一项\n2. ");
+
+        let buf = Buffer::new("- 待办");
+        let edit = list_continue(&buf, Selection::new(buf.len()), "\n").expect("应续行");
+        assert_eq!(apply_text("- 待办", &edit), "- 待办\n- ");
+
+        let buf = Buffer::new("    + 缩进项");
+        let edit = list_continue(&buf, Selection::new(buf.len()), "\n").expect("应续行");
+        assert_eq!(apply_text("    + 缩进项", &edit), "    + 缩进项\n    + ");
+
+        // 非列表行不动。
+        let buf = Buffer::new("x = 1");
+        assert!(list_continue(&buf, Selection::new(buf.len()), "\n").is_none());
+        // 光标不在行尾不动。
+        let buf = Buffer::new("1. abc");
+        let mid = buf.byte_of_line_col(0, 3);
+        assert!(list_continue(&buf, Selection::new(mid), "\n").is_none());
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct LanguageOverride {
     pub tab_width: Option<usize>,
     pub use_spaces: Option<bool>,
     pub auto_indent: Option<bool>,
+    /// 回车时列表自动续行（`1. ` → `2. `、`- ` → `- `）；缺省跟随全局。
+    pub continue_lists: Option<bool>,
     /// 键为命令标识；空字符串表示在该语言下解除绑定。
     pub keybindings: BTreeMap<String, String>,
 }
@@ -53,6 +55,8 @@ pub struct EffectiveEditor {
     pub tab_width: usize,
     pub use_spaces: bool,
     pub auto_indent: bool,
+    /// 回车时列表自动续行。
+    pub continue_lists: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -76,6 +80,8 @@ pub struct EditorSettings {
     pub show_status_bar: bool,
     pub highlight_current_line: bool,
     pub auto_indent: bool,
+    /// 回车时列表自动续行：`1. ` → `2. `、`- `/`* `/`+ ` → 同前缀；空列表项退出。
+    pub continue_lists: bool,
     /// 在标签页上点击鼠标中键直接关闭标签页（默认关闭）。
     pub close_tab_on_middle: bool,
     /// 在标签页上点击鼠标右键直接关闭标签页；开启后 Shift+右键弹出菜单（默认关闭）。
@@ -234,6 +240,7 @@ impl Default for EditorSettings {
             show_status_bar: true,
             highlight_current_line: true,
             auto_indent: true,
+            continue_lists: true,
             close_tab_on_middle: false,
             close_tab_on_right: false,
             close_tab_on_double: false,
@@ -348,6 +355,9 @@ impl Settings {
             auto_indent: over
                 .and_then(|o| o.auto_indent)
                 .unwrap_or(self.editor.auto_indent),
+            continue_lists: over
+                .and_then(|o| o.continue_lists)
+                .unwrap_or(self.editor.continue_lists),
         }
     }
 
@@ -497,6 +507,25 @@ mod tests {
         assert!(other.use_spaces);
         assert_eq!(s.language_binding("yaml", "edit.formatDoc"), Some(None));
         assert_eq!(s.language_binding("python", "edit.formatDoc"), None);
+    }
+
+    #[test]
+    fn continue_lists_default_on_and_overridable() {
+        // 旧配置缺 continue_lists 字段：serde 默认补 true。
+        let src = r#"{ "editor": { "tab_width": 4 } }"#;
+        let s = Settings::from_str(src);
+        assert!(s.editor.continue_lists);
+        assert!(s.editor_for("python").continue_lists);
+
+        // 全局关闭；语言覆盖可单独打开。
+        let src = r#"{
+          "editor": { "continue_lists": false },
+          "languages": { "markdown": { "continue_lists": true } }
+        }"#;
+        let s = Settings::from_str(src);
+        assert!(!s.editor.continue_lists);
+        assert!(!s.editor_for("python").continue_lists);
+        assert!(s.editor_for("markdown").continue_lists);
     }
 
     #[test]

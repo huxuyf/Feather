@@ -37,7 +37,7 @@ Feather 的格式支持完全由配置文件驱动：一个 `languages/<id>.json
   "aliases": ["foolang"],
   "kind": "code",
   "sample": "# demo\nif ready {\n  say \"hello\"\n}\n",
-  "settings": { "tab_width": 2, "use_spaces": true, "auto_indent": true },
+  "settings": { "tab_width": 2, "use_spaces": true, "auto_indent": true, "continue_lists": true },
   "line_comments": ["#"],
   "block_comment": ["/*", "*/"],
   "strings": ["\"", "'"],
@@ -82,7 +82,7 @@ Feather 的格式支持完全由配置文件驱动：一个 `languages/<id>.json
 | `ignore_case` | bool | `false` | 关键字/常量/类型/注释标记/正则规则是否忽略大小写 |
 | `rules` | object[] | `[]` | 正则着色规则；`kind: "regex"` 时作为唯一着色来源，`kind: "code"` 时作为叠加层（字符串/注释优先，其余可被规则覆盖） |
 | `sample` | string | 无 | 自测样例；仓库内置配置的单测会实际跑一次高亮，不参与运行时 |
-| `settings` | object | `{}` | 按语言覆盖缩进：`tab_width` / `use_spaces` / `auto_indent` |
+| `settings` | object | `{}` | 按语言覆盖缩进与列表续行：`tab_width` / `use_spaces` / `auto_indent` / `continue_lists` |
 | `format` | object | 无 | 外部格式化器；见「格式化」 |
 | `association` | object | 无 | 文件关联与图标；见「文件关联与图标」 |
 
@@ -148,13 +148,15 @@ Feather 的格式支持完全由配置文件驱动：一个 `languages/<id>.json
 
 `sample` 只在仓库内置配置的单测中使用：`cargo test -p feather-syntax` 会遍历内置语言，对每个有 `sample` 的配置实际跑一次高亮，若产生不了任何着色区间则测试失败。用户目录中的配置不会自动参与该测试，但仍建议填写，便于人工核对。
 
-### settings：按语言覆盖缩进
+### settings：按语言覆盖缩进与列表续行
 
 ```json
-"settings": { "tab_width": 2, "use_spaces": true, "auto_indent": true }
+"settings": { "tab_width": 2, "use_spaces": true, "auto_indent": true, "continue_lists": true }
 ```
 
 优先级：语言 JSON 的 `settings` > `settings.jsonc` 的 `languages.<id>` > `settings.jsonc` 的全局 `editor`。`tab_width` 小于 1 时按 1 处理。
+
+`continue_lists` 控制回车时列表自动续行：行尾为 `1. xxx` 续 `2. `（序号 +1），`- `/`* `/`+ ` 续同前缀；空列表项回车清除前缀退出列表。全局开关为 `settings.jsonc` 的 `editor.continue_lists`（默认开）。Markdown 恒启用且额外支持代码围栏自动续行（行尾 ```` ``` ```` 自动补闭合）。
 
 ### 大文件限制
 

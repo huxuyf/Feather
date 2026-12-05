@@ -268,6 +268,7 @@ pub enum SettingId {
     LineNumbers,
     HighlightCurrent,
     AutoIndent,
+    ContinueLists,
     FocusMode,
     TypewriterMode,
     CloseTabMiddle,
