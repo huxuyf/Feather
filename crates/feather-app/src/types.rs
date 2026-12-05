@@ -56,8 +56,6 @@ pub struct Tab {
     pub snap_generation: u64,
     /// Markdown 标题折叠区间：`(起始行, 结束行)`，结束行不显示。
     pub folds: Vec<(usize, usize)>,
-    /// 按缓冲代际缓存的全文统计。
-    pub stats: Option<(u64, feather_core::TextStats)>,
     /// 按缓冲代际缓存的可折叠标题区间。
     pub fold_cache: Option<(u64, Vec<(usize, usize)>)>,
     /// 软换行下的内容总高度缓存：(缓冲代际, 宽度, 折叠数, 总高度)。
@@ -97,7 +95,6 @@ impl Tab {
             wrap_cache: None,
             snap_generation: 0,
             folds: Vec::new(),
-            stats: None,
             fold_cache: None,
             wrap_total: None,
         }

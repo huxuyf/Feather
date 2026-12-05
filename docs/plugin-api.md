@@ -136,7 +136,7 @@ events.on("beforeSave", function (ev) {
 | `editor.read` | `getText/getLine/lineCount/getSelection/getCursor/activeFile/eol/encoding/language` |
 | `editor.write` | `setSelection/insertText/replaceRange/applyEdits/format` |
 | `editor.decorate` | `decorations.add/clear/clearAll` |
-| `ui.notify` | `ui.notify(msg, level)`（文本显示在状态栏中部，保留到被新提示覆盖） |
+| `ui.notify` | `ui.notify(msg, level)`（文本显示在状态栏左区，保留到被新提示覆盖或切换标签页） |
 | `ui.status` | `status.set/clear/clearAll`（状态栏文本段，常驻显示） |
 | 未声明 | 调用时抛 `PermissionError: <capability>`，插件不会静默降级 |
 
@@ -201,9 +201,9 @@ decorations.clear(handle);                            // 当前版本为占位�
 
 样式名由渲染层映射为语义色，推荐使用 `warn` / `underline` / `accent` 等宿主认识的名称。装饰随标签页关闭或 `clearAll()` 清除。
 
-### 状态栏中部提示（ui.notify）
+### 状态栏左区提示（ui.notify）
 
-`ui.notify(msg, level)` 的文本显示在状态栏中部（左侧文件名与文本段之间），并**一直保留到被新的提示覆盖**（级别前缀：`warn` 显示 `⚠ `，`error` 显示 `✖ `）。提示与文本段共存：插件文本段始终显示在提示之后。
+`ui.notify(msg, level)` 的文本显示在状态栏左区，并**保留到被新的提示覆盖或切换标签页**（级别前缀：`warn` 显示 `⚠ `，`error` 显示 `✖ `）。提示与文本段共存：插件文本段始终显示在提示之后。
 
 ```javascript
 ui.notify("已保存", "info");          // 常驻显示，无前缀
@@ -212,7 +212,7 @@ ui.notify("请先选中文本", "warn");     // 带警告前缀 ⚠
 
 ### status（状态栏文本段）
 
-`status.set/clear/clearAll` 按插件维护命名文本段，显示在状态栏中部（`ui.notify` 提示之后，多个段用 ` · ` 连接），不会像提示一样被新消息覆盖——适合常驻信息（模式、字数、构建状态等）。
+`status.set/clear/clearAll` 按插件维护命名文本段，显示在状态栏左区（`ui.notify` 提示之后，多个段用 ` · ` 连接），不会像提示一样被新消息覆盖，切标签页也不会被清空——适合常驻信息（模式、字数、构建状态等）。
 
 ```javascript
 // @grant ui.status
@@ -232,7 +232,7 @@ status.clearAll();
 - 多个插件 / 多个段按写入顺序显示，用 ` · ` 分隔
 - 插件被停用或卸载后，其文本段不会自动清理，建议在 `@events start` 或命令中主动 `clearAll()`
 
-示例：状态栏中部常驻显示词数与选区统计（即内置插件 `word-count` 2.1.0 的实现方式），并随事件刷新：
+示例：状态栏左区常驻显示词数与选区统计（即内置插件 `word-count` 2.1.0 的实现方式），并随事件刷新：
 
 ```javascript
 // ==FeatherPlugin==

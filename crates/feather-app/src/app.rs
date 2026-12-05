@@ -574,8 +574,10 @@ pub struct App {
     pub langs: Arc<LanguageRegistry>,
     /// 文件关联项（内置格式 + 语言配置扩展），启动时构建。
     pub assoc_formats: Vec<AssocFormat>,
-    /// 状态栏中部当前显示的提示；一直保留到被新提示覆盖。
-    pub status: Option<String>,
+    /// 状态栏左区的瞬时提示（toast 类消息，如「已保存」）；切到其他标签时
+    /// 清空，避免上一份文档的提示被误读到新文档上。与 `plugin_status`
+    /// （插件写入的常驻文档状态段）分开存放，生命周期互不影响。
+    pub hint: Option<String>,
     pub caret_on: bool,
     pub caret_timer: Instant,
     pub config_dir: PathBuf,
@@ -592,7 +594,7 @@ pub struct App {
     /// 「插件」菜单项命令 ID → (插件 id, 命令名) 的映射，随菜单重建刷新。
     pub plugin_menu_cmds: Vec<(u16, String, String)>,
     pub console: Vec<String>,
-    /// 插件写入状态栏的文本段（按写入顺序显示）。
+    /// 插件写入状态栏的常驻文本段（按写入顺序显示，与瞬时提示分开存放）。
     pub plugin_status: Vec<(String, String)>,
     pub ime_composition: Option<String>,
     /// 面板/查找栏处理 Enter 后，抑制随之而来的 WM_CHAR（避免插入换行）。
@@ -984,7 +986,7 @@ impl App {
             settings_ui: SettingsState::default(),
             langs,
             assoc_formats,
-            status: None,
+            hint: None,
             caret_on: true,
             caret_timer: Instant::now(),
             config_dir,
@@ -1129,6 +1131,7 @@ impl App {
         let spec = self.langs.plain();
         self.tabs.push(Tab::new(doc, spec));
         self.active = self.tabs.len() - 1;
+        self.hint = None;
         self.mru.activate(self.active);
         self.focus = Focus::Editor;
         self.sync_preview_target();
@@ -1148,6 +1151,11 @@ impl App {
 
     fn activate_no_mru(&mut self, index: usize) {
         if index < self.tabs.len() {
+            // 瞬时提示属于原标签页：可见文档变化时清空，避免误读到新文档上
+            //（再次激活当前标签不算切换，保留提示）。
+            if index != self.active {
+                self.hint = None;
+            }
             self.active = index;
             self.focus = Focus::Editor;
             self.sync_preview_target();
@@ -1206,6 +1214,7 @@ impl App {
         }
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.hint = None;
         self.mru.activate(self.active);
         self.focus = Focus::Editor;
         self.sync_preview_target();
@@ -1321,6 +1330,9 @@ impl App {
             }
         }
 
+        // 上面的格式化/清理可能已改动正文：即使随后保存被取消或失败，
+        // 标题栏的脏标记也要与文档一致。
+        self.update_title();
         let mut path = self.tabs[idx].doc.path.clone();
         if path.is_none() || save_as {
             let default_name = self.tabs[idx].doc.display_name();
@@ -1376,7 +1388,8 @@ impl App {
                     tab.syntax.set_spec(spec);
                 }
                 if !quiet {
-                    self.toast(format!("已保存: {}", path.display()));
+                    // 路径经 canonicalize 带 `\\?\` 前缀，显示时去掉（与标题栏一致）。
+                    self.toast(format!("已保存: {}", Self::display_path(&path)));
                 }
                 self.update_title();
                 self.sync_menu_checks();
@@ -1658,6 +1671,8 @@ impl App {
             .path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
+        // 关掉的是后台标签时可见文档不变，保留其瞬时提示；关掉当前标签才清空。
+        let closed_active = index == self.active;
         self.tabs.remove(index);
         if let Some(path) = closed_path {
             self.closed_tabs.insert(0, path);
@@ -1672,6 +1687,9 @@ impl App {
         } else if self.active > index {
             self.active -= 1;
             self.mru.activate(self.active);
+        }
+        if closed_active {
+            self.hint = None;
         }
         self.update_title();
         self.mark_snapshot_dirty();
@@ -1976,9 +1994,26 @@ impl App {
         self.snapshot_signature.clear();
     }
 
+    /// 文件完整路径去掉 Windows `\\?\` 前缀（用于标题栏显示）。
+    fn display_path(path: &std::path::Path) -> String {
+        let s = path.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    }
+
     pub fn update_title(&mut self) {
+        // 完整路径只在标题栏显示（文件名在前、所在目录在后：任务栏与 Alt+Tab
+        // 从右截断标题，路径在前会看不到文件名）；状态栏左区留给提示信息。
         let title = if let Some(tab) = self.tab() {
-            tab.doc.display_name()
+            let mut name = tab.doc.display_name();
+            if let Some(dir) = tab.doc.path.as_ref().and_then(|p| p.parent()) {
+                name.push_str(" - ");
+                name.push_str(&Self::display_path(dir));
+            }
+            if tab.doc.is_dirty() {
+                format!("● {name} - Feather")
+            } else {
+                format!("{name} - Feather")
+            }
         } else {
             "Feather".to_string()
         };
@@ -2883,6 +2918,7 @@ impl App {
             self.active = saved_active.min(self.tabs.len() - 1);
         }
         self.mru.reset(self.active, self.tabs.len());
+        self.hint = None;
         self.mark_snapshot_dirty();
         self.update_title();
         self.invalidate();
@@ -7060,7 +7096,7 @@ impl App {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
-        self.status = Some(msg.into());
+        self.hint = Some(msg.into());
         self.invalidate();
     }
 

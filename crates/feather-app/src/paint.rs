@@ -68,11 +68,6 @@ fn utf16_prefix(text: &str, units: u32) -> String {
     out
 }
 
-fn display_path(path: &std::path::Path) -> String {
-    let s = path.to_string_lossy();
-    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-}
-
 impl App {
     pub fn paint(&mut self) {
         self.poll_plugins();
@@ -1141,26 +1136,7 @@ impl App {
         let font = 12.0 * self.scale;
         let ty = top + (status_h - font * 1.4) * 0.5;
 
-        let stats = if let Some(tab) = self.tabs.get_mut(self.active) {
-            let generation = tab.doc.buffer.generation();
-            let cached = tab
-                .stats
-                .filter(|(cached_generation, _)| *cached_generation == generation)
-                .map(|(_, stats)| stats);
-            if let Some(stats) = cached {
-                Some(stats)
-            } else if tab.doc.buffer.len() <= 2 * 1024 * 1024 {
-                let stats = feather_core::text_stats(&tab.doc.text());
-                tab.stats = Some((generation, stats));
-                Some(stats)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let (path_text, language, encoding, eol, line, col, dirty) =
+        let (line, col, stats, encoding, eol, language) =
             if let Some(tab) = self.tabs.get(self.active) {
                 let line = tab.doc.buffer.line_of_byte(tab.sel.head);
                 let col = tab
@@ -1168,66 +1144,24 @@ impl App {
                     .buffer
                     .utf16_col(line, tab.sel.head.saturating_sub(tab.doc.buffer.line_start(line)));
                 (
-                    tab.doc
-                        .path
-                        .as_ref()
-                        .map(|p| display_path(p))
-                        .unwrap_or_else(|| tab.doc.display_name()),
-                    tab.doc.language.clone(),
-                    tab.doc.encoding.label().to_string(),
-                    tab.doc.eol.label().to_string(),
                     line + 1,
                     col + 1,
-                    tab.doc.is_dirty(),
+                    tab.doc.buffer.stats(),
+                    tab.doc.encoding.label().to_string(),
+                    tab.doc.eol.label().to_string(),
+                    tab.doc.language.clone(),
                 )
             } else {
-                (String::new(), String::new(), String::new(), String::new(), 0, 0, false)
+                (
+                    0,
+                    0,
+                    feather_core::TextStats::default(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
             };
 
-        let left = format!("{}{}", path_text, if dirty { " ●" } else { "" });
-        let left = self.elide_text(&left, font, "Segoe UI", w * 0.34);
-        let _ = self.renderer.draw_text(
-            &left,
-            10.0 * self.scale,
-            ty,
-            font,
-            Some("Segoe UI"),
-            false,
-            status_fg,
-            &[],
-            w * 0.34,
-        );
-        // 中部显示最近一条提示，一直保留到被新提示覆盖；其后是插件
-        // status.set 写入的文本段（用 ` · ` 连接），剩余空间不够时截断。
-        let mut middle = String::new();
-        if let Some(text) = &self.status {
-            middle.push_str(text);
-        }
-        for (_, seg) in &self.plugin_status {
-            if seg.is_empty() {
-                continue;
-            }
-            if middle.is_empty() {
-                middle.push_str(seg);
-            } else {
-                middle.push_str(" · ");
-                middle.push_str(seg);
-            }
-        }
-        if !middle.is_empty() {
-            let msg = self.elide_text(&middle, font, "Segoe UI", w * 0.4);
-            let _ = self.renderer.draw_text(
-                &msg,
-                w * 0.35,
-                ty,
-                font,
-                Some("Segoe UI"),
-                false,
-                status_fg,
-                &[],
-                w * 0.4,
-            );
-        }
         let lang_name = {
             let spec = self.langs.resolve_id(&language);
             if spec.name.is_empty() {
@@ -1236,24 +1170,16 @@ impl App {
                 spec.name.clone()
             }
         };
-        // 词数与选区统计不在内核显示，由插件 word-count 写入状态栏中部提示。
-        let counts = stats
-            .map(|stats| {
-                format!(
-                    "字符 {}  行 {}  {}%    ",
-                    stats.chars,
-                    stats.lines,
-                    (self.settings.editor.zoom * 100.0).round() as i32
-                )
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "{}%    ",
-                    (self.settings.editor.zoom * 100.0).round() as i32
-                )
-            });
+        // 字符/行统计由 Buffer 随编辑增量维护，这里 O(1) 读取；词数与选区
+        // 统计不在内核显示，由插件 word-count 写入状态栏左区提示。
+        let counts = format!(
+            "字符 {}  行 {}  {}%    ",
+            stats.chars,
+            stats.lines,
+            (self.settings.editor.zoom * 100.0).round() as i32
+        );
         let right = format!(
-            "Ln {}, Col {}    {}    {}    {}    {}",
+            "行 {}, 列 {}    {}    {}    {}    {}",
             line, col, counts, encoding, eol, lang_name
         );
         let rw = self
@@ -1271,6 +1197,45 @@ impl App {
             &[],
             rw + 20.0,
         );
+
+        // 状态栏三组信息的生命周期：
+        // · 瞬时提示 `hint`（toast / ui.notify）：切到其他标签时清空；
+        // · 文档状态（行列、编码、换行、语言、字符/行数）：每帧从活动标签页
+        //   现算，不在 App 层缓存，不会串文档；
+        // · 插件文本段 `plugin_status`（如字数）：由插件维护，切标签时宿主
+        //   补发 cursorMove 让其随新文档刷新。
+        // 左区依次显示瞬时提示与插件文本段（用 ` · ` 连接），与右区留出间距，
+        // 剩余空间不够时截断；窗口窄到右区已占满时不画，避免叠字。
+        let avail = w - rw - 32.0 * self.scale;
+        let mut hint = String::new();
+        if let Some(text) = &self.hint {
+            hint.push_str(text);
+        }
+        for (_, seg) in &self.plugin_status {
+            if seg.is_empty() {
+                continue;
+            }
+            if hint.is_empty() {
+                hint.push_str(seg);
+            } else {
+                hint.push_str(" · ");
+                hint.push_str(seg);
+            }
+        }
+        if !hint.is_empty() && avail >= 40.0 * self.scale {
+            let msg = self.elide_text(&hint, font, "Segoe UI", avail);
+            let _ = self.renderer.draw_text(
+                &msg,
+                10.0 * self.scale,
+                ty,
+                font,
+                Some("Segoe UI"),
+                false,
+                status_fg,
+                &[],
+                avail,
+            );
+        }
     }
 
     fn paint_palette(&mut self, theme: &Theme, w: f32, h: f32) {

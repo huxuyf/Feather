@@ -1,5 +1,7 @@
 use ropey::Rope;
 
+use crate::stats::{text_stats, TextStats};
+
 /// 小于该阈值时使用 `String` 直编，避免 Rope 的 chunk 头开销。
 pub const SMALL_THRESHOLD: usize = 64 * 1024;
 
@@ -15,6 +17,10 @@ enum Storage {
 pub struct Buffer {
     storage: Storage,
     line_starts: Vec<u32>,
+    /// 全文字符数（含换行符），编辑时增量维护，状态栏 O(1) 读取。
+    chars: usize,
+    /// 全文 `\n` 个数；行数 = newlines + 1（与 `text_stats` 语义一致）。
+    newlines: usize,
     generation: u64,
 }
 
@@ -26,10 +32,21 @@ impl Buffer {
             Storage::Large(Rope::from_str(text))
         };
         let line_starts = compute_line_starts(text);
+        let stats = text_stats(text);
         Self {
             storage,
             line_starts,
+            chars: stats.chars,
+            newlines: stats.lines - 1,
             generation: 1,
+        }
+    }
+
+    /// 全文统计（O(1)，随 insert/remove 增量维护）。
+    pub fn stats(&self) -> TextStats {
+        TextStats {
+            chars: self.chars,
+            lines: self.newlines + 1,
         }
     }
 
@@ -229,6 +246,8 @@ impl Buffer {
             return;
         }
         let at = self.floor_char_boundary(at);
+        self.chars += text.chars().count();
+        self.newlines += text.bytes().filter(|&b| b == b'\n').count();
         match &mut self.storage {
             Storage::Small(s) => s.insert_str(at, text),
             Storage::Large(r) => {
@@ -251,6 +270,8 @@ impl Buffer {
             return String::new();
         }
         let removed = self.byte_slice(start, end);
+        self.chars -= removed.chars().count();
+        self.newlines -= removed.bytes().filter(|&b| b == b'\n').count();
         match &mut self.storage {
             Storage::Small(s) => {
                 s.replace_range(start..end, "");
@@ -371,8 +392,29 @@ mod tests {
     #[test]
     fn large_buffer_rope_path() {
         let text = "x".repeat(SMALL_THRESHOLD + 10);
-        let buf = Buffer::new(&text);
+        let mut buf = Buffer::new(&text);
         assert!(buf.is_rope());
         assert_eq!(buf.line_count(), 1);
+        // 增量统计在 Rope 路径上同样成立。
+        buf.insert(3, "中\n文");
+        buf.remove(0..5);
+        assert_eq!(buf.stats(), text_stats(&buf.text()));
+    }
+
+    #[test]
+    fn incremental_stats_match_full_scan() {
+        let mut buf = Buffer::new("alpha\nbeta\r\ngamma\n");
+        assert_eq!(buf.stats(), text_stats(&buf.text()));
+        // 插入、删除、再插回（模拟撤销/重做路径），每步都与全量扫描对账。
+        buf.insert(5, "\n新行😀");
+        assert_eq!(buf.stats(), text_stats(&buf.text()));
+        buf.remove(6..14);
+        assert_eq!(buf.stats(), text_stats(&buf.text()));
+        buf.insert(6, "\r\nbeta2\r\n");
+        assert_eq!(buf.stats(), text_stats(&buf.text()));
+        buf.remove(0..buf.len());
+        assert_eq!(buf.stats(), text_stats(""));
+        buf.insert(0, "好");
+        assert_eq!(buf.stats(), TextStats { chars: 1, lines: 1 });
     }
 }
