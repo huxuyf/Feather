@@ -345,10 +345,10 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_EXPORT_HTML, key: "view.exportHtml", label: "导出 HTML…", accel: None },
     CmdDef { id: CMD_WORD_WRAP, key: "view.wordWrap", label: "自动换行", accel: None },
     CmdDef { id: CMD_LINE_NUMBERS, key: "view.lineNumbers", label: "显示行号", accel: None },
-    CmdDef { id: CMD_TITLE_BAR, key: "view.titleBar", label: "标题栏", accel: None },
-    CmdDef { id: CMD_TAB_BAR, key: "view.tabBar", label: "标签栏", accel: None },
-    CmdDef { id: CMD_NAV_PANE, key: "view.navPane", label: "导航窗格", accel: None },
-    CmdDef { id: CMD_STATUS_BAR, key: "view.statusBar", label: "状态栏", accel: None },
+    CmdDef { id: CMD_TITLE_BAR, key: "view.titleBar", label: "标题栏", accel: Some("Alt+F1") },
+    CmdDef { id: CMD_TAB_BAR, key: "view.tabBar", label: "标签栏", accel: Some("Alt+F2") },
+    CmdDef { id: CMD_NAV_PANE, key: "view.navPane", label: "导航窗格", accel: Some("Alt+F4") },
+    CmdDef { id: CMD_STATUS_BAR, key: "view.statusBar", label: "状态栏", accel: Some("Alt+F3") },
     CmdDef { id: CMD_THEME_DARK, key: "view.themeDark", label: "暗色", accel: None },
     CmdDef { id: CMD_THEME_LIGHT, key: "view.themeLight", label: "亮色", accel: None },
     CmdDef { id: CMD_THEME_FOLLOW_SYSTEM, key: "view.themeFollowSystem", label: "跟随系统深浅色", accel: None },
@@ -8822,7 +8822,7 @@ impl App {
     }
 
     /// 处理 WM_SYSKEYDOWN（Alt 组合）。仅消费应用已绑定的快捷键，
-    /// 其余交给 DefWindowProc，保证 Alt+F4 等系统行为不受影响。
+    /// 其余交给 DefWindowProc（例如未绑定时的 Alt+F4 关窗、Alt+Space 系统菜单）。
     pub fn on_sys_keydown(
         &mut self,
         vk: VIRTUAL_KEY,
@@ -8830,20 +8830,29 @@ impl App {
         ctrl: bool,
         alt: bool,
     ) -> bool {
-        if !alt
-            || self.palette.active
-            || (self.find.active && self.focus != Focus::Editor)
-        {
+        if !alt {
             return false;
         }
         let vk_num = vk.0;
+        let combo = self.command_for_combo(vk_num, ctrl, shift, alt);
+        // 命令面板/查找栏聚焦时默认不响应全局快捷键；视图开关例外，
+        // 否则 Alt+F4 等会落回系统默认行为（关窗），与菜单快捷键不一致。
+        if self.palette.active || (self.find.active && self.focus != Focus::Editor) {
+            let view_toggle = matches!(
+                combo,
+                Some(CMD_TITLE_BAR | CMD_TAB_BAR | CMD_STATUS_BAR | CMD_NAV_PANE)
+            );
+            if !view_toggle {
+                return false;
+            }
+        }
         for key in self.plugin_keys.clone() {
             if key.vk == vk_num && key.ctrl == ctrl && key.shift == shift && key.alt == alt {
                 self.execute_plugin_command(&key.plugin, &key.command);
                 return true;
             }
         }
-        if let Some(cmd) = self.command_for_combo(vk_num, ctrl, shift, alt) {
+        if let Some(cmd) = combo {
             self.suppress_char = true;
             self.command(cmd);
             self.after_navigation();
@@ -12372,12 +12381,14 @@ mod plugin_menu_tests {
     }
 
     #[test]
-    fn chrome_toggle_commands_exist_without_default_accel() {
-        // 「查看 → 标题栏 / 标签栏」：与「状态栏」同为显隐开关，不占默认快捷键；
+    fn chrome_toggle_commands_bind_alt_f1_to_f4() {
+        // 「查看 → 标题栏 / 标签栏 / 状态栏 / 导航窗格」：Alt+F1..Alt+F4；
         // 菜单栏不可隐藏，不应有对应命令。
-        for (key, id, label) in [
-            ("view.titleBar", CMD_TITLE_BAR, "标题栏"),
-            ("view.tabBar", CMD_TAB_BAR, "标签栏"),
+        for (key, id, label, vk) in [
+            ("view.titleBar", CMD_TITLE_BAR, "标题栏", 0x70),
+            ("view.tabBar", CMD_TAB_BAR, "标签栏", 0x71),
+            ("view.statusBar", CMD_STATUS_BAR, "状态栏", 0x72),
+            ("view.navPane", CMD_NAV_PANE, "导航窗格", 0x73),
         ] {
             let def = COMMANDS
                 .iter()
@@ -12385,7 +12396,27 @@ mod plugin_menu_tests {
                 .unwrap_or_else(|| panic!("{key} 命令应存在"));
             assert_eq!(def.id, id);
             assert_eq!(def.label, label);
-            assert_eq!(def.accel, None);
+            let combo = parse_keybinding(def.accel.expect("应配置默认加速键"))
+                .unwrap_or_else(|| panic!("{key} 的加速键应可解析"));
+            assert_eq!(combo.vk, vk, "{key} 应绑定 F{}", vk - 0x6F);
+            assert!(
+                combo.alt && !combo.ctrl && !combo.shift,
+                "{key} 应为 Alt+F{}",
+                vk - 0x6F
+            );
+        }
+        // 四个组合在默认表里各自唯一，避免互相覆盖。
+        for vk in 0x70..=0x73 {
+            let hits = COMMANDS
+                .iter()
+                .filter(|d| {
+                    d.accel
+                        .and_then(parse_keybinding)
+                        .map(|c| c.vk == vk && c.alt && !c.ctrl && !c.shift)
+                        .unwrap_or(false)
+                })
+                .count();
+            assert_eq!(hits, 1, "Alt+F{} 默认绑定应唯一", vk - 0x6F);
         }
         assert!(
             COMMANDS.iter().all(|d| d.key != "view.menuBar"),
