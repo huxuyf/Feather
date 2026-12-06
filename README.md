@@ -123,7 +123,7 @@ commands.register("sort-lines", function () {
 | 冷启动 → 首帧 | ≈ 150–350ms |
 | 空文档私有内存 | ≈ 47MB |
 | 1MB Python 文件（窗口切片高亮） | ≈ 55MB |
-| 便携 zip | ≈ 4.3MB |
+| 便携 zip | ≈ 4.1MB |
 
 ## 获取与运行
 
