@@ -352,6 +352,8 @@ pub enum PaletteMode {
     Lines,
     /// 外部调用（ui.pick / 模板 / 片段等）的纯列表选择。
     Picker,
+    /// 重命名文件：单行文件名输入（带选区），回车执行。
+    Rename,
 }
 
 pub struct PaletteState {
@@ -363,6 +365,10 @@ pub struct PaletteState {
     pub mode: PaletteMode,
     /// 面板顶部提示（Picker 模式使用）。
     pub title: Option<String>,
+    /// 输入光标（字符索引），仅 Rename 模式使用。
+    pub caret: usize,
+    /// 选区锚点（字符索引）：与 `caret` 组成选区，`None` 表示无选区。
+    pub anchor: Option<usize>,
 }
 
 impl Default for PaletteState {
@@ -375,6 +381,8 @@ impl Default for PaletteState {
             selected: 0,
             mode: PaletteMode::Commands,
             title: None,
+            caret: 0,
+            anchor: None,
         }
     }
 }

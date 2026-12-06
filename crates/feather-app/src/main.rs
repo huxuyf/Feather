@@ -28,20 +28,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetCursorPos, GetWindowRect, HICON, HMENU, IDC_ARROW, IDC_SIZEALL, IsIconic, IsZoomed, LoadCursorW, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
-    RegisterClassW, SendMessageW, ASFW_ANY, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
-    IDC_SIZEWE,
-    LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-    WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_INITMENUPOPUP,
-    WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    AdjustWindowRectEx, AllowSetForegroundWindow, CreateIconFromResourceEx, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, GetCursorPos, GetWindowRect, HICON, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEALL,
+    IsIconic, IsZoomed, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
+    RegisterClassW, SendMessageW, ASFW_ANY, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    IDC_IBEAM, IDC_SIZEWE, LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
+    WM_DESTROY, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_DPICHANGED, WM_DISPLAYCHANGE,
+    WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
 };
 
 /// 从嵌入的 .ico 目录中挑选最贴近目标尺寸的帧（优先不小于目标的帧），
@@ -1008,6 +1008,56 @@ unsafe extern "system" fn preview_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// 设置窗口客户区宽度：侧栏 164 + 左间距 20 + 内容 600 + 右间距 20。
+/// 与 `App::settings_geometry` 中的布局常量保持一致，内容列刚好取到 600 的上限。
+const SETTINGS_CLIENT_WIDTH: f32 = 804.0;
+
+/// 设置窗口样式：去掉最大化按钮，保留可调整高度的厚边框。
+fn settings_window_style() -> WINDOW_STYLE {
+    WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_MAXIMIZEBOX.0)
+}
+
+/// 客户区宽度换算为窗口宽度（含边框）；设置窗口宽度固定为此值。
+fn settings_window_width(scale: f32) -> i32 {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: (SETTINGS_CLIENT_WIDTH * scale).round() as i32,
+        bottom: 100,
+    };
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut rc, settings_window_style(), false, WINDOW_EX_STYLE(0));
+    }
+    rc.right - rc.left
+}
+
+/// 按当前 DPI 调整设置窗口宽度（保持窗口中心与高度不变）。
+fn fit_settings_width(hwnd: HWND, scale: f32) {
+    unsafe {
+        let target = settings_window_width(scale.max(1.0));
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let width = wr.right - wr.left;
+        let height = wr.bottom - wr.top;
+        if width == target {
+            return;
+        }
+        let cx = (wr.left + wr.right) / 2;
+        let cy = (wr.top + wr.bottom) / 2;
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            cx - target / 2,
+            cy - height / 2,
+            target,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// 独立设置窗口：拥有自己的窗口类与渲染器，悬浮在主窗口之上。
 pub fn create_settings_window(app: &mut App) -> Option<HWND> {
     unsafe {
@@ -1028,8 +1078,16 @@ pub fn create_settings_window(app: &mut App) -> Option<HWND> {
         RegisterClassW(&wc);
 
         let scale = feather_win::dpi_scale(app.hwnd).max(1.0);
-        let width = (980.0 * scale).round() as i32;
-        let height = (720.0 * scale).round() as i32;
+        let style = settings_window_style();
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: (SETTINGS_CLIENT_WIDTH * scale).round() as i32,
+            bottom: (720.0 * scale).round() as i32,
+        };
+        let _ = AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0));
+        let width = frame.right - frame.left;
+        let height = frame.bottom - frame.top;
         let mut main_rect = RECT::default();
         let _ = GetWindowRect(app.hwnd, &mut main_rect);
         let x = (main_rect.left + (main_rect.right - main_rect.left - width) / 2).max(0);
@@ -1039,7 +1097,7 @@ pub fn create_settings_window(app: &mut App) -> Option<HWND> {
             Default::default(),
             class_name,
             w!("Feather 设置"),
-            WS_OVERLAPPEDWINDOW,
+            style,
             x,
             y,
             width,
@@ -1069,6 +1127,8 @@ pub fn create_settings_window(app: &mut App) -> Option<HWND> {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
         feather_win::set_dark_title_bar(hwnd, false);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        // 窗口显示后 DPI 才稳定：按实际 DPI 校正一次宽度。
+        fit_settings_width(hwnd, feather_win::dpi_scale(hwnd));
         let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
         Some(hwnd)
@@ -1093,6 +1153,21 @@ unsafe extern "system" fn settings_wndproc(
                 return LRESULT(0);
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_GETMINMAXINFO => {
+                // 宽度锁定为内容适配宽度；高度仍可拖动。
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let fixed = settings_window_width(feather_win::dpi_scale(hwnd).max(1.0));
+                mmi.ptMinTrackSize.x = fixed;
+                mmi.ptMaxTrackSize.x = fixed;
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                app.on_dpi_changed(dpi);
+                fit_settings_width(hwnd, dpi as f32 / 96.0);
+                return LRESULT(0);
+            }
             WM_SIZE => {
                 let w = (lparam.0 & 0xFFFF) as u32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u32;

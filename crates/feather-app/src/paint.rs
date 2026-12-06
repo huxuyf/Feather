@@ -1456,10 +1456,52 @@ impl App {
             rect(x0, y0, x0 + panel_w, y0 + panel_h),
             theme.menu_bg,
         );
-        let _ = self
-            .renderer
-            .draw_rect(rect(x0, y0, x0 + panel_w, y0 + panel_h), theme.border, 1.0);
+        let _ = self.renderer.draw_rect(rect(x0, y0, x0 + panel_w, y0 + panel_h), theme.border, 1.0);
         let font = 13.0 * self.scale;
+        // 重命名输入框：先画选区底色，再画文本与光标。
+        let is_rename = self.palette.mode == crate::types::PaletteMode::Rename;
+        let text_x = x0 + 14.0 * self.scale;
+        let text_right = x0 + panel_w - 14.0 * self.scale;
+        let mut caret_x = None;
+        if is_rename {
+            let (start, end) = match self.palette.anchor {
+                Some(anchor) => (
+                    anchor.min(self.palette.caret),
+                    anchor.max(self.palette.caret),
+                ),
+                None => (self.palette.caret, self.palette.caret),
+            };
+            let prefix: String = self.palette.query.chars().take(start).collect();
+            let selected: String = self
+                .palette
+                .query
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .collect();
+            let prefix_w = self
+                .renderer
+                .measure_text(&prefix, font, Some("Segoe UI"), false)
+                .unwrap_or(0.0);
+            let sel_w = if end > start {
+                self.renderer
+                    .measure_text(&selected, font, Some("Segoe UI"), false)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if end > start {
+                let left = (text_x + prefix_w).min(text_right);
+                let right = (text_x + prefix_w + sel_w).min(text_right);
+                if right > left {
+                    let _ = self.renderer.fill_rect(
+                        rect(left, y0 + 7.0 * self.scale, right, y0 + 31.0 * self.scale),
+                        theme.selection,
+                    );
+                }
+            }
+            caret_x = Some((text_x + prefix_w).min(text_right));
+        }
         let query = if self.palette.query.is_empty() {
             self.palette
                 .title
@@ -1488,6 +1530,16 @@ impl App {
             &[],
             panel_w - 28.0,
         );
+        if let Some(caret_x) = caret_x {
+            let _ = self.renderer.draw_line_seg(
+                caret_x,
+                y0 + 8.0 * self.scale,
+                caret_x,
+                y0 + 30.0 * self.scale,
+                theme.caret,
+                1.5 * self.scale,
+            );
+        }
         let _ = self.renderer.fill_rect(
             rect(
                 x0 + 10.0 * self.scale,
@@ -1498,7 +1550,19 @@ impl App {
             theme.border,
         );
 
-        if self.palette.filtered.is_empty() {
+        if is_rename {
+            let _ = self.renderer.draw_text(
+                "重命名文件 · 回车确认，Esc 取消",
+                x0 + 16.0 * self.scale,
+                y0 + 50.0 * self.scale,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.dim,
+                &[],
+                panel_w - 32.0,
+            );
+        } else if self.palette.filtered.is_empty() {
             let _ = self.renderer.draw_text(
                 "无匹配项",
                 x0 + 16.0 * self.scale,

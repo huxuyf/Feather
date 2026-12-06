@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, HMENU, HWND_TOP, IDCANCEL, IDYES, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL,
+    MB_ICONINFORMATION, MB_YESNOCANCEL,
     MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
@@ -774,6 +774,8 @@ pub struct App {
     pub last_occurrence_check: Instant,
     /// 外部修改询问框是否已打开（MessageBox 的嵌套消息循环会让定时器重入）。
     pub modal_prompt_open: bool,
+    /// 重命名输入框（PaletteMode::Rename）当前作用的标签页。
+    pub rename_target: Option<usize>,
 }
 
 /// 设置界面中一行在页面内容坐标系中的位置。
@@ -1168,6 +1170,7 @@ impl App {
             mru: MruList::default(),
             last_occurrence_check: Instant::now(),
             modal_prompt_open: false,
+            rename_target: None,
         };
         app.session_path = app.config_dir.join("session.json");
         app.recent_path = app.config_dir.join("recent.json");
@@ -1955,7 +1958,7 @@ impl App {
         }
     }
 
-    /// 重命名标签页对应的文件：磁盘重命名并更新标签路径与语言。
+    /// 重命名标签页对应的文件：弹出输入框，回车后在磁盘改名。
     /// 未保存过的新建文档（无路径）等同另存为。
     fn rename_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
@@ -1970,47 +1973,88 @@ impl App {
             }
             return;
         }
-        let old = match self.tabs[index].doc.path.clone() {
-            Some(p) => p,
-            None => return,
+        let name = self.tabs[index]
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if index != self.active {
+            self.activate(index);
+        }
+        // 默认选中主文件名（不含扩展名），直接输入即可整体替换。
+        let stem_chars = std::path::Path::new(&name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().chars().count())
+            .unwrap_or_else(|| name.chars().count());
+        self.palette.active = true;
+        self.palette.mode = PaletteMode::Rename;
+        self.palette.title = None;
+        self.palette.query = name;
+        self.palette.caret = stem_chars;
+        self.palette.anchor = Some(0);
+        self.palette.items.clear();
+        self.palette.filtered.clear();
+        self.palette.selected = 0;
+        self.rename_target = Some(index);
+        self.pending_reply = None;
+        self.pending_ui_prompt.clear();
+        self.focus = Focus::Palette;
+        // F2 等无 WM_CHAR 的快捷键会留下 suppress_char，若不清除会吞掉
+        // 输入框里的第一个字符。
+        self.suppress_char = false;
+        self.invalidate();
+    }
+
+    /// 重命名输入框回车：校验文件名并在磁盘改名，失败时保留输入框。
+    fn apply_rename_input(&mut self) {
+        let Some(index) = self.rename_target else {
+            self.close_rename_prompt();
+            return;
         };
+        let Some(old) = self.tabs.get(index).and_then(|t| t.doc.path.clone()) else {
+            self.close_rename_prompt();
+            return;
+        };
+        let name = self.palette.query.trim().to_string();
+        if name.is_empty() {
+            self.toast("文件名不能为空");
+            return;
+        }
+        if name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        }) {
+            self.toast("文件名包含非法字符：< > : \" / \\ | ? *");
+            return;
+        }
+        if name == "." || name == ".." {
+            self.toast("无效的文件名");
+            return;
+        }
         let old_name = old
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let ext = old
-            .extension()
-            .map(|e| e.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let picked = feather_win::save_file_dialog_in(
-            self.hwnd,
-            &old_name,
-            &ext,
-            &dialog_filters(),
-            old.parent(),
-        );
-        let Some(new_path) = picked else {
-            return;
-        };
-        if new_path == old {
+        if name == old_name {
+            self.close_rename_prompt();
             return;
         }
-        if new_path.exists() {
-            self.modal_prompt_open = true;
-            unsafe {
-                let msg = wide(&format!(
-                    "目标文件已存在，无法重命名: {}",
-                    new_path.display()
-                ));
-                let _ = MessageBoxW(self.hwnd, PCWSTR(msg.as_ptr()), w!("Feather"), MB_OK);
-            }
-            self.modal_prompt_open = false;
+        let Some(parent) = old.parent() else {
+            self.close_rename_prompt();
+            return;
+        };
+        let new_path = parent.join(&name);
+        // 仅大小写不同时允许「覆盖」自身：Windows 上两者是同一个文件。
+        if new_path.exists() && !name.eq_ignore_ascii_case(&old_name) {
+            self.toast(format!("目标文件已存在: {}", new_path.display()));
             return;
         }
         if let Err(err) = std::fs::rename(&old, &new_path) {
             self.toast(format!("重命名失败: {err}"));
             return;
         }
+        self.close_rename_prompt();
         {
             let tab = &mut self.tabs[index];
             tab.doc.path = Some(new_path.clone());
@@ -2025,6 +2069,18 @@ impl App {
         self.sync_menu_checks();
         self.save_session();
         self.mark_snapshot_dirty();
+        self.invalidate();
+    }
+
+    /// 关闭重命名输入框（放弃修改）。
+    fn close_rename_prompt(&mut self) {
+        self.rename_target = None;
+        self.palette.active = false;
+        self.palette.mode = PaletteMode::Commands;
+        self.palette.query.clear();
+        self.palette.caret = 0;
+        self.palette.anchor = None;
+        self.focus = Focus::Editor;
         self.invalidate();
     }
 
@@ -5847,10 +5903,13 @@ impl App {
                         },
                         SettingRow {
                             label: "延时".to_string(),
-                            description: Some("停止编辑多久后写入磁盘".to_string()),
+                            description: Some("停止编辑多久后写入磁盘（0.1 秒步进）".to_string()),
                             id: Some(SettingId::AutoSaveDelay),
                             control: SettingControl::Stepper {
-                                value: format!("{} ms", s.editor.autosave_delay_ms),
+                                value: format!(
+                                    "{:.1} s",
+                                    s.editor.autosave_delay_ms as f64 / 1000.0
+                                ),
                             },
                         },
                     ],
@@ -7035,7 +7094,10 @@ impl App {
         self.palette.mode = mode;
         self.palette.title = None;
         self.palette.query.clear();
+        self.palette.caret = 0;
+        self.palette.anchor = None;
         self.palette.selected = 0;
+        self.rename_target = None;
         self.pending_reply = None;
         self.pending_ui_prompt.clear();
         self.rebuild_palette_items();
@@ -7049,7 +7111,10 @@ impl App {
         self.palette.mode = PaletteMode::Commands;
         self.palette.title = None;
         self.palette.query = query.to_string();
+        self.palette.caret = self.palette.query.chars().count();
+        self.palette.anchor = None;
         self.palette.selected = 0;
+        self.rename_target = None;
         self.pending_reply = None;
         self.update_palette_mode();
         self.rebuild_palette_items();
@@ -7063,8 +7128,11 @@ impl App {
         self.palette.mode = PaletteMode::Picker;
         self.palette.title = Some(title.to_string());
         self.palette.query.clear();
+        self.palette.caret = 0;
+        self.palette.anchor = None;
         self.palette.selected = 0;
         self.palette.items = items;
+        self.rename_target = None;
         self.pending_reply = reply;
         self.filter_palette();
         self.focus = Focus::Palette;
@@ -7072,7 +7140,7 @@ impl App {
     }
 
     fn palette_query_changed(&mut self) {
-        if self.palette.mode != PaletteMode::Picker {
+        if !matches!(self.palette.mode, PaletteMode::Picker | PaletteMode::Rename) {
             let old = self.palette.mode;
             self.update_palette_mode();
             if self.palette.mode != old {
@@ -7083,7 +7151,7 @@ impl App {
     }
 
     fn update_palette_mode(&mut self) {
-        if self.palette.mode == PaletteMode::Picker {
+        if matches!(self.palette.mode, PaletteMode::Picker | PaletteMode::Rename) {
             return;
         }
         self.palette.mode = match self.palette.query.chars().next() {
@@ -7107,7 +7175,7 @@ impl App {
 
     fn rebuild_palette_items(&mut self) {
         match self.palette.mode {
-            PaletteMode::Picker => {}
+            PaletteMode::Picker | PaletteMode::Rename => {}
             PaletteMode::Commands => {
                 self.palette.items = self.build_command_list(true);
             }
@@ -7346,6 +7414,11 @@ impl App {
     }
 
     fn palette_execute(&mut self) {
+        // 重命名输入框：回车执行改名。
+        if self.palette.mode == PaletteMode::Rename {
+            self.apply_rename_input();
+            return;
+        }
         // ui.input 的空列表：直接回传当前输入文本。
         if self.palette.mode == PaletteMode::Picker
             && self.palette.items.is_empty()
@@ -7387,6 +7460,151 @@ impl App {
             PaletteAction::PluginUninstall(id) => self.uninstall_plugin(&id),
         }
         self.invalidate();
+    }
+
+    /// 重命名输入框的选区（字符索引，`[start, end)`）。
+    fn rename_selection(&self) -> (usize, usize) {
+        match self.palette.anchor {
+            Some(anchor) => (
+                anchor.min(self.palette.caret),
+                anchor.max(self.palette.caret),
+            ),
+            None => (self.palette.caret, self.palette.caret),
+        }
+    }
+
+    /// 重命名输入框：插入字符（有选区时先替换）。
+    fn rename_insert(&mut self, ch: char) {
+        let (start, end) = self.rename_selection();
+        let query = &mut self.palette.query;
+        let start_b = char_byte_index(query, start);
+        let end_b = char_byte_index(query, end);
+        query.replace_range(start_b..end_b, &ch.to_string());
+        self.palette.caret = start + 1;
+        self.palette.anchor = None;
+        self.invalidate();
+    }
+
+    /// 重命名输入框：退格（有选区时只删选区）。
+    fn rename_backspace(&mut self) {
+        let (start, end) = self.rename_selection();
+        let (start, end) = if start == end {
+            (start.saturating_sub(1), end)
+        } else {
+            (start, end)
+        };
+        let query = &mut self.palette.query;
+        let start_b = char_byte_index(query, start);
+        let end_b = char_byte_index(query, end);
+        query.replace_range(start_b..end_b, "");
+        self.palette.caret = start;
+        self.palette.anchor = None;
+        self.invalidate();
+    }
+
+    /// 重命名输入框：删除光标后的字符。
+    fn rename_delete_forward(&mut self) {
+        let (start, end) = self.rename_selection();
+        let len = self.palette.query.chars().count();
+        let (start, end) = if start == end {
+            (start, (end + 1).min(len))
+        } else {
+            (start, end)
+        };
+        if start == end {
+            return;
+        }
+        let query = &mut self.palette.query;
+        let start_b = char_byte_index(query, start);
+        let end_b = char_byte_index(query, end);
+        query.replace_range(start_b..end_b, "");
+        self.palette.caret = start;
+        self.palette.anchor = None;
+        self.invalidate();
+    }
+
+    /// 重命名输入框：左右移动光标；`extend` 为 Shift 扩选。
+    fn rename_move(&mut self, delta: isize, extend: bool) {
+        let (start, end) = self.rename_selection();
+        let len = self.palette.query.chars().count() as isize;
+        let target = if !extend && start != end {
+            if delta < 0 {
+                start
+            } else {
+                end
+            }
+        } else {
+            (self.palette.caret as isize + delta).clamp(0, len) as usize
+        };
+        if extend {
+            if self.palette.anchor.is_none() {
+                self.palette.anchor = Some(self.palette.caret);
+            }
+        } else {
+            self.palette.anchor = None;
+        }
+        self.palette.caret = target;
+        self.invalidate();
+    }
+
+    /// 重命名输入框：Home / End。
+    fn rename_home_end(&mut self, end: bool, extend: bool) {
+        if extend {
+            if self.palette.anchor.is_none() {
+                self.palette.anchor = Some(self.palette.caret);
+            }
+        } else {
+            self.palette.anchor = None;
+        }
+        self.palette.caret = if end {
+            self.palette.query.chars().count()
+        } else {
+            0
+        };
+        self.invalidate();
+    }
+
+    /// 重命名输入框：粘贴剪贴板文本（过滤控制字符，保持单行）。
+    fn rename_paste(&mut self) {
+        let Some(text) = feather_win::clipboard_get_text() else {
+            return;
+        };
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        let (start, end) = self.rename_selection();
+        let query = &mut self.palette.query;
+        let start_b = char_byte_index(query, start);
+        let end_b = char_byte_index(query, end);
+        query.replace_range(start_b..end_b, &text);
+        self.palette.caret = start + text.chars().count();
+        self.palette.anchor = None;
+        self.invalidate();
+    }
+
+    /// 重命名输入框的按键处理。
+    fn rename_prompt_key(&mut self, vk_num: u16, shift: bool, ctrl: bool) {
+        match vk_num {
+            0x0D => {
+                self.suppress_char = true;
+                self.apply_rename_input();
+            }
+            0x1B => self.close_rename_prompt(),
+            0x08 => self.rename_backspace(),
+            0x2E => self.rename_delete_forward(),
+            0x25 => self.rename_move(-1, shift),
+            0x27 => self.rename_move(1, shift),
+            0x24 => self.rename_home_end(false, shift),
+            0x23 => self.rename_home_end(true, shift),
+            0x41 if ctrl => {
+                self.palette.anchor = Some(0);
+                self.palette.caret = self.palette.query.chars().count();
+                self.invalidate();
+            }
+            0x56 if ctrl => self.rename_paste(),
+            _ => {}
+        }
     }
 
     fn finish_pending_reply(&mut self, value: Option<String>) {
@@ -7856,9 +8074,12 @@ impl App {
     }
 
     fn spawn_wt(dir: &Path) -> std::io::Result<()> {
+        // `-d` 传 verbatim（\\?\）路径时，Windows Terminal 里的 PowerShell
+        // 会把位置显示成 `Microsoft.PowerShell.Core\FileSystem::\\?\D:\...`，
+        // 因此先去掉前缀再交给 wt。
         std::process::Command::new("wt.exe")
             .arg("-d")
-            .arg(dir)
+            .arg(clean_path(dir))
             .spawn()
             .map(|_| ())
     }
@@ -8190,7 +8411,14 @@ impl App {
         const GCS_COMPSTR: u32 = 0x0008;
         if flags & GCS_RESULTSTR != 0 {
             if let Some(text) = feather_win::ime::composition_string(self.hwnd, true) {
-                self.insert_text(&text);
+                // 重命名输入框聚焦时把提交的文本写进文件名，而不是文档。
+                if self.palette.active && self.palette.mode == PaletteMode::Rename {
+                    for ch in text.chars().filter(|c| !c.is_control()) {
+                        self.rename_insert(ch);
+                    }
+                } else {
+                    self.insert_text(&text);
+                }
             }
         }
         if flags & GCS_COMPSTR != 0 {
@@ -8307,6 +8535,12 @@ impl App {
             return;
         }
         if self.palette.active {
+            if self.palette.mode == PaletteMode::Rename {
+                if !ch.is_control() {
+                    self.rename_insert(ch);
+                }
+                return;
+            }
             if !ch.is_control() {
                 if self.palette.mode == PaletteMode::Picker {
                     self.palette.query.push(ch);
@@ -8392,6 +8626,10 @@ impl App {
         }
 
         if self.palette.active {
+            if self.palette.mode == PaletteMode::Rename {
+                self.rename_prompt_key(vk_num, shift, ctrl);
+                return;
+            }
             match vk_num {
                 0x26 => self.palette_move(-1), // Up
                 0x28 => self.palette_move(1),  // Down
@@ -8629,6 +8867,7 @@ impl App {
         if self.palette.active {
             // 点击面板外关闭
             self.palette.active = false;
+            self.rename_target = None;
             self.focus = Focus::Editor;
             self.invalidate();
             return;
@@ -9180,6 +9419,14 @@ impl App {
         // 写 CF_HDROP 前去掉 \\?\ 前缀（资源管理器对 verbatim 路径兼容性差）。
         let file_path = full.clone().map(PathBuf::from);
         let can_copy_file = file_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+        // 菜单标签带上当前生效的快捷键（随用户改键更新）。
+        let accel_label = |label: &str, key: &str| match self.binding_text(key) {
+            Some(accel) if !accel.is_empty() => format!("{label}\t{accel}"),
+            _ => label.to_string(),
+        };
+        let close_label = accel_label("关闭标签(&C)", "file.closeTab");
+        let rename_label = accel_label("重命名(&M)", "file.renameTab");
+        let save_as_label = accel_label("另存为(&A)...", "file.saveAs");
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
@@ -9189,7 +9436,7 @@ impl App {
                 let flags = MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED };
                 let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(text.as_ptr()));
             };
-            append("关闭标签(&C)", CMD_TAB_CLOSE, true);
+            append(&close_label, CMD_TAB_CLOSE, true);
             append("关闭其他标签(&O)", CMD_TAB_CLOSE_OTHERS, self.tabs.len() > 1);
             append("关闭左侧标签(&L)", CMD_TAB_CLOSE_LEFT, index > 0);
             append(
@@ -9199,8 +9446,8 @@ impl App {
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append("复制文件", CMD_TAB_COPY_FILE, can_copy_file);
-            append("重命名(&M)\tF2", CMD_RENAME_TAB, true);
-            append("另存为(&A)...", CMD_TAB_SAVE_AS, true);
+            append(&rename_label, CMD_RENAME_TAB, true);
+            append(&save_as_label, CMD_TAB_SAVE_AS, true);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append("复制文件名(&N)", CMD_TAB_COPY_NAME, true);
             append("复制路径(&P)", CMD_TAB_COPY_DIR, dir.is_some());
@@ -10574,6 +10821,14 @@ pub(crate) fn clean_path(path: &Path) -> String {
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
 
+/// 字符索引（按 Unicode 标量）转为字节索引；超出结尾时返回字符串长度。
+fn char_byte_index(s: &str, index: usize) -> usize {
+    s.char_indices()
+        .nth(index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(s.len())
+}
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -11245,6 +11500,16 @@ mod tests {
         assert_eq!(smart_home_target(0, "", 0), 0);
         // 制表符缩进：首个非空白跳过 Tab（按字节，中文行安全）。
         assert_eq!(smart_home_target(7, "\t中文", 9), 8);
+    }
+
+    #[test]
+    fn char_byte_index_handles_unicode() {
+        // 重命名输入框用字符索引做光标/选区，必须按 UTF-8 正确换算字节。
+        let name = "报告.md";
+        assert_eq!(char_byte_index(name, 0), 0);
+        assert_eq!(char_byte_index(name, 2), 6); // “报告”各 3 字节，'.' 在字节 6
+        assert_eq!(char_byte_index(name, name.chars().count()), name.len());
+        assert_eq!(char_byte_index(name, 99), name.len());
     }
 
     #[test]
