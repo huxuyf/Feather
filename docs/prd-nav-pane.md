@@ -5,7 +5,7 @@
 | 文档版本 | v1.1（2026-12-06） |
 | 需求来源 | 2026-12-06 用户设想；可行性评估后由用户确定 9 项决策（附录 A），其余取值由本文档确定（附录 B） |
 | 适用基线 | `main` 分支 `40a3c05`（v0.5.0 之后）。标签栏开关与折叠列已入库，见 3.2 |
-| 状态 | 附录 B 已收敛为 8 条；未开始实现 |
+| 状态 | 已实现（2026-12-06，M1–M4）；附录 B 的 8 条按文档默认值落地 |
 | 读者 | 本项目开发者（可直接照此开发） |
 | 关联文档 | [README.md](../README.md) · [prd-editor-enhancements.md](prd-editor-enhancements.md) · [find-bar-hit-test-fix.md](find-bar-hit-test-fix.md) |
 
