@@ -18,7 +18,7 @@ Feather（羽毛）是面向 Windows 10/11 的**绿色便携**轻量文本编辑
 - 多标签页：「＋」新建、标签页「×」关闭（可在设置中隐藏），`Ctrl+Tab` 按最近使用顺序切换，`Ctrl+Shift+T` 找回刚关闭的标签，中键/右键/双击关闭方式自选
 - 语法高亮内置 22 个语言包（Python / Rust / C / C++ / C# / Go / Java / JavaScript / TypeScript / HTML / CSS / Bash / PowerShell / SQL…），覆盖 60 多种扩展名；tree-sitter 精准着色，超大文件自动切片解析保持流畅
 - 正则查找替换（边输入边跳到最近匹配，上下键调出搜索历史）、转到行、配对括号高亮与跳转、选中词全文高亮、`Ctrl+/` 切换注释
-- 行操作：排序 / 按数字排序 / 去重 / 反转 / 删除空行，合并行（`Ctrl+J`）、复制当前行（`Ctrl+D`）、上下移动行（`Alt+↑` / `Alt+↓`）
+- 行操作：`Ctrl+D` 复制当前行到下一行、`Ctrl+K` 删除当前行、`Alt+↑` / `Alt+↓` 上下移动行、`Ctrl+J` 合并行（接缝两侧空白去掉、不加分隔符）、`Ctrl+Enter` / `Ctrl+Shift+Enter` 插入空行↓ / ↑（带当前行缩进）、`Ctrl+L` 选择当前行（连按向下多选一行）；排序 / 按数字排序 / 去重 / 反转 / 删除空行由内置插件「行操作」提供（`Ctrl+Alt+S` 排序选中行）
 - 选中即可拖：按住选中文本拖到目标位置释放即移动；三击选中整行；拖选到窗口外自动滚动
 - 编辑器字号缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0` / `Ctrl+滚轮`）、`F11` 全屏、显示不可见字符
 - 代码折叠：行号左侧常显折叠三角，Markdown 标题与代码围栏、函数 / 类 / 控制流、多行括号与块注释都能收合；`Ctrl+Shift+[` 折叠 / 展开当前区块，「查看」菜单可全部折叠 / 全部展开；可在设置中关闭
@@ -96,9 +96,10 @@ commands.register("sort-lines", function () {
 | `Ctrl+N / O / S` | 新建 / 打开 / 保存 |
 | `Ctrl+F / H` | 查找 / 替换 |
 | `Ctrl+G` | 转到行 |
-| `Ctrl+L` | 选择当前行 |
+| `Ctrl+L` | 选择当前行（连按向下多选一行） |
 | `Ctrl+/` | 切换注释 |
-| `Ctrl+D` / `Ctrl+J` | 复制当前行 / 合并行 |
+| `Ctrl+D` / `Ctrl+J` / `Ctrl+K` | 复制当前行到下一行 / 合并行 / 删除当前行 |
+| `Ctrl+Enter` / `Ctrl+Shift+Enter` | 在下方 / 上方插入空行 |
 | `Alt+↑` / `Alt+↓` | 上移 / 下移当前行 |
 | `Ctrl+Shift+T` | 重新打开关闭的标签 |
 | `Ctrl+Shift+[` | 折叠 / 展开当前区块 |
@@ -129,6 +130,7 @@ commands.register("sort-lines", function () {
 - **下载**：前往 [Releases](https://github.com/huxuyf/Feather/releases) 获取便携完整包（含文档与示例插件，解压即用）或单个 `feather.exe`；开发构建见 Actions 页面的 artifact
 - **运行**：`feather.exe` 直接启动并恢复上次会话；`feather.exe 文件路径` 打开指定文件；`feather.exe --settings` 直接打开设置窗口
 - **从 0.3.0 或更早版本升级**：行操作改由内置插件 `line-ops.js` 提供（取代原「编辑 → 行操作」菜单及 `sort-lines.js`、`duplicate-line.js` 两个示例插件）。请用完整包升级，或手动把 `plugins\line-ops.js` 复制到原有的 `plugins\` 目录并删除这两个旧插件；只替换 exe 会缺少这些命令
+- **升级 `line-ops.js` 到 2.0.0**：按键型行操作（复制当前行到下一行、删除当前行、上移 / 下移当前行、合并行、插入空行、选择当前行）已迁回内核「编辑 → 行操作」，插件只保留排序 / 去重等批量变换。旧版 `line-ops.js` 仍会注册这些命令并抢占同名快捷键（插件快捷键优先于内核命令），请一并更新 `plugins\line-ops.js`，否则 `Ctrl+D` / `Ctrl+J` / `Alt+↑↓` 走的还是旧插件实现
 
 首次运行会在 exe 同级生成 `settings.jsonc`（支持注释）、`languages\`、`themes\`、`plugins\` 等数据目录——全部可直接编辑、随目录整体迁移。若 exe 所在目录不可写（如 `Program Files`），启动时会明确提示。
 

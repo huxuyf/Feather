@@ -131,10 +131,196 @@ pub fn outdent_lines(buf: &Buffer, sel: Selection, tab_width: usize) -> BlockEdi
     BlockEdit { edits, selection }
 }
 
-/// 选中当前行或把已有选区扩展到覆盖的完整行。
+/// 选中光标所在行（含行尾换行；文档末行没有换行时止于内容末尾）。
+fn line_selection(buf: &Buffer, line: usize) -> Selection {
+    let line = line.min(buf.line_count().saturating_sub(1));
+    Selection::with_anchor(buf.line_start(line), buf.line_end(line))
+}
+
+/// Ctrl+L：空选区选中光标所在行；已经整行选中时，再按一次把选区向下扩一行
+/// （可连按逐行扩展）；其余情况退回选中光标所在行。
 pub fn select_lines(buf: &Buffer, sel: Selection) -> Selection {
+    if sel.is_empty() {
+        return line_selection(buf, buf.line_of_byte(sel.head));
+    }
     let (first, last) = selected_line_span(buf, sel);
-    Selection::with_anchor(buf.line_start(first), buf.line_end(last))
+    // 整行选区：锚在首行行首，终点正好落在该行块末尾（下一行行首 / 文档末尾）。
+    let whole_lines = sel.anchor == buf.line_start(first) && sel.end() == buf.line_end(last);
+    if whole_lines {
+        let next = if last + 1 < buf.line_count() {
+            last + 1
+        } else {
+            last
+        };
+        return Selection::with_anchor(buf.line_start(first), buf.line_end(next));
+    }
+    line_selection(buf, buf.line_of_byte(sel.head))
+}
+
+/// 把 `out` 指定的行序写回 `[first, last]` 行块，并保留原有的末尾换行状态：
+/// 行块结束处本来有换行就补回，位于文档末尾则不加。
+fn replace_line_block(
+    buf: &Buffer,
+    first: usize,
+    last: usize,
+    out: &[String],
+    eol: &str,
+) -> (usize, usize, String) {
+    let start = buf.line_start(first);
+    let end = buf.line_end(last);
+    let mut text = out.join(eol);
+    if last + 1 < buf.line_count() {
+        text.push_str(eol);
+    }
+    (start, end, text)
+}
+
+/// Ctrl+D：把当前行/选中行复制到下一行，光标与选区随副本下移。
+/// 复制末行（原文无结尾换行）时，副本同样不带结尾换行。
+pub fn duplicate_lines(buf: &Buffer, sel: Selection, eol: &str) -> BlockEdit {
+    let (first, last) = selected_line_span(buf, sel);
+    let has_next = last + 1 < buf.line_count();
+    let mut block = String::new();
+    for line in first..=last {
+        if line > first {
+            block.push_str(eol);
+        }
+        block.push_str(&buf.line_string(line));
+    }
+    // 有下一行时插到下一行行首，副本落在原行之后；末行则在文末补换行再放副本。
+    let inserted = if has_next {
+        format!("{block}{eol}")
+    } else {
+        format!("{eol}{block}")
+    };
+    let at = buf.line_end(last);
+    let shift = inserted.len();
+    BlockEdit {
+        edits: vec![(at, at, inserted)],
+        selection: Selection::with_anchor(sel.anchor + shift, sel.head + shift),
+    }
+}
+
+/// Ctrl+K：删除当前行/选中行（连行尾换行一起移除）。
+/// 删除文档末行时连前一行末尾的换行一并移除，光标留在删除处。
+pub fn delete_lines(buf: &Buffer, sel: Selection) -> BlockEdit {
+    let (first, last) = selected_line_span(buf, sel);
+    let mut start = buf.line_start(first);
+    let end = buf.line_end(last);
+    if last + 1 >= buf.line_count() && start > 0 {
+        // 末行没有结尾换行：只删内容会剩下一个空行，故连前面的换行一起删。
+        start = buf.line_content_end(first - 1);
+    }
+    BlockEdit {
+        edits: vec![(start, end, String::new())],
+        selection: Selection::new(start),
+    }
+}
+
+/// Alt+↑ / Alt+↓：当前行/选中行与相邻行交换，光标与选区随行移动；
+/// 已在首行（上移）/ 末行（下移）时不动作。`eol` 按文档当前换行风格传入。
+pub fn move_lines(buf: &Buffer, sel: Selection, eol: &str, up: bool) -> BlockEdit {
+    let (first, last) = selected_line_span(buf, sel);
+    if up {
+        if first == 0 {
+            return BlockEdit::empty(sel);
+        }
+        let prev = first - 1;
+        let mut out: Vec<String> = (first..=last).map(|l| buf.line_string(l)).collect();
+        out.push(buf.line_string(prev));
+        let edit = replace_line_block(buf, prev, last, &out, eol);
+        let shift = buf.line_string(prev).len() + eol.len();
+        BlockEdit {
+            edits: vec![edit],
+            selection: Selection::with_anchor(
+                sel.anchor.saturating_sub(shift),
+                sel.head.saturating_sub(shift),
+            ),
+        }
+    } else {
+        if last + 1 >= buf.line_count() {
+            return BlockEdit::empty(sel);
+        }
+        let next = last + 1;
+        let mut out: Vec<String> = vec![buf.line_string(next)];
+        out.extend((first..=last).map(|l| buf.line_string(l)));
+        let edit = replace_line_block(buf, first, next, &out, eol);
+        let shift = buf.line_string(next).len() + eol.len();
+        BlockEdit {
+            edits: vec![edit],
+            selection: Selection::with_anchor(sel.anchor + shift, sel.head + shift),
+        }
+    }
+}
+
+/// Ctrl+J：把当前行与下一行（或选中行的整个行块）合并为一行：
+/// 接缝两侧空白都去掉，不插入任何分隔符；光标停在接缝处。
+/// 单行选区且已是文档末行时不动作。
+pub fn join_lines(buf: &Buffer, sel: Selection) -> BlockEdit {
+    let (first, last) = selected_line_span(buf, sel);
+    let last = if last == first {
+        if first + 1 >= buf.line_count() {
+            return BlockEdit::empty(sel);
+        }
+        first + 1
+    } else {
+        last
+    };
+    let head = buf.line_string(first);
+    let head_trimmed = head.trim_end();
+    let mut joined = head_trimmed.to_string();
+    for line in first + 1..=last {
+        let tail = buf.line_string(line);
+        let tail = tail.trim();
+        if tail.is_empty() {
+            continue;
+        }
+        joined.push_str(tail);
+    }
+    let start = buf.line_start(first);
+    let end = buf.line_content_end(last);
+    let caret = start + head_trimmed.len();
+    BlockEdit {
+        edits: vec![(start, end, joined)],
+        selection: Selection::new(caret),
+    }
+}
+
+/// Ctrl+Enter：在光标行（多行选区取末行）下方插入一行空行，内容为当前行的
+/// 前导空白；光标停在新行的缩进之后。末行无结尾换行时补一个换行。
+pub fn insert_line_below(buf: &Buffer, sel: Selection, eol: &str) -> BlockEdit {
+    let (_, last) = selected_line_span(buf, sel);
+    let indent = buf.leading_whitespace(last);
+    let has_next = last + 1 < buf.line_count();
+    let at = buf.line_end(last);
+    let inserted = if has_next {
+        format!("{indent}{eol}")
+    } else {
+        format!("{eol}{indent}")
+    };
+    // 有下一行时插入点即新行行首；末行则在文末补换行后才是新行行首。
+    let caret = if has_next {
+        at + indent.len()
+    } else {
+        at + eol.len() + indent.len()
+    };
+    BlockEdit {
+        edits: vec![(at, at, inserted)],
+        selection: Selection::new(caret),
+    }
+}
+
+/// Ctrl+Shift+Enter：在光标行（多行选区取首行）上方插入一行空行，
+/// 内容为当前行的前导空白；光标停在新行的缩进之后。
+pub fn insert_line_above(buf: &Buffer, sel: Selection, eol: &str) -> BlockEdit {
+    let (first, _) = selected_line_span(buf, sel);
+    let indent = buf.leading_whitespace(first);
+    let at = buf.line_start(first);
+    let caret = at + indent.len();
+    BlockEdit {
+        edits: vec![(at, at, format!("{indent}{eol}"))],
+        selection: Selection::new(caret),
+    }
 }
 
 /// 把偏移按升序、互不重叠的编辑集映射到编辑后的位置；
@@ -612,6 +798,23 @@ mod tests {
         assert_eq!(expanded.range(), (2, 4));
     }
 
+    #[test]
+    fn select_line_repeat_extends_downward() {
+        let buf = Buffer::new("a\nb\nc");
+        // 第一次：选中第 2 行（含行尾换行）。
+        let first = select_lines(&buf, caret(&buf, 1, 1));
+        assert_eq!(first.range(), (2, 4));
+        // 再按一次：向下多选一行；末行无换行，止于内容末尾。
+        let second = select_lines(&buf, first);
+        assert_eq!(second.range(), (2, 5));
+        // 已到文档末尾，不再变化。
+        let third = select_lines(&buf, second);
+        assert_eq!(third.range(), (2, 5));
+        // 非整行选区（起点在第 2 行行中）退回选中光标所在行。
+        let resets = select_lines(&buf, Selection::with_anchor(3, 4));
+        assert_eq!(resets.range(), (4, 5));
+    }
+
     /// 把 BlockEdit 应用到初始文本上，返回编辑后的文本（便于断言）。
     fn apply_text(initial: &str, edit: &BlockEdit) -> String {
         let mut text = initial.to_string();
@@ -619,6 +822,157 @@ mod tests {
             text.replace_range(start..end, inserted);
         }
         text
+    }
+
+    #[test]
+    fn duplicate_line_inserts_below_and_moves_caret() {
+        let buf = Buffer::new("a\nb\nc");
+        let edit = duplicate_lines(&buf, caret(&buf, 1, 1), "\n");
+        assert_eq!(edit.edits, vec![(4, 4, "b\n".to_string())]);
+        assert_eq!(apply_text("a\nb\nc", &edit), "a\nb\nb\nc");
+        // 光标随副本下移一行（第 2 行第 1 列 → 第 3 行第 1 列）。
+        assert_eq!(edit.selection.head, 5);
+    }
+
+    #[test]
+    fn duplicate_last_line_keeps_missing_trailing_eol() {
+        let buf = Buffer::new("a\nb");
+        let edit = duplicate_lines(&buf, caret(&buf, 1, 1), "\n");
+        assert_eq!(edit.edits, vec![(3, 3, "\nb".to_string())]);
+        assert_eq!(apply_text("a\nb", &edit), "a\nb\nb");
+        assert_eq!(edit.selection.head, 5);
+    }
+
+    #[test]
+    fn duplicate_selected_block_with_cjk() {
+        let buf = Buffer::new("中文\nAB\n尾");
+        let sel = Selection::with_anchor(0, 9); // 第 1、2 行两行
+        let edit = duplicate_lines(&buf, sel, "\n");
+        assert_eq!(
+            apply_text("中文\nAB\n尾", &edit),
+            "中文\nAB\n中文\nAB\n尾"
+        );
+        assert_eq!(edit.selection.range(), (10, 19));
+    }
+
+    #[test]
+    fn delete_line_mid_and_last() {
+        let buf = Buffer::new("a\nb\nc");
+        let edit = delete_lines(&buf, caret(&buf, 1, 1));
+        assert_eq!(edit.edits, vec![(2, 4, String::new())]);
+        assert_eq!(apply_text("a\nb\nc", &edit), "a\nc");
+        assert_eq!(edit.selection.head, 2);
+        // 末行无结尾换行：连前面的换行一起删，不留空行。
+        let buf = Buffer::new("a\nb");
+        let edit = delete_lines(&buf, caret(&buf, 1, 1));
+        assert_eq!(apply_text("a\nb", &edit), "a");
+        // 单行文档删成空文档。
+        let buf = Buffer::new("abc");
+        let edit = delete_lines(&buf, caret(&buf, 0, 1));
+        assert_eq!(apply_text("abc", &edit), "");
+    }
+
+    #[test]
+    fn delete_selected_lines_keeps_rest() {
+        let buf = Buffer::new("a\nb\nc\n");
+        let edit = delete_lines(&buf, Selection::with_anchor(0, 4));
+        assert_eq!(apply_text("a\nb\nc\n", &edit), "c\n");
+    }
+
+    #[test]
+    fn move_line_down_swaps_and_follows() {
+        let buf = Buffer::new("a\nb");
+        let edit = move_lines(&buf, caret(&buf, 0, 0), "\n", false);
+        assert_eq!(apply_text("a\nb", &edit), "b\na");
+        // 光标随行下移一行。
+        assert_eq!(edit.selection.head, 2);
+        // 已是末行，下移不动作。
+        let buf = Buffer::new("a\nb");
+        let edit = move_lines(&buf, caret(&buf, 1, 0), "\n", false);
+        assert!(edit.edits.is_empty());
+        assert_eq!(edit.selection.head, 2);
+    }
+
+    #[test]
+    fn move_line_up_swaps_with_cjk() {
+        let buf = Buffer::new("中文\nAB");
+        let edit = move_lines(&buf, caret(&buf, 1, 0), "\n", true);
+        assert_eq!(apply_text("中文\nAB", &edit), "AB\n中文");
+        assert_eq!(edit.selection.head, 0);
+        // 已是首行，上移不动作。
+        let edit = move_lines(&buf, caret(&buf, 0, 1), "\n", true);
+        assert!(edit.edits.is_empty());
+    }
+
+    #[test]
+    fn move_selected_block_down_keeps_trailing_eol() {
+        let buf = Buffer::new("a\nb\nc\n");
+        let edit = move_lines(&buf, Selection::with_anchor(0, 4), "\n", false);
+        assert_eq!(apply_text("a\nb\nc\n", &edit), "c\na\nb\n");
+        assert_eq!(edit.selection.range(), (2, 6));
+    }
+
+    #[test]
+    fn join_line_drops_whitespace_without_separator() {
+        let buf = Buffer::new("abc\ndef\nghi");
+        let edit = join_lines(&buf, caret(&buf, 0, 1));
+        assert_eq!(edit.edits, vec![(0, 7, "abcdef".to_string())]);
+        assert_eq!(apply_text("abc\ndef\nghi", &edit), "abcdef\nghi");
+        // 光标停在接缝处。
+        assert_eq!(edit.selection.head, 3);
+        // 接缝两侧空白都去掉。
+        let buf = Buffer::new("abc  \n   def");
+        let edit = join_lines(&buf, caret(&buf, 0, 1));
+        assert_eq!(apply_text("abc  \n   def", &edit), "abcdef");
+    }
+
+    #[test]
+    fn join_selected_block_and_last_line_noop() {
+        let buf = Buffer::new("中文\nAB\n尾");
+        let edit = join_lines(&buf, Selection::with_anchor(0, buf.len()));
+        assert_eq!(apply_text("中文\nAB\n尾", &edit), "中文AB尾");
+        // 末行单行选区无处可并，不动作。
+        let buf = Buffer::new("a\nb");
+        let edit = join_lines(&buf, caret(&buf, 1, 0));
+        assert!(edit.edits.is_empty());
+        assert_eq!(edit.selection.head, 2);
+    }
+
+    #[test]
+    fn insert_line_below_keeps_indent_and_moves_caret() {
+        let buf = Buffer::new("    foo\n    bar");
+        let edit = insert_line_below(&buf, caret(&buf, 0, 5), "\n");
+        assert_eq!(apply_text("    foo\n    bar", &edit), "    foo\n    \n    bar");
+        // 光标停在新行缩进之后（新行行首 8 + 4 个空格）。
+        assert_eq!(edit.selection.head, 12);
+        // 末行无结尾换行时补一个换行。
+        let buf = Buffer::new("a\n  b");
+        let edit = insert_line_below(&buf, caret(&buf, 1, 1), "\n");
+        assert_eq!(apply_text("a\n  b", &edit), "a\n  b\n  ");
+        assert_eq!(edit.selection.head, 8);
+    }
+
+    #[test]
+    fn insert_line_above_keeps_indent() {
+        let buf = Buffer::new("abc\n    def");
+        let edit = insert_line_above(&buf, caret(&buf, 1, 1), "\n");
+        assert_eq!(apply_text("abc\n    def", &edit), "abc\n    \n    def");
+        assert_eq!(edit.selection.head, 8);
+        // 首行上方插入：新行在文档开头。
+        let buf = Buffer::new("abc\ndef");
+        let edit = insert_line_above(&buf, caret(&buf, 0, 1), "\n");
+        assert_eq!(apply_text("abc\ndef", &edit), "\nabc\ndef");
+        assert_eq!(edit.selection.head, 0);
+    }
+
+    #[test]
+    fn line_ops_use_crlf_when_document_does() {
+        let buf = Buffer::new("a\r\nb\r\nc");
+        let edit = duplicate_lines(&buf, caret(&buf, 1, 0), "\r\n");
+        assert_eq!(apply_text("a\r\nb\r\nc", &edit), "a\r\nb\r\nb\r\nc");
+        let buf = Buffer::new("a\r\nb");
+        let edit = insert_line_below(&buf, caret(&buf, 1, 0), "\r\n");
+        assert_eq!(apply_text("a\r\nb", &edit), "a\r\nb\r\n");
     }
 
     #[test]

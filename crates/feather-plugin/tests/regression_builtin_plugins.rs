@@ -8,7 +8,9 @@
 //! line-ops 的复制行/increment-number 功能失效，todo-highlight 错位。
 //! 本文件用仓库 `plugins/` 下的真实插件 + 含中文快照锁定修复后行为。
 //! （smart-home / trim-trailing-space 已并入内核原生实现，不再有对应插件，
-//! 其行为由 feather-app 的单元测试锁定。）
+//! 其行为由 feather-app 的单元测试锁定；line-ops 的按键原语 —— 复制行、删除行、
+//! 上移/下移行、合并行、插入空行、选择当前行 —— 也已迁回内核「编辑 → 行操作」，
+//! 由 feather-core 的 blockedit 单元测试锁定，这里只保留批量变换的断言。）
 
 use feather_plugin::{HostEvent, PluginHost, PluginOp, PluginSnapshot, SelectionInfo};
 
@@ -136,9 +138,23 @@ fn all_loaded_without_error() {
                 Some("排序选中行")
             );
             assert_eq!(
-                info.command_bindings.get("join-lines").map(|s| s.as_str()),
-                Some("Ctrl+J")
+                info.command_bindings.get("sort-lines").map(|s| s.as_str()),
+                Some("Ctrl+Alt+S")
             );
+            // 按键驱动的行级原语已迁回内核「编辑 → 行操作」，插件不再注册这些命令
+            // （留着会让同一个快捷键出现两份绑定）。
+            for migrated in [
+                "duplicate-line",
+                "delete-line",
+                "move-line-up",
+                "move-line-down",
+                "join-lines",
+            ] {
+                assert!(
+                    !info.commands.iter().any(|c| c == migrated),
+                    "line-ops 不应再注册已迁回内核的 {migrated}"
+                );
+            }
         }
     }
     host.shutdown();
@@ -221,35 +237,7 @@ fn sort_lines_cjk_and_trailing_eol() {
 }
 
 #[test]
-fn duplicate_line_cjk_and_midline() {
-    let mut host = PluginHost::spawn(
-        vec![plugins_dir()],
-        std::env::temp_dir().join("feather-builtin-plugin-data"),
-        64,
-        5000,
-    );
-    wait_loaded(&host);
-    // 前置行含中文：光标在第 2 行行首（字节 7），应复制 "AB"。
-    let ops = run_cmd(
-        &host,
-        "line-ops",
-        "duplicate-line",
-        snap("中文\nAB\n", vec!["中文", "AB", ""], 7, None),
-    );
-    assert_eq!(replace_of(&ops), Some((10, 10, "AB\n")), "{ops:?}");
-    // 光标在行中：复制整行插到行尾，不得截断原文。
-    let ops = run_cmd(
-        &host,
-        "line-ops",
-        "duplicate-line",
-        snap("ABCD\n", vec!["ABCD", ""], 2, None),
-    );
-    assert_eq!(replace_of(&ops), Some((5, 5, "ABCD\n")), "{ops:?}");
-    host.shutdown();
-}
-
-#[test]
-fn line_ops_block_commands_match_kernel_behavior() {
+fn line_ops_batch_transforms() {
     let mut host = PluginHost::spawn(
         vec![plugins_dir()],
         std::env::temp_dir().join("feather-builtin-plugin-data"),
@@ -258,29 +246,6 @@ fn line_ops_block_commands_match_kernel_behavior() {
     );
     wait_loaded(&host);
     let cases: Vec<(&str, PluginSnapshot, (usize, usize, &str))> = vec![
-        // 合并：当前行与下一行以单个空格连接，替换到下一行内容末尾。
-        (
-            "join-lines",
-            snap("abc\ndef\nghi", vec!["abc", "def", "ghi"], 1, None),
-            (0, 7, "abc def"),
-        ),
-        // 下移 / 上移首行：两行交换，末行无换行时保持无换行。
-        (
-            "move-line-down",
-            snap("a\nb", vec!["a", "b"], 0, None),
-            (0, 3, "b\na"),
-        ),
-        (
-            "move-line-up",
-            snap("a\nb", vec!["a", "b"], 2, None),
-            (0, 3, "b\na"),
-        ),
-        // 删除当前行：连同行尾换行一起移除。
-        (
-            "delete-line",
-            snap("abc\n", vec!["abc", ""], 1, None),
-            (0, 4, ""),
-        ),
         (
             "sort-numeric",
             snap(

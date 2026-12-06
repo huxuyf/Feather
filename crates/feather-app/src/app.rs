@@ -104,6 +104,14 @@ pub const CMD_OUTLINE: u16 = 1074;
 pub const CMD_COPY_WORD: u16 = 1075;
 pub const CMD_FOCUS_MODE: u16 = 1076;
 pub const CMD_TYPEWRITER: u16 = 1077;
+/// 行操作命令（原 line-ops 插件里的按键原语迁回内核）。
+pub const CMD_DUPLICATE_LINE: u16 = 1078;
+pub const CMD_DELETE_LINE: u16 = 1079;
+pub const CMD_MOVE_LINE_UP: u16 = 1080;
+pub const CMD_MOVE_LINE_DOWN: u16 = 1081;
+pub const CMD_JOIN_LINES: u16 = 1082;
+pub const CMD_INSERT_LINE_BELOW: u16 = 1083;
+pub const CMD_INSERT_LINE_ABOVE: u16 = 1084;
 /// 选中整行命令。
 pub const CMD_SELECT_LINE: u16 = 1085;
 /// 括号配对 / 文档切换 / 缩放 / 转码命令。
@@ -384,6 +392,13 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_TOGGLE_COMMENT, key: "edit.toggleComment", label: "切换注释", accel: Some("Ctrl+/") },
     CmdDef { id: CMD_REOPEN_CLOSED_TAB, key: "file.reopenClosedTab", label: "重新打开关闭的标签", accel: Some("Ctrl+Shift+T") },
     CmdDef { id: CMD_SELECT_LINE, key: "edit.selectLine", label: "选择当前行", accel: Some("Ctrl+L") },
+    CmdDef { id: CMD_DUPLICATE_LINE, key: "edit.duplicateLine", label: "复制当前行到下一行", accel: Some("Ctrl+D") },
+    CmdDef { id: CMD_DELETE_LINE, key: "edit.deleteLine", label: "删除当前行", accel: Some("Ctrl+K") },
+    CmdDef { id: CMD_MOVE_LINE_UP, key: "edit.moveLineUp", label: "上移当前行", accel: Some("Alt+Up") },
+    CmdDef { id: CMD_MOVE_LINE_DOWN, key: "edit.moveLineDown", label: "下移当前行", accel: Some("Alt+Down") },
+    CmdDef { id: CMD_JOIN_LINES, key: "edit.joinLines", label: "合并行", accel: Some("Ctrl+J") },
+    CmdDef { id: CMD_INSERT_LINE_BELOW, key: "edit.insertLineBelow", label: "插入空行↓", accel: Some("Ctrl+Enter") },
+    CmdDef { id: CMD_INSERT_LINE_ABOVE, key: "edit.insertLineAbove", label: "插入空行↑", accel: Some("Ctrl+Shift+Enter") },
     CmdDef { id: CMD_MATCHING_BRACKET, key: "edit.matching_bracket", label: "转到配对括号", accel: Some("Ctrl+Shift+\\") },
     CmdDef { id: CMD_NEXT_TAB, key: "file.nextTab", label: "下一文档(最近使用)", accel: Some("Ctrl+Tab") },
     CmdDef { id: CMD_PREV_TAB, key: "file.prevTab", label: "上一文档(最近使用)", accel: Some("Ctrl+Shift+Tab") },
@@ -4075,10 +4090,56 @@ impl App {
         self.apply_block_edit(block);
     }
 
+    /// 选择当前行（Ctrl+L）：空选区选中光标所在行；已整行选中时再按一次
+    /// 向下多选一行（可连按逐行扩展）。仅改选区，不动文档。
     pub fn select_current_lines(&mut self) {
         let Some(tab) = self.tab_mut() else { return };
         tab.sel = feather_core::blockedit::select_lines(&tab.doc.buffer, tab.sel);
         self.invalidate();
+    }
+
+    /// 复制当前行/选中行到下一行（Ctrl+D），光标随副本下移。
+    pub fn duplicate_current_lines(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let eol = tab.doc.eol.as_str().to_string();
+        let block = feather_core::blockedit::duplicate_lines(&tab.doc.buffer, tab.sel, &eol);
+        self.apply_block_edit(block);
+    }
+
+    /// 删除当前行/选中行（Ctrl+K）。
+    pub fn delete_current_lines(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let block = feather_core::blockedit::delete_lines(&tab.doc.buffer, tab.sel);
+        self.apply_block_edit(block);
+    }
+
+    /// 当前行/选中行与相邻行交换（Alt+↑ / Alt+↓），光标与选区随行移动。
+    pub fn move_current_lines(&mut self, up: bool) {
+        let Some(tab) = self.tab() else { return };
+        let eol = tab.doc.eol.as_str().to_string();
+        let block = feather_core::blockedit::move_lines(&tab.doc.buffer, tab.sel, &eol, up);
+        self.apply_block_edit(block);
+    }
+
+    /// 合并行（Ctrl+J）：当前行与下一行（或选中行块）接缝两侧空白去掉，
+    /// 不插入任何分隔符，光标停在接缝处。
+    pub fn join_current_lines(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let block = feather_core::blockedit::join_lines(&tab.doc.buffer, tab.sel);
+        self.apply_block_edit(block);
+    }
+
+    /// 插入空行（Ctrl+Enter 向下 / Ctrl+Shift+Enter 向上）：新行带当前行的
+    /// 前导空白，光标停在新行的缩进之后。
+    pub fn insert_blank_line(&mut self, above: bool) {
+        let Some(tab) = self.tab() else { return };
+        let eol = tab.doc.eol.as_str().to_string();
+        let block = if above {
+            feather_core::blockedit::insert_line_above(&tab.doc.buffer, tab.sel, &eol)
+        } else {
+            feather_core::blockedit::insert_line_below(&tab.doc.buffer, tab.sel, &eol)
+        };
+        self.apply_block_edit(block);
     }
 
     /// 切换行注释（Ctrl+/）：按语言注释符号，空选区作用于当前行。
@@ -5005,6 +5066,13 @@ impl App {
             CMD_TOGGLE_COMMENT => self.toggle_comment(),
             CMD_REOPEN_CLOSED_TAB => self.reopen_closed_tab(),
             CMD_SELECT_LINE => self.select_current_lines(),
+            CMD_DUPLICATE_LINE => self.duplicate_current_lines(),
+            CMD_DELETE_LINE => self.delete_current_lines(),
+            CMD_MOVE_LINE_UP => self.move_current_lines(true),
+            CMD_MOVE_LINE_DOWN => self.move_current_lines(false),
+            CMD_JOIN_LINES => self.join_current_lines(),
+            CMD_INSERT_LINE_BELOW => self.insert_blank_line(false),
+            CMD_INSERT_LINE_ABOVE => self.insert_blank_line(true),
             CMD_MATCHING_BRACKET => self.jump_matching_bracket(),
             CMD_NEXT_TAB => self.switch_tab_mru(true),
             CMD_PREV_TAB => self.switch_tab_mru(false),
@@ -12044,6 +12112,17 @@ impl App {
             self.append_menu_item(edit, CMD_GOTO, "转到行(&G)…");
             self.append_menu_item(edit, CMD_MATCHING_BRACKET, "转到配对括号");
             self.append_menu_item(edit, CMD_TOGGLE_COMMENT, "切换注释(&/)");
+            // 行操作（按键驱动的行级原语，内核提供；排序/去重等批量变换在「插件」菜单）。
+            let line_ops = CreatePopupMenu().unwrap_or_default();
+            self.append_menu_item(line_ops, CMD_DUPLICATE_LINE, "复制当前行到下一行");
+            self.append_menu_item(line_ops, CMD_DELETE_LINE, "删除当前行");
+            self.append_menu_item(line_ops, CMD_MOVE_LINE_UP, "上移当前行");
+            self.append_menu_item(line_ops, CMD_MOVE_LINE_DOWN, "下移当前行");
+            self.append_menu_item(line_ops, CMD_JOIN_LINES, "合并行");
+            let _ = AppendMenuW(line_ops, MF_SEPARATOR, 0, PCWSTR::null());
+            self.append_menu_item(line_ops, CMD_INSERT_LINE_BELOW, "插入空行↓");
+            self.append_menu_item(line_ops, CMD_INSERT_LINE_ABOVE, "插入空行↑");
+            let _ = AppendMenuW(edit, MF_POPUP, line_ops.0 as usize, w!("行操作"));
             let eol_menu = CreatePopupMenu().unwrap_or_default();
             self.append_menu_item(eol_menu, CMD_EOL_LF, "转换为 LF");
             self.append_menu_item(eol_menu, CMD_EOL_CRLF, "转换为 CRLF");
@@ -12277,6 +12356,14 @@ impl App {
             set(CMD_REPLACE, has_tab);
             set(CMD_GOTO, has_tab);
             set(CMD_MATCHING_BRACKET, has_tab);
+            // 行操作：改写文档，只读时置灰（选择当前行只改选区，不置灰）。
+            set(CMD_DUPLICATE_LINE, editable);
+            set(CMD_DELETE_LINE, editable);
+            set(CMD_MOVE_LINE_UP, editable);
+            set(CMD_MOVE_LINE_DOWN, editable);
+            set(CMD_JOIN_LINES, editable);
+            set(CMD_INSERT_LINE_BELOW, editable);
+            set(CMD_INSERT_LINE_ABOVE, editable);
             set(CMD_EOL_LF, editable);
             set(CMD_EOL_CRLF, editable);
             set(CMD_EOL_CR, editable);
@@ -12515,6 +12602,74 @@ mod plugin_menu_tests {
             COMMANDS.iter().all(|d| d.key != "view.menuBar"),
             "菜单栏不可隐藏，不应有 view.menuBar 命令"
         );
+    }
+
+    #[test]
+    fn line_ops_commands_bind_expected_keys() {
+        // 「编辑 → 行操作」：按键驱动的行级原语由内核提供（原 line-ops 插件的这些
+        // 命令已迁回内核，插件只保留排序/去重等批量变换）。
+        for (key, id, label, accel) in [
+            ("edit.selectLine", CMD_SELECT_LINE, "选择当前行", "Ctrl+L"),
+            (
+                "edit.duplicateLine",
+                CMD_DUPLICATE_LINE,
+                "复制当前行到下一行",
+                "Ctrl+D",
+            ),
+            ("edit.deleteLine", CMD_DELETE_LINE, "删除当前行", "Ctrl+K"),
+            ("edit.moveLineUp", CMD_MOVE_LINE_UP, "上移当前行", "Alt+Up"),
+            (
+                "edit.moveLineDown",
+                CMD_MOVE_LINE_DOWN,
+                "下移当前行",
+                "Alt+Down",
+            ),
+            ("edit.joinLines", CMD_JOIN_LINES, "合并行", "Ctrl+J"),
+            (
+                "edit.insertLineBelow",
+                CMD_INSERT_LINE_BELOW,
+                "插入空行↓",
+                "Ctrl+Enter",
+            ),
+            (
+                "edit.insertLineAbove",
+                CMD_INSERT_LINE_ABOVE,
+                "插入空行↑",
+                "Ctrl+Shift+Enter",
+            ),
+        ] {
+            let def = COMMANDS
+                .iter()
+                .find(|d| d.key == key)
+                .unwrap_or_else(|| panic!("{key} 命令应存在"));
+            assert_eq!(def.id, id, "{key} 命令 ID");
+            assert_eq!(def.label, label, "{key} 显示名");
+            assert_eq!(def.accel, Some(accel), "{key} 默认加速键");
+            assert!(
+                parse_keybinding(accel).is_some(),
+                "{key} 的加速键 {accel} 应可解析"
+            );
+        }
+    }
+
+    #[test]
+    fn command_ids_and_default_accels_are_unique() {
+        // 命令 ID 重复会让分发命中先匹配的那条，默认加速键重复会让后者收不到按键。
+        let mut ids = std::collections::BTreeMap::new();
+        let mut accels = std::collections::BTreeMap::new();
+        for def in COMMANDS {
+            if let Some(prev) = ids.insert(def.id, def.key) {
+                panic!("命令 ID {} 重复：{} 与 {}", def.id, prev, def.key);
+            }
+            let Some(accel) = def.accel else { continue };
+            let combo = parse_keybinding(accel)
+                .unwrap_or_else(|| panic!("{} 的加速键 {accel} 应可解析", def.key));
+            let text = combo_to_text(combo.vk, combo.ctrl, combo.shift, combo.alt)
+                .unwrap_or_else(|| panic!("{} 的加速键 {accel} 无法规范化", def.key));
+            if let Some(prev) = accels.insert(text.clone(), def.key) {
+                panic!("默认加速键 {text} 重复：{prev} 与 {}", def.key);
+            }
+        }
     }
 
     #[test]

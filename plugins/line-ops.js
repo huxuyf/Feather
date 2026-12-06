@@ -1,19 +1,18 @@
 // ==FeatherPlugin==
 // @id          line-ops
 // @name        行操作
-// @version     1.0.0
+// @version     2.0.0
 // @api         1.2
 // @match       *
 // @grant       editor.read editor.write ui.notify
 // @keybinding  sort-lines=Ctrl+Alt+S
-// @keybinding  join-lines=Ctrl+J
-// @keybinding  duplicate-line=Ctrl+D
-// @keybinding  move-line-up=Alt+Up
-// @keybinding  move-line-down=Alt+Down
 // @order       100
 // ==/FeatherPlugin==
 
-// 行级操作集合（原「编辑 → 行操作」内置命令 + 原 sort-lines / duplicate-line 插件）。
+// 选中行块的批量变换：排序 / 按数字排序 / 反转行序 / 去重 / 删空行。
+// 按键驱动的行级原语（复制当前行到下一行 Ctrl+D、删除当前行 Ctrl+K、上移/下移当前行
+// Alt+↑↓、合并行 Ctrl+J、插入空行↓ Ctrl+Enter / 插入空行↑ Ctrl+Shift+Enter、
+// 选择当前行 Ctrl+L）已迁回内核「编辑 → 行操作」，插件不再注册这些命令。
 // 偏移单位为 UTF-8 字节（docs/plugin-api.md），行内容一律通过 getLine 读取，
 // 避免把字节偏移误当成 JS 字符串下标。
 
@@ -91,33 +90,6 @@ function transformLines(pick, notifyText) {
   if (notifyText) ui.notify(notifyText(out.length), "info");
 }
 
-// 单行选区与下一行合并；多行选区合并为一行。连接处折叠为一个空格。
-commands.register("join-lines", function () {
-  const ctx = context();
-  let span = lineSpan(ctx.sel);
-  let first = span[0];
-  let last = span[1];
-  if (last === first) {
-    if (first + 1 >= ctx.lines.length) return;
-    last = first + 1;
-  }
-  const texts = ctx.lines.slice(first, last + 1);
-  const head = texts[0].replace(/\s+$/, "");
-  let joined = head;
-  for (let i = 1; i < texts.length; i++) {
-    const t = texts[i].trim();
-    if (!t) continue;
-    if (joined.length > 0) joined += " ";
-    joined += t;
-  }
-  const start = pos(first, 0);
-  const end = pos(last, ctx.lines[last].length);
-  editor.replaceRange(start, end, joined);
-  let caret = start + utf8Len(head);
-  if (utf8Len(joined) > caret - start) caret += 1;
-  editor.setSelection(caret, caret);
-}, "合并行");
-
 commands.register("sort-lines", function () {
   transformLines(function (rows) {
     return rows.sort(function (a, b) { return a.localeCompare(b); });
@@ -157,67 +129,3 @@ commands.register("delete-blank-lines", function () {
     return rows.filter(function (line) { return line.trim() !== ""; });
   });
 }, "删除空行");
-
-// 复制当前行/选中行到下方，光标与选区随副本下移。
-commands.register("duplicate-line", function () {
-  const ctx = context();
-  const span = lineSpan(ctx.sel);
-  const first = span[0];
-  const last = span[1];
-  const block = ctx.lines.slice(first, last + 1).join(ctx.eol);
-  const hasTrailing = last + 1 < ctx.lines.length;
-  const inserted = hasTrailing ? block + ctx.eol : ctx.eol + block;
-  const at = lineEndOffset(ctx.lines, last);
-  editor.replaceRange(at, at, inserted);
-  const shift = utf8Len(inserted);
-  editor.setSelection(ctx.sel.start + shift, ctx.sel.end + shift);
-  const rows = first === last ? (first + 1) : (first + 1) + "-" + (last + 1);
-  ui.notify("已复制第 " + rows + " 行", "info");
-}, "复制当前行");
-
-// 删除当前行/选中行；删到文档最后一行时连同其前面的换行符一起移除。
-commands.register("delete-line", function () {
-  const ctx = context();
-  const span = lineSpan(ctx.sel);
-  const first = span[0];
-  const last = span[1];
-  const contentEnd = pos(last, ctx.lines[last].length);
-  let start = pos(first, 0);
-  const end = lineEndOffset(ctx.lines, last);
-  if (last + 1 >= ctx.lines.length && end === contentEnd && start > 0) {
-    start = pos(first - 1, ctx.lines[first - 1].length);
-  }
-  editor.replaceRange(start, end, "");
-  editor.setSelection(start, start);
-}, "删除当前行");
-
-function moveLines(up) {
-  const ctx = context();
-  const span = lineSpan(ctx.sel);
-  const first = span[0];
-  const last = span[1];
-  const eolLen = utf8Len(ctx.eol);
-  if (up) {
-    if (first === 0) return;
-    const prev = first - 1;
-    const out = ctx.lines.slice(first, last + 1);
-    out.push(ctx.lines[prev]);
-    replaceBlock(ctx, prev, last, out);
-    const shift = utf8Len(ctx.lines[prev]) + eolLen;
-    editor.setSelection(
-      Math.max(0, ctx.sel.start - shift),
-      Math.max(0, ctx.sel.end - shift)
-    );
-  } else {
-    if (last + 1 >= ctx.lines.length) return;
-    const next = last + 1;
-    const out = [ctx.lines[next]];
-    for (let i = first; i <= last; i++) out.push(ctx.lines[i]);
-    replaceBlock(ctx, first, next, out);
-    const shift = utf8Len(ctx.lines[next]) + eolLen;
-    editor.setSelection(ctx.sel.start + shift, ctx.sel.end + shift);
-  }
-}
-
-commands.register("move-line-up", function () { moveLines(true); }, "上移当前行");
-commands.register("move-line-down", function () { moveLines(false); }, "下移当前行");
