@@ -86,6 +86,8 @@ pub struct EditorSettings {
     pub show_status_bar: bool,
     /// 是否显示编辑区左侧的导航窗格（目录树，默认关闭）。
     pub show_nav_pane: bool,
+    /// 导航窗格宽度（逻辑像素，拖动分隔线调整，使用时钳制到 150–480）。
+    pub nav_pane_width: f32,
     /// 是否显示窗口标题栏（OS 原生）；隐藏后菜单栏自绘在标签栏下方，
     /// 最小化/最大化/关闭按钮移至标签栏最右。
     pub show_title_bar: bool,
@@ -259,6 +261,7 @@ impl Default for EditorSettings {
             show_line_numbers: true,
             show_status_bar: true,
             show_nav_pane: false,
+            nav_pane_width: 220.0,
             show_title_bar: true,
             show_tab_bar: true,
             show_tab_close_button: true,

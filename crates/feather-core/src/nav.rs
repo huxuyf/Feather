@@ -123,6 +123,24 @@ pub fn clamp_scroll(scroll: f32, content_h: f32, viewport_h: f32) -> f32 {
     scroll.clamp(0.0, max)
 }
 
+/// 滚动条滑块：返回 `(滑块在轨道内的偏移, 滑块高度)`。
+/// 内容未超出视口时滑块占满整条轨道。
+pub fn scroll_thumb(
+    content_h: f32,
+    viewport_h: f32,
+    scroll: f32,
+    track_h: f32,
+    min_thumb: f32,
+) -> (f32, f32) {
+    if content_h <= viewport_h + 0.5 || track_h <= 0.0 {
+        return (0.0, track_h.max(0.0));
+    }
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+    let thumb_h = (track_h * viewport_h / content_h).clamp(min_thumb.min(track_h), track_h);
+    (frac * (track_h - thumb_h), thumb_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +302,18 @@ mod tests {
         assert_eq!(clamp_scroll(50.0, 500.0, 100.0), 50.0);
         assert_eq!(clamp_scroll(999.0, 500.0, 100.0), 400.0);
         assert_eq!(clamp_scroll(10.0, 80.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn scroll_thumb_tracks_fraction_and_min_size() {
+        // 轨道 200，内容 500，视口 100 → 滑块 40。
+        assert_eq!(scroll_thumb(500.0, 100.0, 0.0, 200.0, 24.0), (0.0, 40.0));
+        assert_eq!(scroll_thumb(500.0, 100.0, 400.0, 200.0, 24.0), (160.0, 40.0));
+        // 超出范围钳到两端。
+        assert_eq!(scroll_thumb(500.0, 100.0, 999.0, 200.0, 24.0), (160.0, 40.0));
+        // 内容很少时滑块不小于 min_thumb。
+        assert_eq!(scroll_thumb(1000.0, 20.0, 0.0, 200.0, 24.0), (0.0, 24.0));
+        // 内容未超出视口：滑块占满轨道。
+        assert_eq!(scroll_thumb(80.0, 100.0, 0.0, 200.0, 24.0), (0.0, 200.0));
     }
 }

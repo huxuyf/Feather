@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, HICON, HMENU, IDC_ARROW, IDC_SIZEALL, IsIconic, IsZoomed, LoadCursorW, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
     RegisterClassW, SendMessageW, ASFW_ANY, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
+    IDC_SIZEWE,
     LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
     WM_CHAR, WM_CLOSE,
     WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_INITMENUPOPUP,
@@ -503,6 +504,9 @@ unsafe fn handle(
                 {
                     // 标签栏 / 自绘菜单条是控件区：用箭头，不用窗口类的 I 形光标。
                     IDC_ARROW
+                } else if cursor_client_pos(hwnd).is_some_and(|(x, y)| app.nav_resize_hit(x, y)) {
+                    // 窗格分隔线：水平调整光标。
+                    IDC_SIZEWE
                 } else if cursor_client_pos(hwnd).is_some_and(|(x, y)| app.nav_pane_hit(x, y)) {
                     // 导航窗格是控件区：同样用箭头。
                     IDC_ARROW
@@ -588,6 +592,7 @@ unsafe fn handle(
         WM_MOUSELEAVE => {
             app.mouse_in_window = false;
             app.clear_chrome_hover();
+            app.nav_clear_hover();
             Some(LRESULT(0))
         }
         WM_SIZE => {

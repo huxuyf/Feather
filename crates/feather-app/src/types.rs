@@ -74,6 +74,8 @@ pub struct TabNavState {
     pub expanded: HashSet<PathBuf>,
     /// 目录树的滚动偏移（像素）。
     pub scroll: f32,
+    /// 目录树中选中的行（键盘导航与点击共用；路径）。
+    pub selected: Option<PathBuf>,
 }
 
 impl Tab {
@@ -264,6 +266,8 @@ pub enum Focus {
     FindReplace,
     Palette,
     Settings,
+    /// 导航窗格持有键盘焦点：方向键/回车操作目录树，Esc 返回编辑器。
+    Nav,
 }
 
 pub struct FindState {

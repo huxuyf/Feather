@@ -1646,7 +1646,7 @@ impl App {
     }
 
     /// 应用自写设置并记入轮询基线，避免热重载重复应用。
-    fn save_settings_file(&mut self) {
+    pub(crate) fn save_settings_file(&mut self) {
         if self.settings_broken.is_some() {
             self.toast("settings.jsonc 解析失败，已暂停写入；请修复文件后重试");
             return;
@@ -2393,7 +2393,7 @@ impl App {
         (enabled, icon)
     }
 
-    fn resolve_assoc_icon(&self, icon: &str) -> Option<PathBuf> {
+    pub(crate) fn resolve_assoc_icon(&self, icon: &str) -> Option<PathBuf> {
         let icon = icon.trim();
         if icon.is_empty() {
             return None;
@@ -8296,6 +8296,10 @@ impl App {
                 return;
             }
         }
+        // 导航窗格持有键盘焦点时不向文档输入任何字符。
+        if self.focus == Focus::Nav {
+            return;
+        }
         if self.palette.active {
             if !ch.is_control() {
                 if self.palette.mode == PaletteMode::Picker {
@@ -8308,7 +8312,7 @@ impl App {
             }
             return;
         }
-        if self.find.active && self.focus != Focus::Editor {
+        if self.find_focused() {
             if !ch.is_control() {
                 if self.find.focus_replace {
                     self.find.replacement.push(ch);
@@ -8407,7 +8411,7 @@ impl App {
             return;
         }
 
-        if self.find.active && self.focus != Focus::Editor {
+        if self.find_focused() {
             // 查找栏聚焦时也允许 F11 切换全屏。
             if vk_num == VK_F11.0 && !ctrl && !shift && !alt {
                 self.command(CMD_FULLSCREEN);
@@ -8450,6 +8454,23 @@ impl App {
                 _ => {}
             }
             return;
+        }
+
+        // 导航窗格持有键盘焦点：方向键/回车等交给窗格；未处理且不是全局快捷键的
+        // 按键一律吞掉，避免落到编辑器（Tab、方向键等会改动文档）。
+        if self.focus == Focus::Nav && self.nav_pane_visible() {
+            if self.on_nav_key(vk_num, shift, ctrl, alt) {
+                return;
+            }
+            let global = self.command_for_combo(vk_num, ctrl, shift, alt).is_some()
+                || self
+                    .plugin_keys
+                    .iter()
+                    .any(|k| k.vk == vk_num && k.ctrl == ctrl && k.shift == shift && k.alt == alt);
+            if !global {
+                self.suppress_char = true;
+                return;
+            }
         }
 
         // 片段会话：Tab / Shift+Tab 在占位符间移动，Esc 结束。
@@ -8658,8 +8679,7 @@ impl App {
             self.update_chrome_hover(hit);
             return;
         }
-        if self.nav_pane_visible() && self.nav_pane_hit(x, y) {
-            self.on_nav_mouse_down(x, y, clicks);
+        if self.nav_mouse_down(x, y, clicks) {
             return;
         }
         if self.find.active && y < self.editor_top(self.window_h) {
@@ -8900,6 +8920,10 @@ impl App {
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        // 窗格分隔线/滚动条拖动中。
+        if self.nav_mouse_move(x, y) {
+            return;
+        }
         if self.scrollbar_drag {
             self.scrollbar_drag_to(y);
             return;
@@ -8923,6 +8947,7 @@ impl App {
             // 悬停高亮（× / ＋ / 窗口控制按钮 / 菜单项）：不在其上时清掉。
             let hit = self.chrome_hit(x, y);
             self.update_chrome_hover(hit);
+            self.nav_hover_update(x, y);
             return;
         }
         self.drag_x = x;
@@ -9291,6 +9316,7 @@ impl App {
         self.mouse_down = false;
         self.dragging = false;
         self.scrollbar_drag = false;
+        self.nav_on_mouse_up();
         self.drag_x = -1000.0;
         self.drag_y = -1000.0;
         self.invalidate();
@@ -9351,6 +9377,11 @@ impl App {
             }
         }
         self.invalidate();
+    }
+
+    /// 查找栏是否持有键盘焦点（输入框）。导航窗格持有焦点时不算。
+    fn find_focused(&self) -> bool {
+        self.find.active && matches!(self.focus, Focus::FindQuery | Focus::FindReplace)
     }
 
     fn handle_find_click(&mut self, x: f32, y: f32) {

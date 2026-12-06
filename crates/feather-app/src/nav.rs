@@ -73,6 +73,12 @@ pub struct NavPaneState {
     force: bool,
     /// 下一次绘制把滚动位置定位到该行（点「上级目录」后定位原目录）。
     reveal: Option<PathBuf>,
+    /// 正在拖动分隔线调整宽度。
+    resize_drag: bool,
+    /// 正在拖动窗格滚动条。
+    scroll_drag: bool,
+    /// 鼠标悬停的行（文件夹或文件）。
+    hover: Option<PathBuf>,
 }
 
 impl NavPaneState {
@@ -83,18 +89,60 @@ impl NavPaneState {
     }
 }
 
+/// 窗格滚动条的几何与当前比例。
+#[derive(Clone, Copy)]
+pub struct NavScrollbarState {
+    pub x0: f32,
+    pub x1: f32,
+    pub y0: f32,
+    pub y1: f32,
+    pub thumb_y: f32,
+    pub thumb_h: f32,
+    pub max_scroll: f32,
+}
+
+/// 由内容/视口/滚动计算滚动条几何；内容未超出视口时返回 None。
+fn nav_scrollbar_geometry(
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    content_h: f32,
+    viewport_h: f32,
+    scroll: f32,
+    scale: f32,
+) -> Option<NavScrollbarState> {
+    if content_h <= viewport_h + 0.5 || y1 <= y0 {
+        return None;
+    }
+    let track_h = (y1 - y0).max(1.0);
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let (offset, thumb_h) =
+        navcore::scroll_thumb(content_h, viewport_h, scroll, track_h, 24.0 * scale);
+    Some(NavScrollbarState {
+        x0,
+        x1,
+        y0,
+        y1,
+        thumb_y: y0 + offset,
+        thumb_h,
+        max_scroll,
+    })
+}
+
 impl App {
     /// 导航窗格是否显示：设置开启且不在全屏。
     pub fn nav_pane_visible(&self) -> bool {
         self.settings.editor.show_nav_pane && !self.fullscreen
     }
 
-    /// 窗格宽度：固定 220 逻辑像素，且不超过窗口宽度的 40%。
+    /// 窗格宽度：设置中的宽度（逻辑像素，钳制到 150–480），且不超过窗口宽度的 40%。
     pub fn nav_pane_width(&self) -> f32 {
         if !self.nav_pane_visible() || self.window_w <= 0.0 {
             return 0.0;
         }
-        (220.0 * self.scale).min(self.window_w * 0.4)
+        let logical = self.settings.editor.nav_pane_width.clamp(150.0, 480.0);
+        (logical * self.scale).min(self.window_w * 0.4)
     }
 
     /// 窗格矩形（客户区坐标）：左、上、右、下。
@@ -109,6 +157,75 @@ impl App {
     pub fn nav_pane_hit(&self, x: f32, y: f32) -> bool {
         let r = self.nav_pane_rect();
         r.2 > r.0 && inside(x, y, r)
+    }
+
+    /// 鼠标是否落在分隔线（窗格右缘 ±3 像素）上：用于调整宽度与改变光标。
+    pub fn nav_resize_hit(&self, x: f32, y: f32) -> bool {
+        if !self.nav_pane_visible() {
+            return false;
+        }
+        let (_, y0, x1, y1) = self.nav_pane_rect();
+        let edge = 3.0 * self.scale;
+        x >= x1 - edge && x <= x1 + edge && y >= y0 && y <= y1
+    }
+
+    /// 分隔线拖动中：按横坐标更新窗格宽度（逻辑像素，钳制到 150–480）。
+    fn nav_resize_to(&mut self, x: f32) {
+        let logical = (x / self.scale).clamp(150.0, 480.0);
+        if (logical - self.settings.editor.nav_pane_width).abs() > 0.01 {
+            self.settings.editor.nav_pane_width = logical;
+            self.invalidate();
+        }
+    }
+
+    /// 鼠标拖动（分隔线或窗格滚动条）中：更新并返回 true。
+    pub fn nav_mouse_move(&mut self, x: f32, y: f32) -> bool {
+        if self.nav.resize_drag {
+            self.nav_resize_to(x);
+            return true;
+        }
+        if self.nav.scroll_drag {
+            self.nav_scroll_drag_to(y);
+            return true;
+        }
+        false
+    }
+
+    /// 松开鼠标：结束拖动；调整过分隔线宽度时写回设置。
+    pub fn nav_on_mouse_up(&mut self) {
+        if self.nav.resize_drag {
+            // 拖动过程中只改内存，松开时统一写盘，避免每移动一像素写一次配置。
+            self.nav.resize_drag = false;
+            self.save_settings_file();
+        }
+        self.nav.scroll_drag = false;
+    }
+
+    /// 更新悬停行（仅在非拖动状态下调用）。
+    pub fn nav_hover_update(&mut self, x: f32, y: f32) {
+        let next = if self.nav_pane_visible() && self.nav_pane_hit(x, y) {
+            self.nav
+                .hits
+                .iter()
+                .find(|(r, _)| inside(x, y, *r))
+                .and_then(|(_, hit)| match hit {
+                    NavHit::Dir(path, _) | NavHit::File(path) => Some(path.clone()),
+                    NavHit::Up(_) => None,
+                })
+        } else {
+            None
+        };
+        if next != self.nav.hover {
+            self.nav.hover = next;
+            self.invalidate();
+        }
+    }
+
+    /// 鼠标离开窗口：清掉悬停高亮。
+    pub fn nav_clear_hover(&mut self) {
+        if self.nav.hover.take().is_some() {
+            self.invalidate();
+        }
     }
 
     /// 允许显示的扩展名集合：文件关联格式表与所有语言配置声明扩展名的并集。
@@ -273,6 +390,60 @@ impl App {
             .collect()
     }
 
+    /// 当前窗格滚动条；内容未超出视口时返回 None。
+    pub fn nav_scrollbar(&mut self) -> Option<NavScrollbarState> {
+        let rows = self.nav_rows().len();
+        self.nav_scrollbar_for_rows(rows)
+    }
+
+    /// 按行数计算滚动条几何（绘制与拖动共用）。
+    fn nav_scrollbar_for_rows(&mut self, rows: usize) -> Option<NavScrollbarState> {
+        if !self.nav_pane_visible() {
+            return None;
+        }
+        let root = self.nav_root()?;
+        let row_h = 22.0 * self.scale;
+        let header = if navcore::parent_root(&root).is_some() {
+            2.0
+        } else {
+            1.0
+        };
+        let (_, pane_top, pane_right, pane_bottom) = self.nav_pane_rect();
+        let list_top = pane_top + row_h * header;
+        let viewport = (pane_bottom - list_top).max(0.0);
+        let content = rows as f32 * row_h;
+        let scroll = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.nav.scroll)
+            .unwrap_or(0.0);
+        let x1 = pane_right - 2.0 * self.scale;
+        let x0 = x1 - 6.0 * self.scale;
+        nav_scrollbar_geometry(
+            x0,
+            x1,
+            list_top,
+            pane_bottom - 2.0 * self.scale,
+            content,
+            viewport,
+            scroll,
+            self.scale,
+        )
+    }
+
+    fn nav_scroll_drag_to(&mut self, y: f32) {
+        let Some(sb) = self.nav_scrollbar() else {
+            return;
+        };
+        let usable = (sb.y1 - sb.y0 - sb.thumb_h).max(1.0);
+        let rel = ((y - sb.y0 - sb.thumb_h * 0.5) / usable).clamp(0.0, 1.0);
+        let scroll = rel * sb.max_scroll;
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.nav.scroll = scroll;
+        }
+        self.invalidate();
+    }
+
     /// 目录刷新：根目录与已展开目录的修改时间变化后重新读取。
     /// 由 1 秒共享定时器与窗口焦点事件调用；窗格关闭时不做任何文件系统调用。
     pub fn nav_poll(&mut self) {
@@ -356,6 +527,237 @@ impl App {
         if index == self.active {
             self.nav.last_root = Some(new_dir);
         }
+    }
+
+    /// 选中某行并保证它在视口内。
+    fn nav_select(&mut self, path: &Path) {
+        let rows = self.nav_rows();
+        let Some(index) = rows.iter().position(|(_, e)| e.path == path) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.nav.selected = Some(path.to_path_buf());
+        }
+        let row_h = 22.0 * self.scale;
+        let header = if self
+            .nav_root()
+            .is_some_and(|r| navcore::parent_root(&r).is_some())
+        {
+            2.0
+        } else {
+            1.0
+        };
+        let (_, pane_top, _, pane_bottom) = self.nav_pane_rect();
+        let viewport = (pane_bottom - pane_top - row_h * header).max(0.0);
+        let content = rows.len() as f32 * row_h;
+        let top = index as f32 * row_h;
+        let mut scroll = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.nav.scroll)
+            .unwrap_or(0.0);
+        if top < scroll {
+            scroll = top;
+        } else if top + row_h > scroll + viewport {
+            scroll = top + row_h - viewport;
+        }
+        let scroll = navcore::clamp_scroll(scroll, content, viewport);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.nav.scroll = scroll;
+        }
+        self.invalidate();
+    }
+
+    /// 展开/折叠一个文件夹（鼠标与键盘共用）。
+    fn nav_toggle_dir(&mut self, path: &Path) {
+        let expanded = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.nav.expanded.contains(path))
+            .unwrap_or(false);
+        if expanded {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.nav.expanded.remove(path);
+            }
+        } else {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.nav.expanded.insert(path.to_path_buf());
+            }
+            if !self.nav.listings.contains_key(path) {
+                self.nav_reload_dir(path);
+            }
+        }
+    }
+
+    /// 键盘：移动选中行。
+    fn nav_move_selection(&mut self, delta: isize) {
+        let rows = self.nav_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let selected = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.nav.selected.clone());
+        let index = selected.and_then(|p| rows.iter().position(|(_, e)| e.path == p));
+        let next = match index {
+            Some(i) => (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+            None if delta > 0 => 0,
+            None => rows.len() - 1,
+        };
+        let path = rows[next].1.path.clone();
+        self.nav_select(&path);
+    }
+
+    /// 键盘：回车/空格——文件夹展开或折叠，文件在当前页打开。
+    fn nav_activate_selection(&mut self) {
+        let rows = self.nav_rows();
+        let selected = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.nav.selected.clone());
+        let Some(path) = selected else {
+            if let Some((_, first)) = rows.first() {
+                let path = first.path.clone();
+                self.nav_select(&path);
+            }
+            return;
+        };
+        let Some((_, entry)) = rows.iter().find(|(_, e)| e.path == path) else {
+            return;
+        };
+        if entry.is_dir {
+            if entry.expandable {
+                self.nav_toggle_dir(&path);
+                self.invalidate();
+            }
+        } else {
+            self.open_in_active_tab(path.clone());
+            if let Some(tab) = self.tab_mut() {
+                tab.nav.selected = Some(path);
+            }
+            // 键盘浏览：打开后仍留在窗格，便于继续上下移动。
+            self.focus = Focus::Nav;
+            self.invalidate();
+        }
+    }
+
+    /// 键盘：左方向键——已展开则折叠，否则选到上级行。
+    fn nav_collapse_or_parent(&mut self) {
+        let rows = self.nav_rows();
+        let selected = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.nav.selected.clone());
+        let Some(path) = selected else {
+            return;
+        };
+        let expanded = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.nav.expanded.contains(&path))
+            .unwrap_or(false);
+        if expanded {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.nav.expanded.remove(&path);
+            }
+            self.invalidate();
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            if rows.iter().any(|(_, e)| e.path == parent) {
+                let parent = parent.to_path_buf();
+                self.nav_select(&parent);
+            }
+        }
+    }
+
+    /// 键盘：右方向键——展开选中的文件夹。
+    fn nav_expand_selected(&mut self) {
+        let rows = self.nav_rows();
+        let selected = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.nav.selected.clone());
+        let Some(path) = selected else {
+            return;
+        };
+        let expanded = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.nav.expanded.contains(&path))
+            .unwrap_or(false);
+        if expanded {
+            return;
+        }
+        if let Some((_, entry)) = rows.iter().find(|(_, e)| e.path == path) {
+            if entry.is_dir && entry.expandable {
+                self.nav_toggle_dir(&path);
+                self.invalidate();
+            }
+        }
+    }
+
+    /// 窗格持有键盘焦点时的按键；返回 false 表示交给全局快捷键处理。
+    pub fn on_nav_key(&mut self, vk: u16, shift: bool, ctrl: bool, alt: bool) -> bool {
+        if ctrl || alt {
+            return false;
+        }
+        let _ = shift;
+        match vk {
+            0x1B => {
+                self.focus = Focus::Editor;
+                self.invalidate();
+                true
+            }
+            0x26 => {
+                self.nav_move_selection(-1);
+                true
+            }
+            0x28 => {
+                self.nav_move_selection(1);
+                true
+            }
+            0x25 => {
+                self.nav_collapse_or_parent();
+                true
+            }
+            0x27 => {
+                self.nav_expand_selected();
+                true
+            }
+            0x24 => {
+                let rows = self.nav_rows();
+                if let Some((_, first)) = rows.first() {
+                    let path = first.path.clone();
+                    self.nav_select(&path);
+                }
+                true
+            }
+            0x23 => {
+                let rows = self.nav_rows();
+                if let Some((_, last)) = rows.last() {
+                    let path = last.path.clone();
+                    self.nav_select(&path);
+                }
+                true
+            }
+            0x0D | 0x20 => {
+                self.nav_activate_selection();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 文件在「文件关联」表中对应的图标路径（缺失时返回 None）。
+    fn nav_file_icon(&self, path: &Path) -> Option<PathBuf> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        let format = self
+            .assoc_formats
+            .iter()
+            .find(|f| f.extensions.iter().any(|e| e.to_ascii_lowercase() == ext))?;
+        self.resolve_assoc_icon(&format.icon)
     }
 
     /// 路径行过长时保留结尾，开头用 … 省略。
@@ -508,12 +910,21 @@ impl App {
             .map(|l| l.failed)
             .unwrap_or(true);
         let current_path = self.tabs.get(self.active).and_then(|t| t.doc.path.clone());
+        let selected = tab_nav.selected.clone();
+        let hover = self.nav.hover.clone();
 
         self.renderer.push_clip(rect(x0, list_top, x1, y1));
         let mut y = list_top - scroll;
         for (depth, entry) in &rows {
             if y + row_h >= list_top && y <= y1 {
-                if Some(&entry.path) == current_path.as_ref() {
+                let is_selected = selected.as_ref() == Some(&entry.path);
+                if is_selected {
+                    let _ = self
+                        .renderer
+                        .fill_rect(rect(x0, y, x1, y + row_h), theme.selection);
+                } else if Some(&entry.path) == current_path.as_ref()
+                    || hover.as_ref() == Some(&entry.path)
+                {
                     let _ = self
                         .renderer
                         .fill_rect(rect(x0, y, x1, y + row_h), theme.hover);
@@ -555,6 +966,41 @@ impl App {
                         theme.dim,
                         1.0 * scale,
                     );
+                } else {
+                    // 文件图标：优先用「文件关联」里的格式图标，缺失时画通用文件字形。
+                    let fx = base_x + 11.0 * scale;
+                    let icon_rect = rect(fx, cy - 7.0 * scale, fx + 14.0 * scale, cy + 7.0 * scale);
+                    let shown = self
+                        .nav_file_icon(&entry.path)
+                        .is_some_and(|icon| self.renderer.draw_image(&icon, icon_rect));
+                    if !shown {
+                        let _ = self.renderer.draw_rect(
+                            rect(
+                                fx + 2.0 * scale,
+                                cy - 5.0 * scale,
+                                fx + 12.0 * scale,
+                                cy + 5.0 * scale,
+                            ),
+                            theme.dim,
+                            1.0 * scale,
+                        );
+                        let _ = self.renderer.draw_line_seg(
+                            fx + 5.0 * scale,
+                            cy - 2.0 * scale,
+                            fx + 9.0 * scale,
+                            cy - 2.0 * scale,
+                            theme.dim,
+                            1.0 * scale,
+                        );
+                        let _ = self.renderer.draw_line_seg(
+                            fx + 5.0 * scale,
+                            cy + 1.0 * scale,
+                            fx + 9.0 * scale,
+                            cy + 1.0 * scale,
+                            theme.dim,
+                            1.0 * scale,
+                        );
+                    }
                 }
                 let name_x = base_x + 26.0 * scale;
                 let name_avail = (x1 - name_x - pad).max(10.0);
@@ -581,6 +1027,21 @@ impl App {
         }
         self.renderer.pop_clip();
 
+        // 滚动条：覆盖在行上，宽度与编辑器滚动条一致。
+        if let Some(sb) = self.nav_scrollbar_for_rows(rows.len()) {
+            let radius = (sb.x1 - sb.x0) * 0.5;
+            let track = (theme.border & 0x00FF_FFFF) | 0x4000_0000;
+            let thumb = (theme.accent & 0x00FF_FFFF) | 0x9900_0000;
+            let _ = self
+                .renderer
+                .fill_round_rect(rect(sb.x0, sb.y0, sb.x1, sb.y1), radius, track);
+            let _ = self.renderer.fill_round_rect(
+                rect(sb.x0, sb.thumb_y, sb.x1, sb.thumb_y + sb.thumb_h),
+                radius,
+                thumb,
+            );
+        }
+
         if rows.is_empty() {
             let hint = if root_missing {
                 "无法访问此目录"
@@ -601,9 +1062,26 @@ impl App {
         }
     }
 
-    /// 窗格内点击：上级目录、展开/折叠文件夹、打开文件。
-    pub fn on_nav_mouse_down(&mut self, x: f32, y: f32, clicks: u8) {
-        self.focus = Focus::Editor;
+    /// 窗格内鼠标按下：分隔线拖动、滚动条、行点击。返回 true 表示已处理。
+    pub fn nav_mouse_down(&mut self, x: f32, y: f32, clicks: u8) -> bool {
+        if !self.nav_pane_visible() {
+            return false;
+        }
+        if self.nav_resize_hit(x, y) {
+            self.nav.resize_drag = true;
+            return true;
+        }
+        if !self.nav_pane_hit(x, y) {
+            return false;
+        }
+        self.focus = Focus::Nav;
+        if let Some(sb) = self.nav_scrollbar() {
+            if x >= sb.x0 && x <= sb.x1 && y >= sb.y0 && y <= sb.y1 {
+                self.nav.scroll_drag = true;
+                self.nav_scroll_drag_to(y);
+                return true;
+            }
+        }
         let hit = self
             .nav
             .hits
@@ -611,21 +1089,22 @@ impl App {
             .find(|(r, _)| inside(x, y, *r))
             .map(|(_, h)| h.clone());
         let Some(hit) = hit else {
-            return;
+            return true;
         };
         match hit {
             NavHit::Up(parent) => {
                 // 双击的第二次点击不再上移。
                 if clicks >= 2 {
-                    return;
+                    return true;
                 }
                 let Some(old_root) = self.nav_root() else {
-                    return;
+                    return true;
                 };
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     // 原根目录折叠，其后代的展开标记保留，再次展开时恢复。
                     tab.nav.expanded.remove(&old_root);
                     tab.nav.root = Some(parent.clone());
+                    tab.nav.selected = None;
                 }
                 self.nav.last_root = Some(parent);
                 self.nav.reveal = Some(old_root);
@@ -633,31 +1112,24 @@ impl App {
             NavHit::Dir(path, expandable) => {
                 // 双击的第二次点击不再折叠；不可展开的目录（符号链接）不响应。
                 if !expandable || clicks >= 2 {
-                    return;
+                    return true;
                 }
-                let expanded = self
-                    .tabs
-                    .get(self.active)
-                    .map(|t| t.nav.expanded.contains(&path))
-                    .unwrap_or(false);
-                if expanded {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        tab.nav.expanded.remove(&path);
-                    }
-                } else {
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        tab.nav.expanded.insert(path.clone());
-                    }
-                    if !self.nav.listings.contains_key(&path) {
-                        self.nav_reload_dir(&path);
-                    }
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.nav.selected = Some(path.clone());
                 }
+                self.nav_toggle_dir(&path);
             }
             NavHit::File(path) => {
-                self.open_in_active_tab(path);
+                self.open_in_active_tab(path.clone());
+                if let Some(tab) = self.tab_mut() {
+                    tab.nav.selected = Some(path);
+                }
+                // 鼠标点文件：打开后把焦点交给编辑器，便于直接输入。
+                self.focus = Focus::Editor;
             }
         }
         self.invalidate();
+        true
     }
 
     /// 窗格内右键：文件行弹出「在新标签页打开 / 复制文件路径」。
