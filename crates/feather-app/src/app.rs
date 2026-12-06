@@ -597,6 +597,22 @@ pub enum PendingReply {
     Ui(feather_plugin::Sender<Option<String>>),
 }
 
+/// 打开文件时的装载结果：标签页与调用方需要提示的信息。
+struct LoadedTab {
+    tab: Tab,
+    size: u64,
+    uncertain: bool,
+    mixed_eol: bool,
+}
+
+/// 装载文件失败的原因。
+enum LoadError {
+    /// 超过 200MB 上限。
+    TooLarge,
+    /// 读取失败（不存在、无权限等）。
+    Io(String),
+}
+
 pub struct App {
     pub hwnd: HWND,
     pub renderer: Renderer,
@@ -1282,43 +1298,136 @@ impl App {
             self.activate(i);
             return;
         }
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
+        let loaded = match self.load_tab(&path) {
+            Ok(loaded) => loaded,
+            Err(LoadError::TooLarge) => {
+                self.message(
+                    "无法打开",
+                    "文件超过 200MB。请使用日志查看工具或外部程序。",
+                );
+                return;
+            }
+            Err(LoadError::Io(e)) => {
                 self.toast(format!("打开失败: {e}"));
                 return;
             }
         };
-        if meta.len() > 200 * 1024 * 1024 {
-            self.message(
-                "无法打开",
-                "文件超过 200MB。请使用日志查看工具或外部程序。",
-            );
-            return;
-        }
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.toast(format!("读取失败: {e}"));
-                return;
-            }
-        };
-        let decoded = feather_core::decode(&bytes);
-        let uncertain = decoded.uncertain;
-        let mixed_eol = decoded.mixed_eol;
-        let doc = Document::from_decoded(decoded, Some(path.clone()), self.next_untitled);
-        let spec = self.langs.resolve_path(&path);
-        let mut tab = Tab::new(doc, spec);
-        if meta.len() > 50 * 1024 * 1024 {
-            tab.readonly_reason = Some("大文件只读模式（>50MB）".to_string());
-            tab.doc.readonly = true;
-        }
-        self.tabs.push(tab);
+        self.tabs.push(loaded.tab);
         self.active = self.tabs.len() - 1;
         self.hint = None;
         self.mru.activate(self.active);
         self.focus = Focus::Editor;
         self.sync_preview_target();
+        self.after_open_notice(loaded.size, loaded.uncertain, loaded.mixed_eol);
+        self.remember_recent(&path);
+        self.update_title();
+        self.rebuild_plugin_keys();
+        self.rebuild_menu();
+        self.save_session();
+        self.post_doc_event("open", serde_json::json!({}));
+        self.mark_snapshot_dirty();
+        self.invalidate();
+    }
+
+    /// 单击窗格中的文件：当前页可丢弃时替换当前页，否则新标签页打开（FR-3.1）。
+    pub fn open_in_active_tab(&mut self, path: PathBuf) {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        // 已在某个标签页打开（含当前页）：切换过去，当前页保持不变（FR-3.5、FR-3.6）。
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.doc.path.as_deref() == Some(path.as_path()))
+        {
+            self.activate(i);
+            return;
+        }
+        let discardable = self
+            .tab()
+            .map(crate::nav::tab_discardable_for)
+            .unwrap_or(false);
+        if !discardable {
+            self.open_path(path);
+            return;
+        }
+        let idx = self.active;
+        let loaded = match self.load_tab(&path) {
+            Ok(loaded) => loaded,
+            Err(LoadError::TooLarge) => {
+                self.message(
+                    "无法打开",
+                    "文件超过 200MB。请使用日志查看工具或外部程序。",
+                );
+                return;
+            }
+            Err(LoadError::Io(e)) => {
+                self.toast(format!("打开失败: {e}"));
+                return;
+            }
+        };
+        // 旧文档收尾：插件 close 事件、最近关闭栈；替换整个 Tab（各类缓存随之重置）。
+        if let Some(snapshot) = self.snapshot_of(idx) {
+            if let Some(host) = &self.plugin_host {
+                host.post_event("close", serde_json::json!({}), snapshot);
+            }
+        }
+        let old_path = self.tabs[idx].doc.path.clone();
+        let old_nav = self.tabs[idx].nav.clone();
+        let mut tab = loaded.tab;
+        // 替换时窗格状态保持不变，只有当前文件高亮移动（FR-3.4）。
+        tab.nav = old_nav;
+        self.tabs[idx] = tab;
+        if let Some(old) = old_path {
+            self.closed_tabs
+                .insert(0, old.to_string_lossy().into_owned());
+            self.closed_tabs.truncate(20);
+        }
+        self.snippet_session = None;
+        self.hint = None;
+        self.focus = Focus::Editor;
+        // 预览窗口按标签页下标绑定：同下标替换后必须显式重绑定。
+        self.rebind_preview();
+        if self.find.active && !self.find.query.is_empty() {
+            self.refresh_find_matches();
+        }
+        self.after_open_notice(loaded.size, loaded.uncertain, loaded.mixed_eol);
+        self.remember_recent(&path);
+        self.update_title();
+        self.rebuild_plugin_keys();
+        self.rebuild_menu();
+        self.save_session();
+        self.post_doc_event("open", serde_json::json!({}));
+        self.mark_snapshot_dirty();
+        self.invalidate();
+    }
+
+    /// 读取并解码文件，构造标签页；错误由调用方决定提示方式。
+    fn load_tab(&mut self, path: &Path) -> Result<LoadedTab, LoadError> {
+        let meta = std::fs::metadata(path).map_err(|e| LoadError::Io(e.to_string()))?;
+        let size = meta.len();
+        if size > 200 * 1024 * 1024 {
+            return Err(LoadError::TooLarge);
+        }
+        let bytes = std::fs::read(path).map_err(|e| LoadError::Io(e.to_string()))?;
+        let decoded = feather_core::decode(&bytes);
+        let uncertain = decoded.uncertain;
+        let mixed_eol = decoded.mixed_eol;
+        let doc = Document::from_decoded(decoded, Some(path.to_path_buf()), self.next_untitled);
+        let spec = self.langs.resolve_path(path);
+        let mut tab = Tab::new(doc, spec);
+        if size > 50 * 1024 * 1024 {
+            tab.readonly_reason = Some("大文件只读模式（>50MB）".to_string());
+            tab.doc.readonly = true;
+        }
+        Ok(LoadedTab {
+            tab,
+            size,
+            uncertain,
+            mixed_eol,
+        })
+    }
+
+    /// 打开文件后的提示：编码不确定、混合换行、大文件关闭高亮。
+    fn after_open_notice(&mut self, size: u64, uncertain: bool, mixed_eol: bool) {
         if uncertain {
             self.toast("编码不确定，请确认文件编码（状态栏）");
         }
@@ -1328,20 +1437,12 @@ impl App {
         }
         // 大文件降级明确提示：语法高亮已按阈值关闭，不让用户猜「为什么没颜色」。
         let highlight_limit = self.settings.files.large_file_highlight_limit_mb.max(1);
-        if meta.len() > highlight_limit as u64 * 1024 * 1024 {
+        if size > highlight_limit as u64 * 1024 * 1024 {
             self.toast(format!(
                 "文件较大（{:.0} MB），已关闭语法高亮以保证流畅",
-                meta.len() as f64 / (1024.0 * 1024.0)
+                size as f64 / (1024.0 * 1024.0)
             ));
         }
-        self.remember_recent(&path);
-        self.update_title();
-        self.rebuild_plugin_keys();
-        self.rebuild_menu();
-        self.save_session();
-        self.post_doc_event("open", serde_json::json!({}));
-        self.mark_snapshot_dirty();
-        self.invalidate();
     }
 
     /// 接收第二个实例通过 WM_COPYDATA 转发的打开请求。
@@ -8950,7 +9051,7 @@ impl App {
             return;
         }
         if self.nav_pane_visible() && self.nav_pane_hit(x, y) {
-            // 窗格内的右键菜单见 M3；此阶段不弹菜单，也不落到编辑器菜单。
+            self.on_nav_rbutton(x, y);
             return;
         }
         let layout = self.editor_layout();

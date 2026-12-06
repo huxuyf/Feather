@@ -14,9 +14,28 @@ use feather_core::nav as navcore;
 use feather_core::nav::NavEntry;
 use feather_render::renderer::rect;
 use feather_render::Theme;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenu, MF_STRING,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON,
+};
 
-use crate::app::{clean_path, inside, App};
-use crate::types::{Focus, TabNavState};
+use crate::app::{clean_path, inside, wide, App};
+use crate::types::{Focus, Tab, TabNavState};
+
+/// 标签页是否可丢弃（供「在当前页打开」判断）：空的未命名文档，或没有未保存修改
+/// 且从未编辑过（撤销栈与重做栈都为空）。
+pub(crate) fn tab_discardable_for(tab: &Tab) -> bool {
+    navcore::tab_discardable(
+        tab.doc.is_dirty(),
+        tab.doc.path.is_none(),
+        tab.doc.buffer.len(),
+        tab.doc.undo.can_undo(),
+        tab.doc.undo.can_redo(),
+    )
+}
 
 /// 窗格顶部固定两行：当前根目录路径、上级目录入口。
 const HEADER_ROWS: f32 = 2.0;
@@ -635,11 +654,65 @@ impl App {
                 }
             }
             NavHit::File(path) => {
-                // M3 改为「可丢弃时在当前页打开」；此阶段先按新标签页打开。
-                self.open_path(path);
+                self.open_in_active_tab(path);
             }
         }
         self.invalidate();
+    }
+
+    /// 窗格内右键：文件行弹出「在新标签页打开 / 复制文件路径」。
+    pub fn on_nav_rbutton(&mut self, x: f32, y: f32) {
+        let hit = self
+            .nav
+            .hits
+            .iter()
+            .find(|(r, _)| inside(x, y, *r))
+            .map(|(_, h)| h.clone());
+        let Some(NavHit::File(path)) = hit else {
+            return;
+        };
+        const CMD_NAV_OPEN_NEW: u16 = 0xE400;
+        const CMD_NAV_COPY_PATH: u16 = 0xE401;
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let open_label = wide("在新标签页打开(&O)");
+            let copy_label = wide("复制文件路径(&P)");
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_NAV_OPEN_NEW as usize,
+                PCWSTR(open_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_NAV_COPY_PATH as usize,
+                PCWSTR(copy_label.as_ptr()),
+            );
+            let mut pt = POINT {
+                x: x as i32,
+                y: y as i32,
+            };
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            match cmd.0 as u16 {
+                CMD_NAV_OPEN_NEW => self.open_path(path),
+                CMD_NAV_COPY_PATH => feather_win::clipboard_set_text(&clean_path(&path)),
+                _ => {}
+            }
+        }
     }
 
     /// 窗格内滚轮：滚动目录树（每格 3 行）。
