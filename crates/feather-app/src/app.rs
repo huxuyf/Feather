@@ -3387,6 +3387,9 @@ impl App {
                 };
                 self.next_untitled = self.next_untitled.max(doc.untitled_index + 1);
                 let sel_pos = cursor.min(doc.buffer.len());
+                // 会话里存下的光标可能落在 CRLF 缝隙（旧版本或异常中断留下的状态）：
+                // 恢复时吸附到 `\r` 之前，避免光标显示在行尾却插进换行符内部。
+                let sel_pos = doc.buffer.snap_out_of_crlf(sel_pos, false);
                 let spec = match &path {
                     Some(p) => self.langs.resolve_path(p),
                     None => self.langs.plain(),
@@ -3472,6 +3475,14 @@ impl App {
         }
         let start = tab.doc.buffer.floor_char_boundary(range.0);
         let old_end = tab.doc.buffer.ceil_char_boundary(range.1).max(start);
+        // 插入点落在 CRLF 缝隙（`\r` 与 `\n` 之间）时吸附到 `\r` 之前，与光标
+        // 绘制位置（钳在行内容末尾）一致；否则字符会插进换行符里把一行拆成两行。
+        let (start, old_end) = if start == old_end {
+            let at = tab.doc.buffer.snap_out_of_crlf(start, false);
+            (at, at)
+        } else {
+            (start, old_end)
+        };
         let start_pos = tab.doc.buffer.line_col(start);
         let old_end_pos = tab.doc.buffer.line_col(old_end);
         let fold_edit = FoldEdit::between(&tab.doc.buffer, (start, old_end), text);
@@ -4138,6 +4149,10 @@ impl App {
         } else {
             next_char_boundary(&tab.doc.buffer, head)
         };
+        // CRLF 是不可拆分的换行单位：落点若掉进 `\r` 与 `\n` 之间就按方向越过
+        // 换行符，否则光标会停在缝隙里——画在上一行行尾（列被钳到行内容末尾），
+        // 之后的输入却插进换行符内部，把一行拆成两行（单独 CR 也是换行）。
+        let target = tab.doc.buffer.snap_out_of_crlf(target, dir > 0);
         self.move_caret(target, extend);
     }
 
@@ -11616,6 +11631,21 @@ mod tests {
         assert_eq!(smart_home_target(0, "", 0), 0);
         // 制表符缩进：首个非空白跳过 Tab（按字节，中文行安全）。
         assert_eq!(smart_home_target(7, "\t中文", 9), 8);
+    }
+
+    #[test]
+    fn horizontal_move_skips_crlf_gap() {
+        // CRLF 行末尾向右一步、下一行行首向左一步都不能停在 `\r` 与 `\n` 之间：
+        // 停在那里时字符会插进换行符内部，行尾输入看起来“跑到了下一行”。
+        let buf = Buffer::new("ab\r\ncd");
+        let content_end = buf.line_content_end(0);
+        let next_start = buf.line_start(1);
+        let right = buf.snap_out_of_crlf(next_char_boundary(&buf, content_end), true);
+        assert_eq!(right, next_start, "行尾右移应落到下一行行首");
+        let left = buf.snap_out_of_crlf(prev_char_boundary(&buf, next_start), false);
+        assert_eq!(left, content_end, "下一行行首左移应回到上一行行末");
+        // 行内正常步进不受影响。
+        assert_eq!(buf.snap_out_of_crlf(next_char_boundary(&buf, 1), true), 2);
     }
 
     #[test]

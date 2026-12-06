@@ -241,6 +241,26 @@ impl Buffer {
         self.line_start(line) + bc
     }
 
+    /// 偏移是否落在 CRLF 的 `\r` 与 `\n` 之间——换行符内部的“缝隙”，既不是
+    /// 上一行行尾也不是下一行行首，不能作为光标位置或插入点。
+    pub fn inside_crlf(&self, offset: usize) -> bool {
+        offset > 0 && offset < self.len() && self.byte_slice(offset - 1, offset + 1) == "\r\n"
+    }
+
+    /// 把换行符缝隙里的偏移吸附到换行符两侧：`forward` 取 `\n` 之后（下一行
+    /// 行首），否则取 `\r` 之前（上一行行内容末尾）。其余偏移原样返回。
+    pub fn snap_out_of_crlf(&self, offset: usize, forward: bool) -> usize {
+        if self.inside_crlf(offset) {
+            if forward {
+                offset + 1
+            } else {
+                offset - 1
+            }
+        } else {
+            offset
+        }
+    }
+
     pub fn insert(&mut self, at: usize, text: &str) {
         if text.is_empty() {
             return;
@@ -365,6 +385,31 @@ mod tests {
         let buf = Buffer::new("a\n");
         assert_eq!(buf.line_count(), 2);
         assert_eq!(buf.line_string(1), "");
+    }
+
+    #[test]
+    fn crlf_gap_is_not_a_caret_position() {
+        // "ab\r\ncd"：偏移 3 落在 \r 与 \n 之间，按方向吸附到两侧。
+        let buf = Buffer::new("ab\r\ncd");
+        assert!(buf.inside_crlf(3));
+        assert!(!buf.inside_crlf(2), "\\r 之前是行内容末尾");
+        assert!(!buf.inside_crlf(4), "\\n 之后是下一行行首");
+        assert_eq!(buf.snap_out_of_crlf(3, false), 2, "向前吸附到 \\r 之前");
+        assert_eq!(buf.snap_out_of_crlf(3, true), 4, "向后吸附到 \\n 之后");
+        assert_eq!(buf.snap_out_of_crlf(2, true), 2, "其余偏移原样返回");
+        // LF / 单独 CR 换行没有缝隙位置。
+        for text in ["ab\ncd", "ab\rcd"] {
+            let buf = Buffer::new(text);
+            for offset in 0..=buf.len() {
+                assert!(!buf.inside_crlf(offset), "{text:?} @{offset}");
+                assert_eq!(buf.snap_out_of_crlf(offset, true), offset);
+            }
+        }
+        // 缓冲区首尾不会越界读取。
+        let buf = Buffer::new("\r\n");
+        assert!(!buf.inside_crlf(0));
+        assert!(!buf.inside_crlf(buf.len()));
+        assert!(buf.inside_crlf(1));
     }
 
     #[test]

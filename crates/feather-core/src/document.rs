@@ -131,6 +131,14 @@ impl Document {
         let (start, end) = range;
         let start = self.buffer.floor_char_boundary(start);
         let end = self.buffer.ceil_char_boundary(end).max(start);
+        // 插入点落在 CRLF 缝隙（`\r` 与 `\n` 之间）时吸附到 `\r` 之前：光标显示
+        // 在上一行行尾，直接插进换行符内部会把一行拆成两行（单独 CR 也算换行）。
+        let (start, end) = if start == end {
+            let at = self.buffer.snap_out_of_crlf(start, false);
+            (at, at)
+        } else {
+            (start, end)
+        };
         let removed = self.buffer.byte_slice(start, end);
         if removed == new_text {
             return selection_before;
@@ -227,6 +235,22 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_inside_crlf_keeps_line_count() {
+        // 光标若停在 CRLF 缝隙（偏移 3），输入应落到 `\r` 之前——即回车键之前的
+        // 行尾，而不是插进换行符里把一行拆成两行（单独 CR 会被当作换行）。
+        let mut doc = Document::from_text("ab\r\ncd".to_string(), None, 1);
+        assert!(doc.buffer.inside_crlf(3));
+        let sel = doc.edit(Selection::new(3), (3, 3), "。");
+        assert_eq!(doc.text(), "ab。\r\ncd");
+        assert_eq!(doc.buffer.line_count(), 2);
+        assert_eq!(doc.buffer.line_string(0), "ab。");
+        assert_eq!(sel.head, 5, "光标落在插入文本之后");
+        // 撤销后回到原文本与插入前光标。
+        assert_eq!(doc.undo(), Some(Selection::with_anchor(3, 3)));
+        assert_eq!(doc.text(), "ab\r\ncd");
+    }
 
     #[test]
     fn edit_many_merges_into_one_undo_step() {
