@@ -39,6 +39,9 @@ pub fn preview_format(language: &str, path: Option<&Path>) -> Option<PreviewForm
     match language.to_ascii_lowercase().as_str() {
         "markdown" => Some(PreviewFormat::Markdown),
         "json" => Some(PreviewFormat::Json),
+        // 纯文本（.txt、无扩展名文件、未保存的新文档等）复用 Markdown 解析：
+        // 没有标记时按普通段落显示，有标记时按标题/列表/表格等块渲染。
+        "plain" => Some(PreviewFormat::Markdown),
         _ => None,
     }
 }
@@ -388,7 +391,34 @@ mod tests {
             "SVG 不能按 XML 语言回退到内置预览"
         );
         assert!(preview_format("html", Some(&path("a.html"))).is_none());
-        assert!(preview_format("plain", None).is_none());
+        // 纯文本统一按 Markdown 预览：.txt、无扩展名、未保存的新文档。
+        assert_eq!(
+            preview_format("plain", Some(&path("a.txt"))),
+            Some(PreviewFormat::Markdown)
+        );
+        assert_eq!(
+            preview_format("plain", Some(&path("README"))),
+            Some(PreviewFormat::Markdown)
+        );
+        assert_eq!(preview_format("plain", None), Some(PreviewFormat::Markdown));
+    }
+
+    #[test]
+    fn plain_text_uses_markdown_blocks() {
+        // 无标记的纯文本按段落显示（Markdown 语义：单个换行折叠为空格）。
+        let blocks = build_preview_blocks("第一行\n第二行", "plain", None);
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(blocks[0].kind, BlockKind::Paragraph));
+        assert_eq!(blocks[0].text, "第一行 第二行");
+
+        // 带 Markdown 标记的 .txt 同样按块渲染。
+        let blocks = build_preview_blocks("# 标题\n- 项目", "plain", Some(&path("a.txt")));
+        assert!(blocks
+            .iter()
+            .any(|block| matches!(block.kind, BlockKind::Heading(1))));
+        assert!(blocks
+            .iter()
+            .any(|block| matches!(block.kind, BlockKind::ListItem { .. })));
     }
 
     #[test]
