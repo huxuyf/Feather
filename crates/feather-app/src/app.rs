@@ -10165,7 +10165,7 @@ impl App {
             return visible_count(&folds, line_count) as f32 * line_h;
         }
         // 超大文档软换行时用行数近似，避免每帧扫描全文计算滚动条。
-        if line_count > 50_000 {
+        if line_count > WRAP_APPROX_LINES {
             return line_count as f32 * line_h;
         }
         let width = self.wrap_text_width();
@@ -10220,7 +10220,7 @@ impl App {
                     tab.wrap_off,
                 )
             };
-            if line_count > 50_000 {
+            if line_count > WRAP_APPROX_LINES {
                 ((wrap_top as f32 * line_h + wrap_off) / max_scroll).clamp(0.0, 1.0)
             } else {
                 let width = self.wrap_text_width();
@@ -10273,50 +10273,10 @@ impl App {
         let usable = (track_h - sb.thumb_h).max(1.0);
         let rel = ((y - sb.y0 - sb.thumb_h * 0.5) / usable).clamp(0.0, 1.0);
         if sb.wrap {
-            let idx = self.active;
-            if idx >= self.tabs.len() {
-                return;
-            }
-            let (line_count, folds) = {
-                let tab = &self.tabs[idx];
-                (tab.doc.buffer.line_count(), tab.folds.clone())
-            };
-            if line_count > 50_000 {
-                let target = (rel * line_count as f32).round() as usize;
-                if let Some(tab) = self.tabs.get_mut(idx) {
-                    tab.wrap_top = target.min(line_count.saturating_sub(1));
-                    tab.wrap_off = 0.0;
-                }
-                self.invalidate();
-                return;
-            }
+            // `max_scroll` 即「内容底端对齐视口底端」的上限，换算交给统一的
+            // set_wrap_scroll（超大文档的近似也在那里处理）。
             let width = self.wrap_text_width();
-            let viewport = self.editor_height(self.window_h);
-            let target = rel * sb.max_scroll;
-            let mut acc = 0.0f32;
-            let mut line = 0usize;
-            let mut guard = 0usize;
-            while line < line_count && guard < 200_000 {
-                if let Some((_, end)) = fold_containing(&folds, line) {
-                    line = end;
-                    guard += 1;
-                    continue;
-                }
-                let block = self.line_block_height(idx, line, width);
-                if acc + block > target || line + 1 >= line_count {
-                    break;
-                }
-                acc += block;
-                line += 1;
-                guard += 1;
-            }
-            let block = self.line_block_height(idx, line.min(line_count.saturating_sub(1)), width);
-            let max_off = max_scroll_offset(self.edge_padding(), block, viewport);
-            let off = (target - acc).clamp(0.0, max_off);
-            if let Some(tab) = self.tabs.get_mut(idx) {
-                tab.wrap_top = line.min(line_count.saturating_sub(1));
-                tab.wrap_off = off;
-            }
+            self.set_wrap_scroll(self.active, rel * sb.max_scroll, width);
         } else if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.scroll_y = rel * sb.max_scroll;
         }
@@ -10330,6 +10290,75 @@ impl App {
     pub fn wrap_text_width(&mut self) -> f32 {
         let layout = self.editor_layout();
         (layout.editor_right - layout.text_left - self.edge_padding()).max(40.0)
+    }
+
+    /// 软换行时行 `line` 顶端在内容坐标系中的像素偏移（首行上方为 0）。
+    /// 与 `scroll_content_height` 同口径：折叠隐藏的行不计入，超大文档按行高近似。
+    fn wrap_line_offset(&mut self, idx: usize, line: usize, width: f32) -> f32 {
+        if idx >= self.tabs.len() {
+            return 0.0;
+        }
+        let line_count = self.tabs[idx].doc.buffer.line_count();
+        if line_count > WRAP_APPROX_LINES {
+            return line as f32 * self.line_height();
+        }
+        let folds = self.tabs[idx].folds.clone();
+        feather_core::wrap::offset_of_line(line_count, &folds, line, |l| {
+            self.line_block_height(idx, l, width)
+        })
+    }
+
+    /// 软换行时视口顶端在内容坐标系中的像素偏移（起始行之前各行高度 + 行内偏移）。
+    fn wrap_view_offset(&mut self, idx: usize, width: f32) -> f32 {
+        if idx >= self.tabs.len() {
+            return 0.0;
+        }
+        let (top, off) = (self.tabs[idx].wrap_top, self.tabs[idx].wrap_off);
+        self.wrap_line_offset(idx, top, width) + off.max(0.0)
+    }
+
+    /// 软换行滚动上限：内容底端对齐视口底端（绘制原点的顶部留白计入）。
+    fn wrap_max_offset(&mut self, editor_h: f32) -> f32 {
+        max_scroll_offset(self.edge_padding(), self.scroll_content_height(), editor_h)
+    }
+
+    /// 按内容像素偏移设置软换行的视口：先钳到 `[0, 上限]`，再换算成
+    /// 「起始行 + 行内偏移」。上限保证内容底端最多对齐视口底端，因此内容比视口
+    /// 矮时完全滚不动，滚到底时最后一行正好落在视口最后一行上。
+    fn set_wrap_scroll(&mut self, idx: usize, target: f32, width: f32) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let editor_h = self.editor_height(self.window_h);
+        let target = target.clamp(0.0, self.wrap_max_offset(editor_h));
+        let line_count = self.tabs[idx].doc.buffer.line_count();
+        let line_h = self.line_height();
+        let (top, off) = if line_count > WRAP_APPROX_LINES {
+            // 与 scroll_content_height 同口径的近似：内容按固定行高计。
+            let top = ((target / line_h).floor() as usize).min(line_count.saturating_sub(1));
+            (top, (target - top as f32 * line_h).max(0.0))
+        } else {
+            let folds = self.tabs[idx].folds.clone();
+            feather_core::wrap::line_at_offset(line_count, &folds, target, |l| {
+                self.line_block_height(idx, l, width)
+            })
+        };
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.wrap_top = top;
+            tab.wrap_off = off;
+        }
+    }
+
+    /// 把软换行滚动位置钳回内容范围。编辑让内容变短、或恢复的会话状态过期时，
+    /// 残留的偏移会把最后一行顶到视口顶端（下方一片空白），这里统一拉回来。
+    pub(crate) fn clamp_wrap_scroll(&mut self) {
+        if !self.settings.editor.word_wrap || self.tabs.is_empty() {
+            return;
+        }
+        let idx = self.active;
+        let width = self.wrap_text_width();
+        let target = self.wrap_view_offset(idx, width);
+        self.set_wrap_scroll(idx, target, width);
     }
 
     fn compute_wrap_segments(&mut self, text: &str, line_start: usize, width: f32) -> Vec<(usize, usize)> {
@@ -10517,44 +10546,8 @@ impl App {
     /// 软换行下的滚动（amount > 0 表示向下滚动）。
     fn scroll_wrap(&mut self, amount: f32, width: f32) {
         let idx = self.active;
-        if idx >= self.tabs.len() {
-            return;
-        }
-        let line_count = self.tabs[idx].doc.buffer.line_count();
-        let editor_h = self.editor_height(self.window_h);
-        let pad = self.edge_padding();
-        let top_limit = line_count.saturating_sub(1);
-        let folds = self.tabs[idx].folds.clone();
-        let mut top = self.tabs[idx].wrap_top.min(top_limit);
-        let mut off = self.tabs[idx].wrap_off + amount;
-        let mut guard = 0;
-        while off < 0.0 && top > 0 && guard < 10000 {
-            top -= 1;
-            if let Some((start, _)) = fold_containing(&folds, top) {
-                top = start;
-            }
-            off += self.line_block_height(idx, top, width);
-            guard += 1;
-        }
-        while top < top_limit && off >= self.line_block_height(idx, top, width) && guard < 20000 {
-            off -= self.line_block_height(idx, top, width);
-            top += 1;
-            if let Some((_, end)) = fold_containing(&folds, top) {
-                top = end;
-            }
-            guard += 1;
-        }
-        if off < 0.0 {
-            off = 0.0;
-        }
-        if top == top_limit {
-            let block = self.line_block_height(idx, top, width);
-            off = off.min(max_scroll_offset(pad, block, editor_h));
-        }
-        if let Some(tab) = self.tabs.get_mut(idx) {
-            tab.wrap_top = top;
-            tab.wrap_off = off.max(0.0);
-        }
+        let target = self.wrap_view_offset(idx, width) + amount;
+        self.set_wrap_scroll(idx, target, width);
         self.invalidate();
     }
 
@@ -10565,66 +10558,25 @@ impl App {
         let width = self.wrap_text_width();
         let line_h = self.line_height();
         let editor_h = self.editor_height(self.window_h);
-        // 绘制原点含顶部留白 pad（见 build_paint_rows），可见性判断与上限同样计入。
+        // 绘制原点含顶部留白 pad（见 build_paint_rows），可见性判断同样计入。
         let pad = self.edge_padding();
-        let line_count = self.tabs[idx].doc.buffer.line_count();
-        let folds = self.tabs[idx].folds.clone();
         let (line, row, _x) = self.caret_visual(idx, width);
-        let mut top = self.tabs[idx].wrap_top.min(line_count.saturating_sub(1));
-        let mut off = self.tabs[idx].wrap_off;
-        let mut y = -off;
-        let mut l = top;
-        let mut guard = 0;
-        while l < line && guard < 20000 {
-            if let Some((_, end)) = fold_containing(&folds, l) {
-                l = end;
-                guard += 1;
-                continue;
-            }
-            y += self.line_block_height(idx, l, width);
-            if y > editor_h {
-                break;
-            }
-            l += 1;
-            guard += 1;
-        }
-        let row_y = row as f32 * line_h;
-        if line < top {
-            // 光标位于当前视口上方（例如 Ctrl+Home）：必须同时重置起始行，
-            // 只把偏移归零会让视口停在此前的行上，看不到第一行。
-            top = line;
-            off = 0.0;
-        } else if l < line {
-            top = line;
-            off = if self.settings.editor.typewriter_mode {
-                (pad + row_y - (editor_h * 0.5 - line_h * 0.5)).max(0.0)
-            } else {
-                row_y
-            };
+        let caret_y = self.wrap_line_offset(idx, line, width) + row as f32 * line_h;
+        let current = self.wrap_view_offset(idx, width);
+        let target = if self.settings.editor.typewriter_mode {
+            // 打字机模式：光标行居中。
+            caret_y + pad + line_h * 0.5 - editor_h * 0.5
+        } else if caret_y < current {
+            // 光标在视口上方（例如 Ctrl+Home）：上移到行顶端，与不换行模式一致。
+            caret_y
+        } else if pad + caret_y + line_h > current + editor_h {
+            // 光标在视口下方：下移到行底端。只露出一行的高度差即可，
+            // 不把光标行顶到视口顶端（末行会因此下方留一大片空白）。
+            caret_y + line_h + pad - editor_h
         } else {
-            let caret_top = y + row_y;
-            if self.settings.editor.typewriter_mode {
-                off += pad + caret_top + line_h * 0.5 - editor_h * 0.5;
-                if off < 0.0 {
-                    off = 0.0;
-                }
-            } else if pad + caret_top < 0.0 {
-                off += caret_top;
-            } else if pad + caret_top + line_h > editor_h {
-                off += pad + caret_top + line_h - editor_h;
-            }
-            if off < 0.0 {
-                top = line;
-                off = row_y;
-            }
-            let block = self.line_block_height(idx, top, width);
-            let max_off = max_scroll_offset(pad, block, editor_h);
-            off = off.min(max_off).max(0.0);
-        }
-        if let Some(tab) = self.tabs.get_mut(idx) {
-            tab.wrap_top = top;
-            tab.wrap_off = off.max(0.0);
-        }
+            current
+        };
+        self.set_wrap_scroll(idx, target, width);
     }
 
     /// 生成当前可见的绘制行（软换行时一行可能对应多行）。
@@ -11144,6 +11096,9 @@ fn normalize_eol(text: &str, eol: &str) -> String {
 pub(crate) fn max_scroll_offset(pad: f32, content: f32, viewport: f32) -> f32 {
     (pad + content - viewport).max(0.0)
 }
+
+/// 软换行时不再逐行扫描全文（内容高度与滚动位置都按固定行高近似）的行数阈值。
+const WRAP_APPROX_LINES: usize = 50_000;
 
 pub fn prev_char_boundary(buf: &feather_core::Buffer, offset: usize) -> usize {
     if offset == 0 {

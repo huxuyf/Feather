@@ -1,8 +1,14 @@
-//! 软换行的断点选择：CJK 字间断行机会与避头尾（纯函数，便于单测）。
+//! 软换行的断点选择与滚动位置换算（纯函数，便于单测）。
 //!
 //! 编辑器里的折行分两步：先按宽度贪心求出本段最多能容纳多少字符（`fit`），
 //! 再由本模块在这段可容纳区间里挑一个更合适的断点——有空白优先断在空白处，
 //! 没有空白时中文允许逐字断行，但行首/行尾不能是句读等标点。
+//!
+//! 折行后一行可能占多个绘制行，视口位置因此不能只按行号计：`line_at_offset`
+//! 与 `offset_of_line` 在「内容像素偏移」与「起始行 + 行内偏移」之间换算，
+//! 折叠隐藏的行按绘制口径跳过。
+
+use crate::fold::fold_containing;
 
 /// 是否 CJK/东亚宽字符（含假名、全角形式）：这些字符之间允许断行。
 pub fn is_cjk(c: char) -> bool {
@@ -63,6 +69,61 @@ pub fn choose_break(chars: &[char], start: usize, fit: usize) -> usize {
         }
     }
     fit
+}
+
+// ---------------------------------------------------------------------------
+// 滚动位置换算（内容像素偏移 ⇄ 起始行 + 行内偏移）
+// ---------------------------------------------------------------------------
+
+/// 起始行与其顶端在内容坐标系中的像素偏移 `(line, off)`，使视口顶端落在
+/// `target` 像素处。`height_of(line)` 给出该行折行后的块高（多行高度）；折叠
+/// 隐藏的行与绘制、内容高度同口径地跳过。
+///
+/// `target` 必须已钳制到 `[0, 内容总高 + 顶部留白 - 视口高]`：越界时退回最后
+/// 一个可见行（调用方钳制后只可能出现在空文档上）。
+pub fn line_at_offset(
+    line_count: usize,
+    folds: &[(usize, usize)],
+    target: f32,
+    mut height_of: impl FnMut(usize) -> f32,
+) -> (usize, f32) {
+    let mut acc = 0.0f32;
+    let mut last_visible = 0usize;
+    let mut line = 0usize;
+    while line < line_count {
+        if let Some((_, end)) = fold_containing(folds, line) {
+            line = end;
+            continue;
+        }
+        last_visible = line;
+        let block = height_of(line);
+        if acc + block > target {
+            return (line, (target - acc).max(0.0));
+        }
+        acc += block;
+        line += 1;
+    }
+    (last_visible, 0.0)
+}
+
+/// 第 `line` 行顶端在内容坐标系中的像素偏移（其之前所有可见行的块高之和）。
+pub fn offset_of_line(
+    line_count: usize,
+    folds: &[(usize, usize)],
+    line: usize,
+    mut height_of: impl FnMut(usize) -> f32,
+) -> f32 {
+    let mut acc = 0.0f32;
+    let mut cursor = 0usize;
+    while cursor < line && cursor < line_count {
+        if let Some((_, end)) = fold_containing(folds, cursor) {
+            cursor = end;
+            continue;
+        }
+        acc += height_of(cursor);
+        cursor += 1;
+    }
+    acc
 }
 
 #[cfg(test)]
@@ -129,5 +190,50 @@ mod tests {
         let c = chars("中文");
         assert_eq!(choose_break(&c, 0, 2), 2);
         assert_eq!(choose_break(&c, 1, 1), 1);
+    }
+
+    #[test]
+    fn scroll_offset_roundtrips_with_uniform_blocks() {
+        // 12 行、每行块高 20px → 内容高 240px。
+        let h = |_line: usize| 20.0;
+        // 内容比视口矮：上限为 0，起始行必须是首行（末行不能被顶到视口顶端）。
+        assert_eq!(line_at_offset(12, &[], 0.0, h), (0, 0.0));
+        assert_eq!(offset_of_line(12, &[], 0, h), 0.0);
+        // 视口顶端落在第 6 行块中部（内容偏移 110 = 5 × 20 + 10）。
+        assert_eq!(line_at_offset(12, &[], 110.0, h), (5, 10.0));
+        assert_eq!(offset_of_line(12, &[], 5, h), 100.0);
+        // 滚到底：上限 = 8 + 240 - 200 = 48，内容底端正好对齐视口底端。
+        assert_eq!(line_at_offset(12, &[], 48.0, h), (2, 8.0));
+        // 起点落在行首时行内偏移为 0。
+        assert_eq!(line_at_offset(12, &[], 40.0, h), (2, 0.0));
+    }
+
+    #[test]
+    fn scroll_offset_skips_folded_hidden_lines() {
+        // 折叠 (2, 6) 隐藏 3、4、5 行；可见行为 0,1,2,6,7,...，每行 20px。
+        let folds = vec![(2, 6)];
+        let h = |_line: usize| 20.0;
+        // 偏移 60 正好是第 2 行块末尾：落到下一个可见行（折叠区之后的第 6 行）行首。
+        assert_eq!(line_at_offset(10, &folds, 60.0, h), (6, 0.0));
+        assert_eq!(offset_of_line(10, &folds, 6, h), 60.0);
+        // 折叠区内的偏移同样按可见行累加，不会把隐藏行算进高度。
+        assert_eq!(line_at_offset(10, &folds, 45.0, h), (2, 5.0));
+        assert_eq!(line_at_offset(10, &folds, 0.0, h), (0, 0.0));
+        // 隐藏行作为起始行没有意义：换算结果永远是可见行。
+        let top = line_at_offset(10, &folds, 80.0, h).0;
+        assert_eq!(fold_containing(&folds, top), None);
+    }
+
+    #[test]
+    fn scroll_offset_handles_empty_and_short_documents() {
+        // 空文档：块高为 0，只有首行。
+        let h = |_line: usize| 0.0;
+        assert_eq!(line_at_offset(1, &[], 0.0, h), (0, 0.0));
+        assert_eq!(offset_of_line(1, &[], 0, h), 0.0);
+        // 单行折成 3 个绘制行：行内偏移可以落在中间那个绘制行上。
+        let h = |_line: usize| 60.0;
+        let (line, off) = line_at_offset(1, &[], 40.0, h);
+        assert_eq!(line, 0);
+        assert_eq!(off, 40.0);
     }
 }

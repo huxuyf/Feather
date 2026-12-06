@@ -440,6 +440,12 @@ impl App {
         let folds = self.tabs[active].folds.clone();
         self.fold_hits.clear();
 
+        // 软换行：先把滚动位置钳回内容范围再取绘制行，这一帧就直接画对。
+        // （编辑让内容变短、或会话恢复的状态过期时，残留偏移会把末行顶到视口顶端。）
+        if word_wrap {
+            self.clamp_wrap_scroll();
+        }
+
         let rows: Vec<PaintRow> = self.build_paint_rows(width);
         let caret_info = if word_wrap && focus_editor {
             Some(self.caret_visual(active, width))
@@ -1079,14 +1085,8 @@ impl App {
 
         self.renderer.pop_clip();
 
-        // 视图位置回写与钳制
-        if word_wrap {
-            let line_count = self.tabs[active].doc.buffer.line_count();
-            let max_line = line_count.saturating_sub(1);
-            let tab = &mut self.tabs[active];
-            tab.wrap_top = tab.wrap_top.min(max_line);
-            tab.wrap_off = tab.wrap_off.max(0.0);
-        } else {
+        // 视图位置回写与钳制（软换行已在取绘制行之前钳制过）
+        if !word_wrap {
             let line_count = self.tabs[active].doc.buffer.line_count();
             let visible =
                 feather_core::fold::visible_count(&self.tabs[active].folds, line_count);
