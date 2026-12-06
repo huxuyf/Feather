@@ -83,6 +83,7 @@ impl App {
         self.renderer.begin(theme.bg);
         self.paint_tabs(&theme, w as f32);
         self.paint_menu_bar(&theme, w as f32);
+        self.paint_nav_pane(&theme);
         self.paint_editor(&theme, w as f32, h as f32);
         self.paint_find_bar(&theme);
         self.paint_status(&theme, w as f32, h as f32);
@@ -521,7 +522,7 @@ impl App {
         );
         // 背景与行号槽；折叠列常驻（隐藏行号时仍单独占一列）
         let gutter_right = if show_ln {
-            layout.gutter_w
+            layout.gutter_left + layout.gutter_w
         } else if layout.fold_w > 0.0 {
             layout.gutter_left + layout.fold_w
         } else {
@@ -771,7 +772,7 @@ impl App {
                 };
                 let _ = self.renderer.draw_text(
                     &num,
-                    layout.gutter_w - nw - pad * 0.8,
+                    layout.gutter_left + layout.gutter_w - nw - pad * 0.8,
                     y + line_h * 0.08,
                     font * 0.85,
                     Some(&family),

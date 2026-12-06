@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod nav;
 mod paint;
 mod preview;
 mod preview_formats;
@@ -501,6 +502,9 @@ unsafe fn handle(
                     .is_some_and(|(x, y)| !matches!(app.chrome_hit(x, y), ChromeHit::None))
                 {
                     // 标签栏 / 自绘菜单条是控件区：用箭头，不用窗口类的 I 形光标。
+                    IDC_ARROW
+                } else if cursor_client_pos(hwnd).is_some_and(|(x, y)| app.nav_pane_hit(x, y)) {
+                    // 导航窗格是控件区：同样用箭头。
                     IDC_ARROW
                 } else {
                     return None;

@@ -400,6 +400,7 @@ pub enum SettingId {
     UseSpaces,
     WordWrap,
     LineNumbers,
+    NavPane,
     Folding,
     HighlightCurrent,
     AutoIndent,

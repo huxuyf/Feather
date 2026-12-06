@@ -136,6 +136,8 @@ pub const CMD_OPEN_TERMINAL: u16 = 1125;
 pub const CMD_TITLE_BAR: u16 = 1126;
 /// 「查看 → 标签栏」：显示/隐藏顶部标签栏。
 pub const CMD_TAB_BAR: u16 = 1127;
+/// 「查看 → 导航窗格」：显示/隐藏编辑区左侧的目录树窗格。
+pub const CMD_NAV_PANE: u16 = 1128;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -341,6 +343,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_LINE_NUMBERS, key: "view.lineNumbers", label: "显示行号", accel: None },
     CmdDef { id: CMD_TITLE_BAR, key: "view.titleBar", label: "标题栏", accel: None },
     CmdDef { id: CMD_TAB_BAR, key: "view.tabBar", label: "标签栏", accel: None },
+    CmdDef { id: CMD_NAV_PANE, key: "view.navPane", label: "导航窗格", accel: None },
     CmdDef { id: CMD_STATUS_BAR, key: "view.statusBar", label: "状态栏", accel: None },
     CmdDef { id: CMD_THEME_DARK, key: "view.themeDark", label: "暗色", accel: None },
     CmdDef { id: CMD_THEME_LIGHT, key: "view.themeLight", label: "亮色", accel: None },
@@ -4678,6 +4681,11 @@ impl App {
                 self.persist_settings();
                 self.invalidate();
             }
+            CMD_NAV_PANE => {
+                self.settings.editor.show_nav_pane = !self.settings.editor.show_nav_pane;
+                self.persist_settings();
+                self.invalidate();
+            }
             CMD_TITLE_BAR => {
                 self.settings.editor.show_title_bar = !self.settings.editor.show_title_bar;
                 self.apply_window_frame();
@@ -5577,12 +5585,20 @@ impl App {
                 });
                 groups.push(SettingsGroup {
                     title: "窗口".to_string(),
-                    rows: vec![Self::settings_toggle_row(
-                        "非活动窗口变暗",
-                        Some("窗口失去焦点时整体降低不透明度"),
-                        SettingId::DimInactive,
-                        s.editor.dim_inactive,
-                    )],
+                    rows: vec![
+                        Self::settings_toggle_row(
+                            "显示导航窗格",
+                            Some("在编辑区左侧显示当前文件所在目录"),
+                            SettingId::NavPane,
+                            s.editor.show_nav_pane,
+                        ),
+                        Self::settings_toggle_row(
+                            "非活动窗口变暗",
+                            Some("窗口失去焦点时整体降低不透明度"),
+                            SettingId::DimInactive,
+                            s.editor.dim_inactive,
+                        ),
+                    ],
                 });
             }
             SettingsPage::Editor => {
@@ -6144,6 +6160,10 @@ impl App {
             SettingId::LineNumbers => {
                 self.settings.editor.show_line_numbers =
                     !self.settings.editor.show_line_numbers;
+                self.persist_settings();
+            }
+            SettingId::NavPane => {
+                self.settings.editor.show_nav_pane = !self.settings.editor.show_nav_pane;
                 self.persist_settings();
             }
             SettingId::Folding => {
@@ -8072,7 +8092,7 @@ impl App {
             return;
         }
         // 没有可定位的光标时退回编辑区左上角，避免候选框停在窗口中心。
-        let x = self.edge_padding().round() as i32;
+        let x = (self.nav_pane_width() + self.edge_padding()).round() as i32;
         let y = (self.editor_top(self.window_h) + self.edge_padding()).round() as i32;
         feather_win::ime::set_ime_position(self.hwnd, x, y, line_h.round() as i32);
     }
@@ -9550,15 +9570,17 @@ impl App {
             } else {
                 8.0 * self.scale
             };
+        // 导航窗格占据编辑区最左侧；行号槽与折叠列整体右移。
+        let gutter_left = self.nav_pane_width();
         EditorLayout {
-            gutter_left: 0.0,
+            gutter_left,
             gutter_w,
             fold_w,
-            editor_left: gutter_w,
+            editor_left: gutter_left + gutter_w,
             editor_right,
             editor_top,
             editor_bottom,
-            text_left: gutter_w + self.edge_padding(),
+            text_left: gutter_left + gutter_w + self.edge_padding(),
         }
     }
 
@@ -11501,6 +11523,7 @@ impl App {
             self.append_menu_item(view, CMD_LINE_NUMBERS, "显示行号");
             self.append_menu_item(view, CMD_TITLE_BAR, "标题栏");
             self.append_menu_item(view, CMD_TAB_BAR, "标签栏");
+            self.append_menu_item(view, CMD_NAV_PANE, "导航窗格");
             self.append_menu_item(view, CMD_STATUS_BAR, "状态栏");
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(view, CMD_ZOOM_IN, "放大");
@@ -11617,6 +11640,7 @@ impl App {
             set(CMD_LINE_NUMBERS, self.settings.editor.show_line_numbers);
             set(CMD_TITLE_BAR, self.settings.editor.show_title_bar);
             set(CMD_TAB_BAR, self.settings.editor.show_tab_bar);
+            set(CMD_NAV_PANE, self.settings.editor.show_nav_pane);
             set(CMD_STATUS_BAR, self.settings.editor.show_status_bar);
             set(CMD_FULLSCREEN, self.fullscreen);
             set(CMD_SHOW_INVISIBLES, self.settings.editor.show_invisibles);
