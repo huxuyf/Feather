@@ -17,7 +17,11 @@ function byteMap(line) {
   for (let i = 0; i < line.length; i++) {
     starts[i] = b;
     const c = line.charCodeAt(i);
-    b += c >= 0xdc00 ? 0 : c >= 0xd800 ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点等）
+    // 仍是 3 字节，一并记 0 会让行内字节偏移偏左、改错位置。
+    b += c >= 0xd800 && c <= 0xdbff ? 4
+       : c >= 0xdc00 && c <= 0xdfff ? 0
+       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
   }
   starts[line.length] = b;
   return starts;

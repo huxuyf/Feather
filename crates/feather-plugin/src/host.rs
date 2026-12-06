@@ -1112,7 +1112,11 @@ const PRELUDE: &str = r#"
     var b = 0;
     for (var i = 0; i < s.length; i++) {
       var c = s.charCodeAt(i);
-      b += c >= 0xdc00 ? 0 : c >= 0xd800 ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+      // 只把代理区（D800–DFFF）特殊化：码点 ≥ U+DC00 的普通 BMP 字符（全角标点
+      // 「（）、，」、半角片假名、CJK 兼容表意等）仍是 3 字节，不能一并记 0。
+      b += c >= 0xd800 && c <= 0xdbff ? 4
+         : c >= 0xdc00 && c <= 0xdfff ? 0
+         : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
     }
     return b;
   };
@@ -1309,6 +1313,62 @@ commands.register("set-status", function () {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(found, "状态栏写入应回传到 UI 线程");
+        host.shutdown();
+    }
+
+    /// prelude 的行列↔偏移换算按 UTF-8 字节累加。字节宽函数曾写成
+    /// `c >= 0xdc00 ? 0`（本意是低位代理 DC00–DFFF），把码点 ≥ U+DC00 的普通
+    /// BMP 字符（全角标点等，3 字节）也算 0，导致 pos/lineOf 整体偏小；
+    /// 依赖它换算字节切片的插件（line-ops 行块选区、increment-number 行内偏移）
+    /// 随之错位。这里用「（中文）」锁定 3 字节口径。
+    #[test]
+    fn prelude_pos_and_line_of_count_utf8_bytes_for_fullwidth() {
+        let (dir, storage) = temp_plugin(
+            "byte-len",
+            r#"// ==FeatherPlugin==
+// @id demo-bytes
+// @name Bytes
+// @grant editor.read ui.notify
+// ==/FeatherPlugin==
+commands.register("probe", function () {
+  ui.notify("pos01=" + pos(0, 1) + " pos10=" + pos(1, 0)
+    + " line12=" + lineOf(12) + " line13=" + lineOf(13));
+});
+"#,
+        );
+        let mut host = PluginHost::spawn(vec![dir], storage, 16, 2000);
+        wait_loaded(&host);
+        // 行 0「（中文）」= 3+3+3+3 = 12 字节（「（」「）」码点 U+FF08/U+FF09
+        // 均 ≥ U+DC00）；行 1「ab」= 2 字节；eol = \n。
+        let snapshot = PluginSnapshot {
+            text: "（中文）\nab".to_string(),
+            lines: vec!["（中文）".to_string(), "ab".to_string()],
+            eol: "\n".to_string(),
+            language: "plain".to_string(),
+            ..Default::default()
+        };
+        host.execute("demo-bytes", "probe", snapshot);
+        let mut msg = None;
+        for _ in 0..100 {
+            for event in host.poll() {
+                if let HostEvent::Ops { ops, .. } = event {
+                    if let Some(PluginOp::Notify { msg: m, .. }) =
+                        ops.into_iter().find(|op| matches!(op, PluginOp::Notify { .. }))
+                    {
+                        msg = Some(m);
+                    }
+                }
+            }
+            if msg.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            msg.as_deref(),
+            Some("pos01=3 pos10=13 line12=0 line13=1"),
+            "pos/lineOf 应按 UTF-8 字节计（错误换算会得到 pos10=7）"
+        );
         host.shutdown();
     }
 

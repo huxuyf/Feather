@@ -13,7 +13,11 @@
 // ---- UTF-8 字节 ↔ JS 字符串（QuickJS 无 atob/btoa，全部自实现） ----
 
 function charBytes(c) {
-  return c >= 0xdc00 ? 0 : c >= 0xd800 ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点
+  // 「（）、，」等）仍是 3 字节，一并记 0 会让选区切片变空（编码结果成空串）。
+  return c >= 0xd800 && c <= 0xdbff ? 4
+       : c >= 0xdc00 && c <= 0xdfff ? 0
+       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
 }
 function byteIndex(s, byte) {
   let b = 0, i = 0;

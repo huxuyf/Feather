@@ -507,3 +507,92 @@ fn sel_tools_base64_and_url_roundtrip() {
 
     host.shutdown();
 }
+
+/// 源码里的字节宽换算曾写成 `c >= 0xdc00 ? 0`（本意是低位代理 D C00–DFFF），
+/// 于是**码点 ≥ U+DC00 的普通 BMP 字符**（全角标点「（）、，」、半角片假名、
+/// CJK 兼容表意等，均为 3 字节）被一并记 0 字节。累计字节数短缺后，字节偏移
+/// 换算（byteIndex / pos / lineOf）会走过头：选区靠文档尾部时直接走到文末，
+/// 切片为空，插件把退化结果写回选区 —— 实机事故：一张 13 行表格被整段替换成
+/// 「|     |」（SelectAction 视觉规范 v0.1 附录表）。此处用「全角标点前缀 +
+/// 表格」锁定：前缀不得影响对齐结果。
+#[test]
+fn byte_width_of_bmp_above_dc00_counts_three_bytes() {
+    let mut host = PluginHost::spawn(
+        vec![plugins_dir()],
+        std::env::temp_dir().join("feather-builtin-plugin-data"),
+        64,
+        5000,
+    );
+    wait_loaded(&host);
+
+    let table = "\
+| 本文档章节 | 对应 PRD |
+| --- | --- |
+| 6.1 划词工具条 | FR-2.4 形态、FR-2.5 定位与避让、FR-2.6 交互、FR-2.9 无选区状态 |
+| 4 图标 | FR-2.8 图标规范 |
+| 6.3 就地输入框 | FR-2.9、5.4 焦点 |
+| 6.4 结果弹窗 | 3.5 结果弹窗、FR-5、FR-5.1 插入 |
+| 6.5 设置面板 | 3.6 设置面板、FR-6 |
+| 6.6 截图框选 | FR-3.5 截图识图（P0，V1.0） |
+| 6.7 托盘图标 | FR-7 |
+| 6.8 轻提示 | FR-5.1 插入（P0，V1.0） |
+| 8.3 高 DPI | FR-1.5 |
+| 8.1 主题策略 | D-23 |
+| 9 界面语言 | D-22 |";
+    assert_eq!(table.len(), 557, "表格字节数变了，下面的偏移常量需同步");
+
+    // 无前缀（表格在文首）：基准对齐结果。
+    let baseline = run_cmd(
+        &host,
+        "md-table-align",
+        "md-table-align",
+        snap(table, vec![], 0, Some((0, table.len()))),
+    );
+    let baseline_out = replace_of(&baseline).expect("应产生替换").2.to_string();
+    assert!(baseline_out.starts_with("| 本文档章节"), "{baseline:?}");
+    assert_eq!(baseline_out.lines().count(), 13, "{baseline:?}");
+
+    // 前缀 200 个全角字符（各 3 字节 = 600 字节）后再放同一张表。
+    let prefix = "（。".repeat(100);
+    assert_eq!(prefix.len(), 600);
+    let text = format!("{prefix}\n{table}");
+    let start = prefix.len() + 1; // 601
+    let ops = run_cmd(
+        &host,
+        "md-table-align",
+        "md-table-align",
+        snap(&text, vec![], start, Some((start, text.len()))),
+    );
+    let repl = replace_of(&ops).expect("应产生替换");
+    assert_eq!(repl.0, start, "{ops:?}");
+    assert_eq!(repl.1, text.len(), "{ops:?}");
+    // 修复前：切片为空 → 整张表被写成「|     |」（字节区间仍覆盖原表格）。
+    assert_ne!(repl.2, "|     |", "{ops:?}");
+    assert_eq!(
+        repl.2, baseline_out,
+        "全角标点前缀不应影响对齐结果：{ops:?}"
+    );
+    assert!(repl.2.contains("| 6.1 划词工具条 |"), "{ops:?}");
+    assert!(repl.2.contains("FR-2.9 无选区状态 |"), "{ops:?}");
+    assert!(
+        repl.2.lines().last().is_some_and(|l| l.starts_with("| 9 界面语言")),
+        "{ops:?}"
+    );
+
+    // sel-tools 同源：切片变空 → Base64 编码成空串 → 选中内容被整段删除。
+    let hello = format!("{prefix}\nhello");
+    let hs = prefix.len() + 1;
+    let ops = run_cmd(
+        &host,
+        "sel-tools",
+        "b64-encode",
+        snap(&hello, vec![], hs, Some((hs, hello.len()))),
+    );
+    assert_eq!(
+        replace_of(&ops),
+        Some((hs, hello.len(), "aGVsbG8=")),
+        "全角标点前缀下 Base64 仍应编码出选中内容: {ops:?}"
+    );
+
+    host.shutdown();
+}

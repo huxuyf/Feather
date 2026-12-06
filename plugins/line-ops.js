@@ -17,7 +17,11 @@
 // 避免把字节偏移误当成 JS 字符串下标。
 
 function charBytes(c) {
-  return c >= 0xdc00 ? 0 : c >= 0xd800 ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点
+  // 「（）、，」等）仍是 3 字节，一并记 0 会让行块选区端点偏左。
+  return c >= 0xd800 && c <= 0xdbff ? 4
+       : c >= 0xdc00 && c <= 0xdfff ? 0
+       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
 }
 
 function utf8Len(s) {

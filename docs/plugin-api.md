@@ -145,6 +145,8 @@ events.on("beforeSave", function (ev) {
 
 位置单位：**UTF-8 字节偏移（0-based）**；同时提供 `pos(line, col)` / `lineOf(offset)` 做行列与偏移互转（均按 UTF-8 字节累加，非 ASCII 文本安全）：`pos(line, col)` 的 `col` 是行内 JS 字符下标，返回该位置的字节偏移；`lineOf(offset)` 的 `offset` 是字节偏移，返回行号。注意 JS 字符串的 `.length`/`slice` 按 UTF-16 码元计，与字节偏移不相等，不要把字节偏移直接用于 `getText()` 结果的切片——用 `pos`/`lineOf`/`getLine` 换算。
 
+插件若自己逐字符累加字节宽，只应把**代理区**（`D800`–`DFFF`）特殊化：高位代理记 4、低位代理记 0。按 `c >= 0xdc00` 一律记 0 是错的——码点 ≥ `U+DC00` 的普通 BMP 字符（全角标点「（）、，」、半角片假名、CJK 兼容表意等）都是 3 字节；少算会让累计字节数短缺，字节偏移换算走过头，选区靠近文档尾部时切片直接变空，插件把空结果写回选区、毁掉选中内容。
+
 | 对象 | 成员 | 同步性 |
 |-|-|-|
 | `editor` | `getText()`、`getLine(n)`、`lineCount()`、`getSelection()`、`getCursor()`、`activeFile()`、`eol()`、`encoding()`、`language()` | 同步（命令开始时的快照） |

@@ -10,7 +10,11 @@
 // 偏移单位为 UTF-8 字节（docs/plugin-api.md）：正则给出的是 JS 下标
 // （UTF-16 码元），逐字符累加字节宽换算成字节偏移后再交给 decorations。
 function charBytes(c) {
-  return c >= 0xdc00 ? 0 : c >= 0xd800 ? 4 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点
+  // 「（）、，」等）仍是 3 字节，一并记 0 会让高亮位置偏左。
+  return c >= 0xd800 && c <= 0xdbff ? 4
+       : c >= 0xdc00 && c <= 0xdfff ? 0
+       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
 }
 
 commands.register("highlight-todos", function () {
