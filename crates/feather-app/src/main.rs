@@ -8,7 +8,7 @@ mod types;
 
 use std::path::PathBuf;
 
-use app::App;
+use app::{App, ChromeHit};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -18,17 +18,18 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, EndPaint, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
-    ScreenToClient, UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetMonitorInfoW, MonitorFromRect,
+    MonitorFromWindow, ScreenToClient, UpdateWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_ESCAPE, VK_MENU, VK_SHIFT,
+    GetKeyState, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_ESCAPE, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HICON, HMENU, IDC_ARROW, IDC_SIZEALL, IsIconic, LoadCursorW, MSG, PostQuitMessage,
+    GetCursorPos, GetWindowRect, HICON, HMENU, IDC_ARROW, IDC_SIZEALL, IsIconic, IsZoomed, LoadCursorW, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
     RegisterClassW, SendMessageW, ASFW_ANY, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM,
     LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
@@ -36,7 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_INITMENUPOPUP,
     WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
     WM_SETFOCUS, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -111,6 +113,53 @@ unsafe fn apply_window_icons(hwnd: HWND, scale: f32) {
     if let Some(icon) = load_app_icon(small, small) {
         SendMessageW(hwnd, WM_SETICON, WPARAM(0), LPARAM(icon.0 as isize));
     }
+}
+
+/// 当前指针在主窗口客户区内的坐标（物理像素，与 WM_MOUSEMOVE 的坐标一致）。
+unsafe fn cursor_client_pos(hwnd: HWND) -> Option<(f32, f32)> {
+    let mut pt = POINT::default();
+    GetCursorPos(&mut pt).ok()?;
+    let _ = ScreenToClient(hwnd, &mut pt);
+    Some((pt.x as f32, pt.y as f32))
+}
+
+// WM_NCHITTEST 结果（windows crate 里这几个常量是 HWND 类型，这里按整数用）。
+const HTCLIENT: i32 = 1;
+const HTCAPTION: i32 = 2;
+/// HTLEFT..HTBOTTOMRIGHT 连续占用 10..=17。
+const HTFIRST_RESIZE: i32 = 10;
+const HTLAST_RESIZE: i32 = 17;
+const HTTOP: i32 = 12;
+const HTTOPLEFT: i32 = 13;
+const HTTOPRIGHT: i32 = 14;
+/// WM_MOUSELEAVE（windows crate 把它放在未启用的 Win32_UI_Controls 特性下，这里按数值用）。
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// 标题栏隐藏时的顶部缩放边框：客户区贴到窗口上沿后系统不再把顶边判成
+/// HTTOP，这里把客户区顶部一条与侧边框等宽的窄带按缩放边框补回（两角为
+/// HTTOPLEFT / HTTOPRIGHT）。点不在这条窄带内时返回 None。
+unsafe fn top_border_hit(hwnd: HWND, pt: POINT) -> Option<i32> {
+    let mut win = RECT::default();
+    let mut cli = RECT::default();
+    let mut origin = POINT::default();
+    if GetWindowRect(hwnd, &mut win).is_err()
+        || GetClientRect(hwnd, &mut cli).is_err()
+        || !ClientToScreen(hwnd, &mut origin).as_bool()
+    {
+        return None;
+    }
+    let frame = origin.x - win.left;
+    if frame <= 0 || pt.y < 0 || pt.y >= frame || pt.x < 0 || pt.x >= cli.right {
+        return None;
+    }
+    let corner = frame * 2;
+    Some(if pt.x < corner {
+        HTTOPLEFT
+    } else if pt.x >= cli.right - corner {
+        HTTOPRIGHT
+    } else {
+        HTTOP
+    })
 }
 
 /// WM_COPYDATA 的载荷结构（与 Win32 COPYDATASTRUCT 二进制布局一致）。
@@ -391,6 +440,9 @@ fn main() {
         ));
         let raw = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        // App 挂到窗口后再触发一次非客户区重算：App::new 里那次时尚未挂上，
+        // WM_NCCALCSIZE 交不到「标题栏隐藏」的处理，启动后会残留系统标题栏区域。
+        (*raw).apply_window_frame();
 
         DragAcceptFiles(hwnd, true);
         let maximized = placement.map(|p| p.4).unwrap_or(false);
@@ -440,14 +492,99 @@ unsafe fn handle(
         }
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_SETCURSOR => {
-            // 选中文本拖动中：把 I 形光标换成移动光标（命中客户区时接管）。
-            if app.text_drag.active && (lparam.0 & 0xFFFF) == 1 /* HTCLIENT */ {
-                let cur = LoadCursorW(HINSTANCE::default(), IDC_SIZEALL).unwrap_or_default();
+            // 只在命中客户区时接管光标；标题栏等非客户区交给 DefWindowProc。
+            if (lparam.0 & 0xFFFF) as i32 == HTCLIENT {
+                let cursor = if app.text_drag.active {
+                    // 选中文本拖动中：把 I 形光标换成移动光标。
+                    IDC_SIZEALL
+                } else if cursor_client_pos(hwnd)
+                    .is_some_and(|(x, y)| !matches!(app.chrome_hit(x, y), ChromeHit::None))
+                {
+                    // 标签栏 / 自绘菜单条是控件区：用箭头，不用窗口类的 I 形光标。
+                    IDC_ARROW
+                } else {
+                    return None;
+                };
+                let cur = LoadCursorW(HINSTANCE::default(), cursor).unwrap_or_default();
                 let _ = SetCursor(cur);
                 Some(LRESULT(1))
             } else {
                 None
             }
+        }
+        WM_NCCALCSIZE => {
+            // 标题栏隐藏：把客户区顶边提到窗口上沿，标题栏让位给标签栏。左/右/底
+            // 仍走系统默认（不可见的缩放边框留在可见轮廓之外，不占客户区）。
+            // 最大化时窗口比显示器工作区大一圈（标题栏与边框都落在屏幕外），顶边
+            // 要收回工作区上沿，否则标签栏顶部被裁掉。
+            if wparam.0 != 0 && app.title_bar_hidden() {
+                // 先记下窗口上沿，再让系统算默认框架（引用须在 DefWindowProc 之后重建）。
+                let original_top = (*(lparam.0 as *const NCCALCSIZE_PARAMS)).rgrc[0].top;
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let rc = &mut (*(lparam.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+                rc.top = original_top;
+                if IsZoomed(hwnd).as_bool() {
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                        rc.top = rc.top.max(info.rcWork.top);
+                    }
+                }
+                return Some(result);
+            }
+            None
+        }
+        WM_NCHITTEST => {
+            // lParam 是屏幕坐标（物理像素）；换成客户区坐标，与 WM_MOUSEMOVE 一致。
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let (x, y) = (pt.x as f32, pt.y as f32);
+            let hidden = app.title_bar_hidden();
+            let zoomed = IsZoomed(hwnd).as_bool();
+            // 标题栏隐藏且未最大化：补回顶部缩放边框（最大化时窗口顶边在屏幕外）。
+            if hidden && !zoomed {
+                if let Some(hit) = top_border_hit(hwnd, pt) {
+                    return Some(LRESULT(hit as isize));
+                }
+            }
+            // 标签栏空白处按标题栏处理：可拖动窗口、双击最大化/还原、右键系统菜单。
+            let mut blank_caption = || matches!(app.chrome_hit(x, y), ChromeHit::Blank);
+            let hit = DefWindowProcW(hwnd, msg, wparam, lparam).0 as i32;
+            let hit = if hidden {
+                // 样式里保留着 WS_CAPTION（阴影/圆角/贴边分屏挂在它上面），系统会按
+                // 样式把顶部一带判成 HTCAPTION、HTCLOSE 等；这一带现在是客户区，
+                // 按自绘区域重新判定。缩放边框的命中原样保留（最大化时都在屏幕外）。
+                match hit {
+                    HTFIRST_RESIZE..=HTLAST_RESIZE if zoomed => HTCLIENT,
+                    HTFIRST_RESIZE..=HTLAST_RESIZE => hit,
+                    // 窗口外等无效命中（HTNOWHERE / HTTRANSPARENT / HTERROR）原样返回。
+                    ..=0 => hit,
+                    _ if blank_caption() => HTCAPTION,
+                    _ => HTCLIENT,
+                }
+            } else if hit == HTCLIENT && blank_caption() {
+                HTCAPTION
+            } else {
+                hit
+            };
+            Some(LRESULT(hit as isize))
+        }
+        WM_NCMOUSEMOVE => {
+            // 指针移到标题栏或标签栏空白处（按标题栏处理）后不再有 WM_MOUSEMOVE，
+            // 在这里清掉悬停高亮。
+            app.clear_chrome_hover();
+            None
+        }
+        WM_MOUSELEAVE => {
+            app.mouse_in_window = false;
+            app.clear_chrome_hover();
+            Some(LRESULT(0))
         }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
@@ -503,6 +640,17 @@ unsafe fn handle(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if !app.mouse_in_window {
+                // 登记离开追踪：指针移出客户区后清掉标签栏/菜单条的悬停高亮。
+                app.mouse_in_window = true;
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut track);
+            }
             app.on_mouse_move(x, y);
             Some(LRESULT(0))
         }
@@ -523,8 +671,10 @@ unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-            app.on_mouse_up();
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            app.on_mouse_up(x, y);
             Some(LRESULT(0))
         }
         WM_MBUTTONDOWN => {

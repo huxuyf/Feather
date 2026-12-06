@@ -1,8 +1,9 @@
 use std::time::Instant;
 
 use feather_render::renderer::rect;
-use feather_render::Theme;
+use feather_render::{Renderer, Theme};
 use feather_syntax::Style;
+use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
 
 use crate::app::{inside, App, PaintRow, SettingsGeom, SettingsRowGeom};
 use crate::types::{CaptureTarget, Focus, SettingControl, SettingRow, SettingsPage};
@@ -68,6 +69,12 @@ fn utf16_prefix(text: &str, units: u32) -> String {
     out
 }
 
+/// 画一个以 (cx, cy) 为中心的「×」（标签页关闭按钮、窗口关闭按钮共用）。
+fn paint_cross(renderer: &mut Renderer, cx: f32, cy: f32, arm: f32, argb: u32, width: f32) {
+    let _ = renderer.draw_line_seg(cx - arm, cy - arm, cx + arm, cy + arm, argb, width);
+    let _ = renderer.draw_line_seg(cx + arm, cy - arm, cx - arm, cy + arm, argb, width);
+}
+
 impl App {
     pub fn paint(&mut self) {
         self.poll_plugins();
@@ -75,6 +82,7 @@ impl App {
         let theme = self.theme.clone();
         self.renderer.begin(theme.bg);
         self.paint_tabs(&theme, w as f32);
+        self.paint_menu_bar(&theme, w as f32);
         self.paint_editor(&theme, w as f32, h as f32);
         self.paint_find_bar(&theme);
         self.paint_status(&theme, w as f32, h as f32);
@@ -100,7 +108,7 @@ impl App {
     fn paint_tabs(&mut self, theme: &Theme, w: f32) {
         let h = self.tab_bar_height();
         if h <= 0.0 {
-            // 全屏：标签栏整体隐藏。
+            // 全屏或关闭「标签栏」：整体隐藏。
             return;
         }
         let _ = self.renderer.fill_rect(rect(0.0, 0.0, w, h), theme.tab_bar_bg);
@@ -123,6 +131,7 @@ impl App {
             .collect();
         let font = 12.5 * self.scale;
         let pad = 12.0 * self.scale;
+        let show_close = self.settings.editor.show_tab_close_button;
         for (i, (left, right, active)) in metrics.iter().enumerate() {
             let label = labels.get(i).map(|(l, _)| l.clone()).unwrap_or_default();
             let bg = if *active {
@@ -137,9 +146,15 @@ impl App {
                 theme.tab_fg
             };
             let ty = (h - font * 1.3) * 0.5;
-            // 文件名在标签内水平居中；放不下时中间省略（保住扩展名，`very_na…tion.ts`）。
-            let tab_w = right - left;
-            let avail = (tab_w - pad * 2.0).max(10.0);
+            // 文件名在「×」左侧的剩余区域水平居中；放不下时中间省略
+            // （保住扩展名，`very_na…tion.ts`）。
+            let text_left = left + pad;
+            let text_right = if show_close {
+                right - 26.0 * self.scale
+            } else {
+                right - pad
+            };
+            let avail = (text_right - text_left).max(10.0);
             let mut text_w = self
                 .renderer
                 .measure_text(&label, font, None, false)
@@ -155,9 +170,9 @@ impl App {
                 label
             };
             let (tx, max_w) = if text_w <= avail {
-                (left + (tab_w - text_w) * 0.5, text_w.max(10.0))
+                (text_left + (avail - text_w) * 0.5, text_w.max(10.0))
             } else {
-                (left + pad, avail)
+                (text_left, avail)
             };
             let _ = self.renderer.draw_text(
                 &label,
@@ -177,6 +192,30 @@ impl App {
                 );
             }
             let _ = self.renderer.fill_rect(rect(*right - 1.0, 4.0, *right, h - 4.0), theme.border);
+            // 右侧「×」关闭按钮（悬停时加底色）。
+            if let Some((c0, c1)) = self.tab_close_rects.get(i) {
+                let cy = h * 0.5;
+                if self.close_hot == Some(i) {
+                    let _ = self.renderer.fill_round_rect(
+                        rect(
+                            c0 - 4.0 * self.scale,
+                            cy - 9.0 * self.scale,
+                            c1 + 4.0 * self.scale,
+                            cy + 9.0 * self.scale,
+                        ),
+                        3.0 * self.scale,
+                        theme.hover,
+                    );
+                }
+                paint_cross(
+                    &mut self.renderer,
+                    (c0 + c1) * 0.5,
+                    cy,
+                    3.5 * self.scale,
+                    color,
+                    1.2 * self.scale,
+                );
+            }
         }
         let _ = self
             .renderer
@@ -206,6 +245,135 @@ impl App {
                 (x1 - cx).max(1.0),
             );
         }
+        // 最后一个标签页右侧的「＋」：新建标签页（悬停时加底色）。
+        {
+            let (x0, _, x1, _) = self.tab_plus_rect;
+            let (cx, cy) = ((x0 + x1) * 0.5, h * 0.5);
+            if self.plus_hot {
+                let r = 10.0 * self.scale;
+                let _ = self.renderer.fill_round_rect(
+                    rect(cx - r, cy - r, cx + r, cy + r),
+                    4.0 * self.scale,
+                    theme.hover,
+                );
+            }
+            let (color, width, arm) = (theme.tab_fg, 1.2 * self.scale, 4.5 * self.scale);
+            let _ = self
+                .renderer
+                .draw_line_seg(cx - arm, cy, cx + arm, cy, color, width);
+            let _ = self
+                .renderer
+                .draw_line_seg(cx, cy - arm, cx, cy + arm, color, width);
+        }
+        // 窗口控制按钮（标题栏隐藏时顶替原标题栏右侧的三个按钮）：
+        // 最小化 / 最大化·还原 / 关闭。
+        if self.title_bar_hidden() {
+            let s = self.scale;
+            let sep = w - 3.0 * App::CAPTION_BTN_W * s;
+            let _ = self.renderer.fill_rect(
+                rect(sep, 6.0 * s, sep + 1.0, h - 6.0 * s),
+                theme.border,
+            );
+            let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+            let line_w = 1.0 * s;
+            for (i, (x0, _, x1, _)) in self.caption_btn_rects.iter().enumerate() {
+                let close = i == 2;
+                // 关闭按钮悬停用系统同款的红底白字，其余按钮用主题的悬停色。
+                let (bg, color) = if self.caption_hot != Some(i) {
+                    (None, theme.tab_fg)
+                } else if close {
+                    (Some(0xFFC42B1C), 0xFFFFFFFF)
+                } else {
+                    (Some(theme.hover), theme.tab_fg)
+                };
+                if let Some(bg) = bg {
+                    let _ = self.renderer.fill_rect(rect(*x0, 0.0, *x1, h), bg);
+                }
+                let cx = ((x0 + x1) * 0.5).round();
+                let cy = h.round() * 0.5;
+                let (a, b) = (5.0 * s, 2.0 * s);
+                match i {
+                    // 最小化：一条横线。
+                    0 => {
+                        let _ = self
+                            .renderer
+                            .draw_line_seg(cx - a, cy, cx + a, cy, color, line_w);
+                    }
+                    // 最大化：方框；还原：前后两个方框，前面的先用按钮底色
+                    // 盖住后面的角，再描边。
+                    1 if maximized => {
+                        let _ = self.renderer.draw_rect(
+                            rect(cx - b, cy - a, cx + a, cy + b),
+                            color,
+                            line_w,
+                        );
+                        let _ = self.renderer.fill_rect(
+                            rect(
+                                cx - a - line_w * 0.5,
+                                cy - b - line_w * 0.5,
+                                cx + b + line_w * 0.5,
+                                cy + a + line_w * 0.5,
+                            ),
+                            bg.unwrap_or(theme.tab_bar_bg),
+                        );
+                        let _ = self.renderer.draw_rect(
+                            rect(cx - a, cy - b, cx + b, cy + a),
+                            color,
+                            line_w,
+                        );
+                    }
+                    1 => {
+                        let _ = self.renderer.draw_rect(
+                            rect(cx - a, cy - a, cx + a, cy + a),
+                            color,
+                            line_w,
+                        );
+                    }
+                    _ => paint_cross(&mut self.renderer, cx, cy, 4.5 * s, color, line_w),
+                }
+            }
+        }
+    }
+
+    /// 标题栏隐藏时的自绘菜单条（标签栏下方）：列出顶层菜单，点击弹出原生弹出菜单。
+    fn paint_menu_bar(&mut self, theme: &Theme, w: f32) {
+        let h = self.menu_bar_height();
+        if h <= 0.0 {
+            return;
+        }
+        let top = self.tab_bar_height();
+        let s = self.scale;
+        let _ = self
+            .renderer
+            .fill_rect(rect(0.0, top, w, top + h), theme.tab_bar_bg);
+        let font = 12.5 * s;
+        let ty = top + (h - font * 1.3) * 0.5;
+        let titles = Self::MENU_BAR_TITLES;
+        self.layout_menu_items();
+        let items = self.menu_item_rects.clone();
+        for (i, ((x0, x1), title)) in items.iter().zip(titles.iter()).enumerate() {
+            if self.menu_open == Some(i) || self.menu_hover == Some(i) || self.menu_press == Some(i) {
+                let _ = self.renderer.fill_round_rect(
+                    rect(*x0, top + 3.0 * s, *x1, top + h - 3.0 * s),
+                    4.0 * s,
+                    theme.hover,
+                );
+            }
+            let _ = self.renderer.draw_text(
+                title,
+                x0 + 10.0 * s,
+                ty,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.tab_active_fg,
+                &[],
+                (x1 - x0 - 20.0 * s).max(1.0),
+            );
+        }
+        let _ = self
+            .renderer
+            .fill_rect(rect(0.0, top + h - 1.0, w, top + h), theme.border);
     }
 
     /// 长文件名中间省略：保留开头的文件名主体与结尾的扩展名，二分最大可删字符数。
@@ -971,7 +1139,7 @@ impl App {
         }
         let (w, _) = self.renderer.size();
         let w = w as f32;
-        let top = self.tab_bar_height();
+        let top = self.tab_bar_height() + self.menu_bar_height();
         let height = self.editor_top(self.window_h) - top;
         let _ = self
             .renderer

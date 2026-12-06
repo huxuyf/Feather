@@ -315,6 +315,7 @@ pub enum SettingId {
     CloseTabMiddle,
     CloseTabRight,
     CloseTabDouble,
+    TabCloseButton,
     RestoreSession,
     FormatOnSave,
     TrimTrailingWsOnSave,

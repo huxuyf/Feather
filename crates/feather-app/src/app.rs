@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -23,11 +23,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreateMenu, CreatePopupMenu, DestroyMenu, DestroyWindow,
-    EnableMenuItem, GetClientRect, GetMenu, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    IsIconic, IsZoomed, GWL_STYLE, GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowTextW, SetWindowPos, TrackPopupMenu, HMENU,
-    HWND_TOP, IDCANCEL, IDYES, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    EnableMenuItem, GetClientRect, GetMenu, GetSubMenu, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, IsIconic, IsZoomed, GWL_STYLE, GWLP_USERDATA, KillTimer, MessageBoxW, SetMenu,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowTextW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, HMENU, HWND_TOP, IDCANCEL, IDYES, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
     MB_ICONINFORMATION, MB_OK, MB_YESNOCANCEL,
     MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
@@ -128,6 +129,11 @@ pub const CMD_PLUGIN_LOG: u16 = 1123;
 pub const CMD_PLUGIN_ERRORS: u16 = 1124;
 /// 「查看 → 打开终端」：在活动标签页所在目录打开终端。
 pub const CMD_OPEN_TERMINAL: u16 = 1125;
+/// 「查看 → 标题栏」：显示/隐藏 OS 标题栏；隐藏后菜单栏自绘在标签栏下方，
+/// 窗口控制按钮移至标签栏最右。
+pub const CMD_TITLE_BAR: u16 = 1126;
+/// 「查看 → 标签栏」：显示/隐藏顶部标签栏。
+pub const CMD_TAB_BAR: u16 = 1127;
 /// 「打开最近」菜单项命令基址（依次 +0..+9，最多保留 10 条）。
 pub const CMD_RECENT_BASE: u16 = 1100;
 pub const RECENT_LIMIT: usize = 10;
@@ -137,6 +143,32 @@ pub const CMD_PLUGIN_MENU_BASE: u16 = 1200;
 pub const PLUGIN_MENU_LIMIT: usize = 200;
 /// 「插件」菜单可分配命令 ID 的条目上限（超出部分不再响应点击）。
 pub const PLUGIN_MENU_CMD_LIMIT: usize = 1000;
+
+/// 空命中矩形：`inside` 对它恒为 false（表示「当前没有这个控件」）。
+pub(crate) const EMPTY_RECT: (f32, f32, f32, f32) = (-1.0, -1.0, -1.0, -1.0);
+
+/// 标签栏 / 自绘菜单条上的命中分类。点击、悬停、光标与拖动区判定共用同一套几何。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChromeHit {
+    /// 不在标签栏 / 菜单条上。
+    None,
+    /// 标签页（标签下标）。
+    Tab(usize),
+    /// 标签页（下标）右侧的「×」关闭按钮。
+    Close(usize),
+    /// 「＋」新建标签页按钮。
+    Plus,
+    /// 标签溢出下拉按钮。
+    Overflow,
+    /// 窗口控制按钮：0 最小化 / 1 最大化·还原 / 2 关闭。
+    Caption(usize),
+    /// 标签栏空白处：按标题栏处理，可拖动窗口。
+    Blank,
+    /// 自绘菜单条第几项。
+    Menu(usize),
+    /// 自绘菜单条的空白处。
+    MenuBlank,
+}
 
 /// 主题名称与设置界面中并排选项的顺序一致。
 const THEME_NAMES: [&str; 4] = ["light", "dark", "solarized", "high-contrast"];
@@ -305,6 +337,8 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_EXPORT_HTML, key: "view.exportHtml", label: "导出 HTML…", accel: None },
     CmdDef { id: CMD_WORD_WRAP, key: "view.wordWrap", label: "自动换行", accel: None },
     CmdDef { id: CMD_LINE_NUMBERS, key: "view.lineNumbers", label: "显示行号", accel: None },
+    CmdDef { id: CMD_TITLE_BAR, key: "view.titleBar", label: "标题栏", accel: None },
+    CmdDef { id: CMD_TAB_BAR, key: "view.tabBar", label: "标签栏", accel: None },
     CmdDef { id: CMD_STATUS_BAR, key: "view.statusBar", label: "状态栏", accel: None },
     CmdDef { id: CMD_THEME_DARK, key: "view.themeDark", label: "暗色", accel: None },
     CmdDef { id: CMD_THEME_LIGHT, key: "view.themeLight", label: "亮色", accel: None },
@@ -668,6 +702,30 @@ pub struct App {
     pub tab_overflow_start: Option<usize>,
     /// 标签溢出下拉按钮的命中矩形（tab_layout 每帧更新）。
     pub tab_overflow_rect: (f32, f32, f32, f32),
+    /// 标签栏「＋」新建按钮的命中矩形（tab_layout 每次更新；标签栏隐藏时为空矩形）。
+    pub tab_plus_rect: (f32, f32, f32, f32),
+    /// 各可见标签页右侧「×」关闭按钮的横向范围（与 tab_layout 返回值同下标；
+    /// 未开启关闭按钮时为空）。
+    pub tab_close_rects: Vec<(f32, f32)>,
+    /// 标签文字宽度缓存「文字 → (字体, 字号, 宽度)」：命中测试随每次
+    /// WM_NCHITTEST / 鼠标移动重排标签栏，免去重复的 DirectWrite 排版。
+    pub tab_label_widths: HashMap<String, (String, f32, f32)>,
+    /// 标题栏隐藏时顶替原标题栏的窗口控制按钮（最小化 / 最大化·还原 / 关闭），
+    /// 位于标签栏最右；不显示时为空矩形。
+    pub caption_btn_rects: [(f32, f32, f32, f32); 3],
+    /// 自绘菜单条各菜单项的横向范围（标题栏隐藏时才有）。
+    pub menu_item_rects: Vec<(f32, f32)>,
+    /// 标签栏与菜单条的悬停高亮：× 所在标签页、＋、窗口控制按钮、菜单项，
+    /// 以及正在弹出菜单的菜单项。
+    pub close_hot: Option<usize>,
+    pub plus_hot: bool,
+    pub caption_hot: Option<usize>,
+    pub menu_hover: Option<usize>,
+    pub menu_open: Option<usize>,
+    /// 自绘菜单条上正被按住的菜单项（在同一项上松开才弹出菜单）。
+    pub menu_press: Option<usize>,
+    /// 鼠标是否在窗口内（已登记 WM_MOUSELEAVE 追踪），用于离开窗口时清掉悬停高亮。
+    pub mouse_in_window: bool,
     /// 真全屏（F11）：隐藏标题栏/菜单栏/标签栏/状态栏，窗口覆盖任务栏。
     pub fullscreen: bool,
     /// 进入全屏前的窗口样式（GWL_STYLE），退出时还原。
@@ -1058,6 +1116,18 @@ impl App {
             fold_hits: Vec::new(),
             tab_overflow_start: None,
             tab_overflow_rect: (-1.0, -1.0, -1.0, -1.0),
+            tab_plus_rect: (-1.0, -1.0, -1.0, -1.0),
+            tab_close_rects: Vec::new(),
+            tab_label_widths: HashMap::new(),
+            caption_btn_rects: [EMPTY_RECT; 3],
+            menu_item_rects: Vec::new(),
+            close_hot: None,
+            plus_hot: false,
+            caption_hot: None,
+            menu_hover: None,
+            menu_open: None,
+            menu_press: None,
+            mouse_in_window: false,
             fullscreen: false,
             saved_window_style: 0,
             saved_placement: None,
@@ -1102,6 +1172,10 @@ impl App {
         }
 
         app.rebuild_menu();
+        // 按设置应用标题栏样式与菜单栏挂载：须在量客户区之前（摘掉标题栏和菜单栏
+        // 后客户区变大），也早于 ShowWindow，启动时不会先闪一下标题栏。
+        app.apply_window_frame();
+        app.apply_menu_bar_placement();
         unsafe {
             let mut rc = RECT::default();
             if GetClientRect(hwnd, &mut rc).is_ok() {
@@ -1574,6 +1648,7 @@ impl App {
         // 2) settings.jsonc
         let settings_changed = changed.iter().any(|path| path == &self.settings_path);
         let old_word_wrap = self.settings.editor.word_wrap;
+        let old_title_bar = self.settings.editor.show_title_bar;
         let mut settings_applied = false;
         if settings_changed {
             match std::fs::read_to_string(&self.settings_path) {
@@ -1632,6 +1707,11 @@ impl App {
             }
             self.invalidate_preview();
             self.rebuild_menu();
+            if self.settings.editor.show_title_bar != old_title_bar {
+                // 标题栏的显隐靠 WM_NCCALCSIZE 与菜单栏挂载生效，须显式重新应用。
+                self.apply_window_frame();
+                self.apply_menu_bar_placement();
+            }
             self.sync_menu_checks();
             self.rebuild_plugin_keys();
             if self.settings_ui.active {
@@ -1922,11 +2002,12 @@ impl App {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
-                if let Some(menu) = self.menu {
-                    let _ = SetMenu(self.hwnd, menu);
-                }
                 self.fullscreen = false;
                 self.saved_placement = None;
+                // 样式落定后按当前设置重新应用标题栏与菜单栏挂载
+                // （全屏期间可能翻转过设置）。
+                self.apply_window_frame();
+                self.apply_menu_bar_placement();
                 self.sync_menu_checks();
             } else {
                 let mut wp = WINDOWPLACEMENT {
@@ -1966,6 +2047,50 @@ impl App {
             }
         }
         self.invalidate();
+    }
+
+    /// 标题栏当前是否隐藏（全屏时窗口本就无标题栏，不算）。
+    pub fn title_bar_hidden(&self) -> bool {
+        !self.fullscreen && !self.settings.editor.show_title_bar
+    }
+
+    /// 标题栏显示/隐藏生效。窗口样式位保持不动（`WS_CAPTION` 留着：DWM 的窗口
+    /// 阴影、圆角与贴边分屏都挂在它上面），标题栏的藏与显全在 `WM_NCCALCSIZE`
+    /// 里按 `title_bar_hidden()` 决定，这里只需触发一次非客户区重算。全屏时跳过
+    /// （全屏自管样式，退出时再按设置应用）。启动时须在 App 挂到窗口
+    /// （GWLP_USERDATA）之后调用，否则 WM_NCCALCSIZE 交不到处理函数。
+    pub(crate) fn apply_window_frame(&self) {
+        if self.fullscreen {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// 按设置挂回/摘下原生菜单栏（句柄保存在 self.menu，不销毁）：标题栏显示时
+    /// 挂在窗口顶部；隐藏时摘下，改由标签栏下方的自绘菜单条弹出。全屏时跳过。
+    fn apply_menu_bar_placement(&self) {
+        if self.fullscreen {
+            return;
+        }
+        unsafe {
+            if self.settings.editor.show_title_bar {
+                if let Some(menu) = self.menu {
+                    let _ = SetMenu(self.hwnd, menu);
+                }
+            } else {
+                let _ = SetMenu(self.hwnd, HMENU::default());
+            }
+        }
     }
 
     /// 显示器拔掉/分辨率变化后，若窗口完全落到所有屏幕之外，移回最近显示器的工作区。
@@ -4527,6 +4652,18 @@ impl App {
                 self.persist_settings();
                 self.invalidate();
             }
+            CMD_TITLE_BAR => {
+                self.settings.editor.show_title_bar = !self.settings.editor.show_title_bar;
+                self.apply_window_frame();
+                self.apply_menu_bar_placement();
+                self.persist_settings();
+                self.invalidate();
+            }
+            CMD_TAB_BAR => {
+                self.settings.editor.show_tab_bar = !self.settings.editor.show_tab_bar;
+                self.persist_settings();
+                self.invalidate();
+            }
             CMD_THEME_DARK => self.set_theme("dark"),
             CMD_THEME_LIGHT => self.set_theme("light"),
             CMD_THEME_SOLARIZED => self.set_theme("solarized"),
@@ -5322,6 +5459,12 @@ impl App {
                             s.editor.close_tab_on_double,
                         ),
                         Self::settings_toggle_row(
+                            "显示标签页关闭按钮（×）",
+                            Some("关闭后用中键/双击/右键关闭标签页"),
+                            SettingId::TabCloseButton,
+                            s.editor.show_tab_close_button,
+                        ),
+                        Self::settings_toggle_row(
                             "Ctrl+Tab 按最近使用排序",
                             Some("关闭后改为按标签页顺序循环切换"),
                             SettingId::CtrlTabMru,
@@ -6010,6 +6153,12 @@ impl App {
                 self.settings.editor.close_tab_on_double =
                     !self.settings.editor.close_tab_on_double;
                 self.persist_settings();
+            }
+            SettingId::TabCloseButton => {
+                self.settings.editor.show_tab_close_button =
+                    !self.settings.editor.show_tab_close_button;
+                self.persist_settings();
+                self.invalidate();
             }
             SettingId::RestoreSession => {
                 self.settings.files.restore_session = !self.settings.files.restore_session;
@@ -7416,11 +7565,29 @@ impl App {
     }
 
     pub fn tab_bar_height(&self) -> f32 {
-        // 全屏时隐藏标签栏（绘制与命中都走这里，返回 0 即整体让位给编辑器）。
-        if self.fullscreen {
+        // 全屏或关闭「标签栏」时隐藏（绘制与命中都走这里，返回 0 即整体让位给编辑器）。
+        if self.fullscreen || !self.settings.editor.show_tab_bar {
             return 0.0;
         }
         34.0 * self.scale
+    }
+
+    /// 标题栏隐藏时的自绘菜单条高度（画在标签栏下方）；全屏或有原生标题栏时为 0。
+    pub fn menu_bar_height(&self) -> f32 {
+        if self.title_bar_hidden() {
+            24.0 * self.scale
+        } else {
+            0.0
+        }
+    }
+
+    /// 标签栏右端窗口控制按钮的总宽（标题栏隐藏且标签栏显示时为三个按钮，否则 0）。
+    fn caption_buttons_width(&self) -> f32 {
+        if self.title_bar_hidden() && self.tab_bar_height() > 0.0 {
+            3.0 * Self::CAPTION_BTN_W * self.scale
+        } else {
+            0.0
+        }
     }
 
     pub fn status_height(&self) -> f32 {
@@ -7438,6 +7605,7 @@ impl App {
 
     pub fn editor_top(&self, _h: f32) -> f32 {
         self.tab_bar_height()
+            + self.menu_bar_height()
             + if self.find.active {
                 self.find_row_height() * if self.find.replace_mode { 2.0 } else { 1.0 }
             } else {
@@ -8271,26 +8439,43 @@ impl App {
         if status_h > 0.0 && y >= self.window_h - status_h {
             return;
         }
+        // 标签栏与自绘菜单条：溢出下拉 / 窗口控制按钮 / 标签页与 × / ＋ / 菜单项。
         let tab_h = self.tab_bar_height();
-        if y < tab_h {
-            let metrics = self.tab_layout();
-            // 溢出下拉按钮优先响应（避免落进「空白新建」分支）。
-            if self.tab_overflow_start.is_some() && inside(x, y, self.tab_overflow_rect) {
-                self.show_tab_overflow_menu();
-                return;
-            }
-            for (i, (left, right, _active)) in metrics.iter().enumerate() {
-                if x >= *left && x < *right {
+        let menu_h = self.menu_bar_height();
+        if y < tab_h + menu_h {
+            match self.chrome_hit(x, y) {
+                ChromeHit::Overflow => self.show_tab_overflow_menu(),
+                ChromeHit::Caption(i) => {
+                    // 双击不重复触发：连点两下会连关两个标签页，窗口按钮也会执行两次。
+                    if clicks < 2 {
+                        self.run_caption_button(i);
+                    }
+                }
+                ChromeHit::Close(i) => {
+                    if clicks < 2 {
+                        self.close_tab(i);
+                    }
+                }
+                ChromeHit::Tab(i) => {
                     if clicks >= 2 && self.settings.editor.close_tab_on_double {
                         self.close_tab(i);
                     } else {
                         self.activate(i);
                     }
-                    return;
                 }
+                ChromeHit::Plus => {
+                    if clicks < 2 {
+                        self.new_untitled();
+                    }
+                }
+                // 松开时才弹出（见 on_mouse_up）；按下只记状态、画出按下态。
+                ChromeHit::Menu(i) => self.menu_press = Some(i),
+                // 空白处：拖动窗口由 WM_NCHITTEST 返回 HTCAPTION 处理，到不了这里。
+                _ => {}
             }
-            // 标签栏空白处：新建标签页
-            self.new_untitled();
+            // 新建/关闭标签页后布局已变：按原坐标刷新悬停高亮，避免残留在旧位置。
+            let hit = self.chrome_hit(x, y);
+            self.update_chrome_hover(hit);
             return;
         }
         if self.find.active && y < self.editor_top(self.window_h) {
@@ -8551,6 +8736,9 @@ impl App {
             return;
         }
         if !self.dragging {
+            // 悬停高亮（× / ＋ / 窗口控制按钮 / 菜单项）：不在其上时清掉。
+            let hit = self.chrome_hit(x, y);
+            self.update_chrome_hover(hit);
             return;
         }
         self.drag_x = x;
@@ -8890,7 +9078,9 @@ impl App {
         }
     }
 
-    pub fn on_mouse_up(&mut self) {
+    /// 鼠标左键松开；`(x, y)` 为松开处的客户区坐标（按住期间窗口持有捕获，
+    /// 移出窗口也会送到这里）。
+    pub fn on_mouse_up(&mut self, x: f32, y: f32) {
         // 拖放释放：按 armed 来源收尾。
         if self.text_drag.active {
             self.finish_text_drag();
@@ -8916,6 +9106,15 @@ impl App {
         self.drag_x = -1000.0;
         self.drag_y = -1000.0;
         self.invalidate();
+        // 自绘菜单条：按下的那次点击在同一菜单项上松开才弹出。与右键菜单一样
+        // 在松开之后弹——按住期间弹出的菜单，会被紧接着的松开当成「点在菜单外」
+        // 而立即关闭。
+        if let Some(i) = self.menu_press.take() {
+            if matches!(self.chrome_hit(x, y), ChromeHit::Menu(n) if n == i) {
+                self.open_menu_bar_popup(i);
+            }
+            self.invalidate();
+        }
     }
 
     pub fn on_wheel(&mut self, delta: i32, x: f32, y: f32, shift: bool, ctrl: bool) {
@@ -8964,7 +9163,7 @@ impl App {
 
     fn handle_find_click(&mut self, x: f32, y: f32) {
         let row_h = self.find_row_height();
-        let top = self.tab_bar_height();
+        let top = self.tab_bar_height() + self.menu_bar_height();
         let bar = self.editor_layout();
         let left = bar.gutter_left + 12.0;
         let field_w = (bar.editor_right - bar.editor_left - 320.0 * self.scale).max(120.0);
@@ -9040,22 +9239,27 @@ impl App {
             .collect();
         let font = 12.5 * self.scale;
         let padding = 12.0 * self.scale;
+        // 「×」占据标签右端：[留白][文件名][间隙][×][留白]，宽度计入标签页。
+        let show_close = self.settings.editor.show_tab_close_button;
+        let close_w = if show_close { 28.0 * self.scale } else { 0.0 };
         let mut out: Vec<(f32, f32, bool)> = Vec::new();
         let (w, _) = self.renderer.size();
         let w = w as f32;
+        // 标签页的右界：给右侧的溢出下拉按钮、「＋」以及窗口控制按钮让位。
+        let cap_w = self.caption_buttons_width();
+        let limit = w - cap_w - 40.0 * self.scale - Self::PLUS_W * self.scale;
         let mut x = 0.0f32;
+        let family = self.renderer.default_family().to_string();
         for (index, (label, _)) in labels.iter().enumerate() {
-            let text_w = self
-                .renderer
-                .measure_text(label, font, None, false)
-                .unwrap_or(80.0);
-            // 文件名两侧留白对称（无关闭按钮）。
-            let mut width =
-                (text_w + padding * 2.0).clamp(110.0 * self.scale, 220.0 * self.scale);
+            let text_w = self.tab_label_width(label, &family, font);
+            let mut width = (text_w + padding * 2.0 + close_w)
+                .clamp(110.0 * self.scale, 220.0 * self.scale);
             if out.is_empty() {
                 width = width.max(120.0 * self.scale);
+                // 窗口极窄时首个标签页也允许压缩，避免盖住右侧按钮。
+                width = width.min((limit - x).max(60.0 * self.scale));
             }
-            if x + width > w - 40.0 * self.scale && !out.is_empty() {
+            if x + width > limit && !out.is_empty() {
                 break;
             }
             out.push((x, x + width, index == self.active));
@@ -9065,13 +9269,215 @@ impl App {
         let tab_h = self.tab_bar_height();
         if out.len() < labels.len() {
             self.tab_overflow_start = Some(out.len());
-            let bx0 = (w - 36.0 * self.scale).max(x);
-            self.tab_overflow_rect = (bx0, 2.0, w - 4.0 * self.scale, tab_h - 2.0);
+            let bx0 = (w - cap_w - 36.0 * self.scale).max(x);
+            self.tab_overflow_rect = (bx0, 2.0, w - cap_w - 4.0 * self.scale, tab_h - 2.0);
         } else {
             self.tab_overflow_start = None;
-            self.tab_overflow_rect = (-1.0, -1.0, -1.0, -1.0);
+            self.tab_overflow_rect = EMPTY_RECT;
         }
+        // 各标签页的「×」；最后一个标签页右侧的「＋」。
+        self.tab_close_rects = if show_close {
+            out.iter()
+                .map(|(_, right, _)| {
+                    (right - 22.0 * self.scale, right - 6.0 * self.scale)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.tab_plus_rect = if tab_h > 0.0 {
+            (x, 0.0, x + Self::PLUS_W * self.scale, tab_h)
+        } else {
+            EMPTY_RECT
+        };
+        // 窗口控制按钮：最小化 / 最大化·还原 / 关闭，自右向左排。
+        let btn_w = Self::CAPTION_BTN_W * self.scale;
+        self.caption_btn_rects = if cap_w > 0.0 {
+            [0, 1, 2].map(|i| (w - (3 - i) as f32 * btn_w, 0.0, w - (2 - i) as f32 * btn_w, tab_h))
+        } else {
+            [EMPTY_RECT; 3]
+        };
         out
+    }
+
+    /// 标签文字的排版宽度，按「文字 + 字体 + 字号」缓存；排版失败时退回估算值
+    /// 且不缓存，下次重试。
+    fn tab_label_width(&mut self, label: &str, family: &str, font: f32) -> f32 {
+        if let Some(&(ref cached_family, cached_font, width)) = self.tab_label_widths.get(label) {
+            if cached_family == family && cached_font == font {
+                return width;
+            }
+        }
+        let Ok(width) = self.renderer.measure_text(label, font, None, false) else {
+            return 80.0;
+        };
+        if self.tab_label_widths.len() >= 256 {
+            self.tab_label_widths.clear();
+        }
+        self.tab_label_widths
+            .insert(label.to_string(), (family.to_string(), font, width));
+        width
+    }
+
+    /// 标签栏 / 自绘菜单条上的命中分类（几何由 tab_layout 与 menu_item_rects 现算）。
+    pub(crate) fn chrome_hit(&mut self, x: f32, y: f32) -> ChromeHit {
+        let tab_h = self.tab_bar_height();
+        if y >= 0.0 && y < tab_h {
+            let metrics = self.tab_layout();
+            if self.tab_overflow_start.is_some() && inside(x, y, self.tab_overflow_rect) {
+                return ChromeHit::Overflow;
+            }
+            if let Some(i) = self
+                .caption_btn_rects
+                .iter()
+                .position(|r| inside(x, y, *r))
+            {
+                return ChromeHit::Caption(i);
+            }
+            if let Some(i) = metrics
+                .iter()
+                .position(|(left, right, _)| x >= *left && x < *right)
+            {
+                let on_close = self
+                    .tab_close_rects
+                    .get(i)
+                    .is_some_and(|(c0, c1)| x >= *c0 && x < *c1);
+                return if on_close { ChromeHit::Close(i) } else { ChromeHit::Tab(i) };
+            }
+            if inside(x, y, self.tab_plus_rect) {
+                return ChromeHit::Plus;
+            }
+            return ChromeHit::Blank;
+        }
+        let menu_h = self.menu_bar_height();
+        if menu_h > 0.0 && y >= tab_h && y < tab_h + menu_h {
+            self.layout_menu_items();
+            return match self
+                .menu_item_rects
+                .iter()
+                .position(|(x0, x1)| x >= *x0 && x < *x1)
+            {
+                Some(i) => ChromeHit::Menu(i),
+                None => ChromeHit::MenuBlank,
+            };
+        }
+        ChromeHit::None
+    }
+
+    /// 重排自绘菜单条的各菜单项（自左端起），结果写入 `menu_item_rects`。
+    pub(crate) fn layout_menu_items(&mut self) {
+        let font = 12.5 * self.scale;
+        let mut x = 8.0 * self.scale;
+        self.menu_item_rects = Self::MENU_BAR_TITLES
+            .iter()
+            .map(|title| {
+                let text_w = self
+                    .renderer
+                    .measure_text(title, font, Some("Segoe UI"), false)
+                    .unwrap_or(0.0);
+                let item = (x, x + text_w + 20.0 * self.scale);
+                x = item.1;
+                item
+            })
+            .collect();
+    }
+
+    /// 自绘菜单条的顶层菜单项，顺序必须与 `rebuild_menu` 里挂到菜单栏的弹出菜单一致。
+    pub(crate) const MENU_BAR_TITLES: [&'static str; 6] =
+        ["文件", "编辑", "查看", "选项", "插件", "帮助"];
+    /// 标签栏「＋」按钮宽度（逻辑像素）。
+    pub(crate) const PLUS_W: f32 = 28.0;
+    /// 窗口控制按钮宽度（逻辑像素）。
+    pub(crate) const CAPTION_BTN_W: f32 = 44.0;
+
+    /// 自绘菜单条：点选第 index 个顶层菜单，选中的命令照常分发。
+    fn open_menu_bar_popup(&mut self, index: usize) {
+        unsafe {
+            let Some(menu) = self.menu else { return };
+            let sub = GetSubMenu(menu, index as i32);
+            if sub.is_invalid() {
+                return;
+            }
+            self.layout_menu_items();
+            let Some(&(x0, _)) = self.menu_item_rects.get(index) else {
+                return;
+            };
+            // 弹出菜单顶边贴着菜单条下沿、左边对齐菜单项。
+            let mut pt = POINT {
+                x: x0 as i32,
+                y: (self.tab_bar_height() + self.menu_bar_height()) as i32,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.hwnd);
+            // 先画出按下态再进入弹出菜单的模态循环。
+            self.menu_open = Some(index);
+            self.menu_press = None;
+            self.menu_hover = None;
+            self.invalidate();
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                sub,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                None,
+            );
+            self.menu_open = None;
+            self.invalidate();
+            let id = cmd.0 as u16;
+            if id != 0 {
+                self.command(id);
+            }
+        }
+    }
+
+    /// 窗口控制按钮：0 最小化 / 1 最大化·还原 / 2 关闭（与 WM_CLOSE 同路径）。
+    fn run_caption_button(&mut self, index: usize) {
+        unsafe {
+            match index {
+                0 => {
+                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                }
+                1 => {
+                    let cmd = if IsZoomed(self.hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    let _ = ShowWindow(self.hwnd, cmd);
+                }
+                _ => self.request_exit(),
+            }
+        }
+    }
+
+    /// 按鼠标位置更新标签栏 / 菜单条的悬停高亮，有变化才重绘。
+    fn update_chrome_hover(&mut self, hit: ChromeHit) {
+        let (close_hot, plus_hot, caption_hot, menu_hover) = match hit {
+            ChromeHit::Close(i) => (Some(i), false, None, None),
+            ChromeHit::Plus => (None, true, None, None),
+            ChromeHit::Caption(i) => (None, false, Some(i), None),
+            ChromeHit::Menu(i) => (None, false, None, Some(i)),
+            _ => (None, false, None, None),
+        };
+        if self.close_hot != close_hot
+            || self.plus_hot != plus_hot
+            || self.caption_hot != caption_hot
+            || self.menu_hover != menu_hover
+        {
+            self.close_hot = close_hot;
+            self.plus_hot = plus_hot;
+            self.caption_hot = caption_hot;
+            self.menu_hover = menu_hover;
+            self.invalidate();
+        }
+    }
+
+    /// 指针离开标签栏 / 菜单条（含移到可拖动的空白处、移出窗口）时清掉悬停高亮。
+    pub fn clear_chrome_hover(&mut self) {
+        self.update_chrome_hover(ChromeHit::None);
     }
 
     pub fn editor_layout(&mut self) -> EditorLayout {
@@ -10906,6 +11312,8 @@ impl App {
             self.append_menu_item(view, CMD_PREVIEW, "预览");
             self.append_menu_item(view, CMD_WORD_WRAP, "自动换行");
             self.append_menu_item(view, CMD_LINE_NUMBERS, "显示行号");
+            self.append_menu_item(view, CMD_TITLE_BAR, "标题栏");
+            self.append_menu_item(view, CMD_TAB_BAR, "标签栏");
             self.append_menu_item(view, CMD_STATUS_BAR, "状态栏");
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(view, CMD_ZOOM_IN, "放大");
@@ -10986,8 +11394,9 @@ impl App {
                 let _ = DestroyMenu(old);
             }
             self.menu = Some(menu);
-            // 全屏时菜单栏已摘下，重建结果先挂在 self.menu，退出全屏时再装回。
-            if !self.fullscreen {
+            // 标题栏隐藏（改用自绘菜单条）或全屏时菜单栏不挂：重建结果先留在
+            // self.menu，弹出菜单直接取它的子菜单。
+            if !self.fullscreen && self.settings.editor.show_title_bar {
                 let _ = SetMenu(self.hwnd, menu);
             }
         }
@@ -10997,7 +11406,12 @@ impl App {
     /// 同步菜单项的 √ 状态（行号、换行、预览、主题等）并刷新可用状态。
     pub fn sync_menu_checks(&self) {
         unsafe {
-            let menu = GetMenu(self.hwnd);
+            // 菜单摘下时（标题栏隐藏的自绘模式/全屏）GetMenu 失效，回退用
+            // self.menu —— CheckMenuItem(MF_BYCOMMAND) 对未挂载的菜单同样生效。
+            let mut menu = GetMenu(self.hwnd);
+            if menu.is_invalid() {
+                menu = self.menu.unwrap_or_default();
+            }
             if menu.is_invalid() {
                 return;
             }
@@ -11010,6 +11424,8 @@ impl App {
             };
             set(CMD_WORD_WRAP, self.settings.editor.word_wrap);
             set(CMD_LINE_NUMBERS, self.settings.editor.show_line_numbers);
+            set(CMD_TITLE_BAR, self.settings.editor.show_title_bar);
+            set(CMD_TAB_BAR, self.settings.editor.show_tab_bar);
             set(CMD_STATUS_BAR, self.settings.editor.show_status_bar);
             set(CMD_FULLSCREEN, self.fullscreen);
             set(CMD_SHOW_INVISIBLES, self.settings.editor.show_invisibles);
@@ -11280,6 +11696,28 @@ mod plugin_menu_tests {
         let combo = parse_keybinding(def.accel.expect("默认加速键应为 F11")).expect("F11 应可解析");
         assert_eq!(combo.vk, 0x7A);
         assert!(!combo.ctrl && !combo.shift && !combo.alt);
+    }
+
+    #[test]
+    fn chrome_toggle_commands_exist_without_default_accel() {
+        // 「查看 → 标题栏 / 标签栏」：与「状态栏」同为显隐开关，不占默认快捷键；
+        // 菜单栏不可隐藏，不应有对应命令。
+        for (key, id, label) in [
+            ("view.titleBar", CMD_TITLE_BAR, "标题栏"),
+            ("view.tabBar", CMD_TAB_BAR, "标签栏"),
+        ] {
+            let def = COMMANDS
+                .iter()
+                .find(|d| d.key == key)
+                .unwrap_or_else(|| panic!("{key} 命令应存在"));
+            assert_eq!(def.id, id);
+            assert_eq!(def.label, label);
+            assert_eq!(def.accel, None);
+        }
+        assert!(
+            COMMANDS.iter().all(|d| d.key != "view.menuBar"),
+            "菜单栏不可隐藏，不应有 view.menuBar 命令"
+        );
     }
 
     #[test]
