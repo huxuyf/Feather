@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use feather_core::{Document, SearchOptions, Selection, SnippetStop};
-use feather_syntax::{HighlightSpan, LangSpec, Syntax};
+use feather_syntax::{HighlightSpan, LangKind, LangSpec, Syntax};
 
 /// 软换行布局缓存：按行缓存折行后的字节区间。
 pub struct WrapCache {
@@ -54,10 +54,10 @@ pub struct Tab {
     pub wrap_cache: Option<WrapCache>,
     /// 上次写入临时快照时的缓冲代际。
     pub snap_generation: u64,
-    /// Markdown 标题折叠区间：`(起始行, 结束行)`，结束行不显示。
+    /// 折叠区间：`(起始行, 闭合行)`，起始行与闭合行保持可见，中间的行隐藏。
     pub folds: Vec<(usize, usize)>,
-    /// 按缓冲代际缓存的可折叠标题区间。
-    pub fold_cache: Option<(u64, Vec<(usize, usize)>)>,
+    /// 按 (缓冲代际, 语言) 缓存的可折叠区间。
+    pub fold_cache: Option<(u64, String, Vec<(usize, usize)>)>,
     /// 软换行下的内容总高度缓存：(缓冲代际, 宽度, 折叠数, 总高度)。
     pub wrap_total: Option<(u64, f32, usize, f32)>,
 }
@@ -102,6 +102,46 @@ impl Tab {
 
     pub fn cursor_line(&self) -> usize {
         self.doc.buffer.line_of_byte(self.sel.head)
+    }
+
+    /// 当前文档的可折叠区间（已规范化）。来源按语言选择：Markdown 用标题/围栏扫描，
+    /// 有整棵语法树的代码走语法结构，其余代码退回括号与块注释的词法扫描。
+    /// 超过 `FOLD_LIMIT` 的大文件不提供折叠。
+    pub fn fold_ranges(&self) -> Vec<(usize, usize)> {
+        use feather_core::fold;
+        let buffer = &self.doc.buffer;
+        if buffer.len() > fold::FOLD_LIMIT {
+            return Vec::new();
+        }
+        let generation = buffer.generation();
+        let owned;
+        let text: &str = match self.text_cache.as_ref() {
+            Some((cached, text)) if *cached == generation => text.as_str(),
+            _ => {
+                owned = buffer.text();
+                owned.as_str()
+            }
+        };
+        let mut ranges = match self.syntax.spec.kind {
+            LangKind::Markdown => fold::markdown_ranges(buffer),
+            LangKind::Code | LangKind::Markup => {
+                if self.syntax.has_tree() {
+                    self.syntax.fold_ranges(text)
+                } else {
+                    // 没有语法树：字符串/注释里的括号不算括号，块注释本身可折叠
+                    let skip = self.syntax.string_comment_spans(text);
+                    let pairs: &[(u8, u8)] = if self.syntax.spec.kind == LangKind::Code {
+                        &[(b'(', b')'), (b'[', b']'), (b'{', b'}')]
+                    } else {
+                        &[]
+                    };
+                    fold::bracket_ranges(buffer, text, &skip, pairs)
+                }
+            }
+            _ => Vec::new(),
+        };
+        fold::normalize(&mut ranges);
+        ranges
     }
 }
 
@@ -306,6 +346,7 @@ pub enum SettingId {
     UseSpaces,
     WordWrap,
     LineNumbers,
+    Folding,
     HighlightCurrent,
     AutoIndent,
     ContinueLists,

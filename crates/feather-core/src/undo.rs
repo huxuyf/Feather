@@ -87,6 +87,16 @@ impl UndoStack {
         !self.redo.is_empty()
     }
 
+    /// 最近一次尚未撤销的事务（即刚应用的编辑），供折叠等按编辑量重映射行号。
+    pub fn last(&self) -> Option<&Transaction> {
+        self.undo.last()
+    }
+
+    /// 下一步将被重做的事务。
+    pub fn next_redo(&self) -> Option<&Transaction> {
+        self.redo.last()
+    }
+
     /// 撤销一步，返回应恢复的选择区。
     pub fn undo(&mut self, buf: &mut Buffer) -> Option<(usize, usize)> {
         let tx = self.undo.pop()?;

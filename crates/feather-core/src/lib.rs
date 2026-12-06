@@ -7,6 +7,7 @@ pub mod bracket_match;
 pub mod buffer;
 pub mod document;
 pub mod encoding;
+pub mod fold;
 pub mod format;
 pub mod fuzzy;
 pub mod mdformat;

@@ -1,5 +1,6 @@
 //! 语法高亮：tree-sitter 增量解析 + 配置驱动的保底着色。
 
+pub mod fold;
 pub mod highlight;
 pub mod language;
 pub mod symbols;

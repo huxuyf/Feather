@@ -433,12 +433,10 @@ impl App {
         let width = (layout.editor_right - layout.text_left - pad).max(40.0);
 
         let markdown = self.tabs[active].doc.language == "markdown";
+        // 先算可折叠区间：代际变化时 fold_ranges() 会把现有折叠对齐过去，
+        // 随后读到的 folds 才是本帧的最终状态。
+        let fold_ranges = self.fold_ranges();
         let folds = self.tabs[active].folds.clone();
-        let fold_ranges = if markdown && self.tabs[active].doc.buffer.len() <= 2 * 1024 * 1024 {
-            self.fold_ranges()
-        } else {
-            Vec::new()
-        };
         self.fold_hits.clear();
 
         let rows: Vec<PaintRow> = self.build_paint_rows(width);
@@ -521,12 +519,20 @@ impl App {
             ),
             theme.bg,
         );
-        if show_ln {
+        // 背景与行号槽；折叠列常驻（隐藏行号时仍单独占一列）
+        let gutter_right = if show_ln {
+            layout.gutter_w
+        } else if layout.fold_w > 0.0 {
+            layout.gutter_left + layout.fold_w
+        } else {
+            layout.gutter_left
+        };
+        if gutter_right > layout.gutter_left {
             let _ = self.renderer.fill_rect(
                 rect(
                     layout.gutter_left,
                     layout.editor_top,
-                    layout.gutter_w,
+                    gutter_right,
                     layout.editor_bottom,
                 ),
                 theme.gutter_bg,
@@ -776,64 +782,64 @@ impl App {
                 );
             }
 
-            // 标题折叠三角（仅 Markdown，画在行号槽左侧）。
-            if markdown && row.first {
-                if let Some((_, _end)) = fold_ranges.iter().find(|(start, _)| *start == line) {
-                    let folded = folds.iter().any(|(start, _)| *start == line);
-                    let size = 9.0 * self.scale;
-                    let x = layout.gutter_left + 3.0 * self.scale;
-                    let cy = y + line_h * 0.5;
-                    let color = if line == cursor_line {
-                        theme.gutter_active
-                    } else {
-                        theme.gutter_fg
-                    };
-                    if folded {
-                        let _ = self.renderer.draw_line_seg(
-                            x,
-                            cy - size * 0.5,
-                            x + size * 0.7,
-                            cy,
-                            color,
-                            1.4 * self.scale,
-                        );
-                        let _ = self.renderer.draw_line_seg(
-                            x + size * 0.7,
-                            cy,
-                            x,
-                            cy + size * 0.5,
-                            color,
-                            1.4 * self.scale,
-                        );
-                    } else {
-                        let _ = self.renderer.draw_line_seg(
-                            x,
-                            cy - size * 0.45,
-                            x + size * 0.7,
-                            cy + size * 0.25,
-                            color,
-                            1.4 * self.scale,
-                        );
-                        let _ = self.renderer.draw_line_seg(
-                            x + size * 0.7,
-                            cy + size * 0.25,
-                            x,
-                            cy + size * 0.9,
-                            color,
-                            1.4 * self.scale,
-                        );
-                    }
-                    self.fold_hits.push((
-                        (
-                            x - 3.0 * self.scale,
-                            y,
-                            x + size + 5.0 * self.scale,
-                            y + line_h,
-                        ),
-                        line,
-                    ));
+        // 折叠三角：常显在行号槽左侧的独立一列
+        if row.first && layout.fold_w > 0.0 {
+            if fold_ranges.iter().any(|(start, _)| *start == line) {
+                let folded = folds.iter().any(|(start, _)| *start == line);
+                let size = 9.0 * self.scale;
+                let x = layout.gutter_left + (layout.fold_w - size * 0.7) * 0.5;
+                let cy = y + line_h * 0.5;
+                let color = if line == cursor_line {
+                    theme.gutter_active
+                } else {
+                    theme.gutter_fg
+                };
+                if folded {
+                    let _ = self.renderer.draw_line_seg(
+                        x,
+                        cy - size * 0.5,
+                        x + size * 0.7,
+                        cy,
+                        color,
+                        1.4 * self.scale,
+                    );
+                    let _ = self.renderer.draw_line_seg(
+                        x + size * 0.7,
+                        cy,
+                        x,
+                        cy + size * 0.5,
+                        color,
+                        1.4 * self.scale,
+                    );
+                } else {
+                    let _ = self.renderer.draw_line_seg(
+                        x,
+                        cy - size * 0.45,
+                        x + size * 0.7,
+                        cy + size * 0.25,
+                        color,
+                        1.4 * self.scale,
+                    );
+                    let _ = self.renderer.draw_line_seg(
+                        x + size * 0.7,
+                        cy + size * 0.25,
+                        x,
+                        cy + size * 0.9,
+                        color,
+                        1.4 * self.scale,
+                    );
                 }
+                self.fold_hits.push((
+                    (
+                        layout.gutter_left,
+                        y,
+                        layout.gutter_left + layout.fold_w,
+                        y + line_h,
+                    ),
+                    line,
+                ));
             }
+        }
 
             // 语法着色文本
             let mut spans = Vec::new();
@@ -1081,7 +1087,8 @@ impl App {
             tab.wrap_off = tab.wrap_off.max(0.0);
         } else {
             let line_count = self.tabs[active].doc.buffer.line_count();
-            let visible = crate::app::visible_count(&self.tabs[active].folds, line_count);
+            let visible =
+                feather_core::fold::visible_count(&self.tabs[active].folds, line_count);
             let total = visible as f32 * line_h;
             let editor_h = (layout.editor_bottom - layout.editor_top).max(1.0);
             let max = (total - editor_h).max(0.0);

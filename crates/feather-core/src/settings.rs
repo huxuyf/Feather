@@ -125,6 +125,8 @@ pub struct EditorSettings {
     pub smart_home: bool,
     /// 保存时自动去除每行行尾空白（默认关闭）。
     pub trim_trailing_ws_on_save: bool,
+    /// 折叠：行号左侧的独立一列显示折叠三角，标题、代码块、多行括号与注释可折叠（默认开启）。
+    pub folding: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -275,6 +277,7 @@ impl Default for EditorSettings {
             dim_inactive: false,
             smart_home: false,
             trim_trailing_ws_on_save: false,
+            folding: true,
         }
     }
 }
@@ -566,6 +569,15 @@ mod tests {
         let s = Settings::from_str(src);
         assert!(!s.editor_for("python").continue_comments);
         assert!(s.editor_for("rust").continue_comments);
+    }
+
+    #[test]
+    fn folding_default_on_and_switchable() {
+        // 旧配置缺 folding 字段：serde 默认补 true。
+        let src = r#"{ "editor": { "tab_width": 4 } }"#;
+        assert!(Settings::from_str(src).editor.folding);
+        let src = r#"{ "editor": { "folding": false } }"#;
+        assert!(!Settings::from_str(src).editor.folding);
     }
 
     #[test]

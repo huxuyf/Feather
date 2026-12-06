@@ -138,6 +138,37 @@ impl Syntax {
         self.tree.is_some()
     }
 
+    /// 语法树给出的可折叠区块（行区间，未规范化）；没有整棵树时返回空。
+    pub fn fold_ranges(&self, text: &str) -> Vec<(usize, usize)> {
+        self.tree
+            .as_ref()
+            .map(|tree| {
+                crate::fold::tree_fold_ranges(
+                    tree.root_node(),
+                    text.as_bytes(),
+                    self.spec.grammar.as_deref(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// 全文的字符串与注释区间（字节偏移，按起点排序），供没有语法树的文件做词法折叠：
+    /// 字符串和注释里的括号不算括号，块注释本身可折叠。只走词法扫描，不跑正则规则。
+    pub fn string_comment_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        match self.spec.kind {
+            LangKind::Code => generic_spans(text, 0, text.len(), &self.spec, &mut spans),
+            LangKind::Markup => markup_spans(text, 0, text.len(), &self.spec, &mut spans),
+            _ => {}
+        }
+        spans.retain(|span| matches!(span.style, Style::StringLit | Style::Comment));
+        spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+        spans
+            .iter()
+            .map(|span| (span.start as usize, span.end as usize))
+            .collect()
+    }
+
     /// 请求 [start, end) 区间的高亮；区间通常扩展为「可见行 ±3 屏」。
     ///
     /// 大文件只解析「可见窗口 ±96KB」的切片，避免整棵语法树占用几十 MB。

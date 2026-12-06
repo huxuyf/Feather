@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use feather_core::{
-    canonical_combo, fuzzy_score, Document, SearchOptions, Selection, Settings,
+    canonical_combo,
+    fold::{fold_containing, hidden_before, line_at_visible, parse_heading, visible_count, FoldEdit},
+    fuzzy_score, Buffer, Document, SearchOptions, Selection, Settings, Transaction,
 };
 use feather_plugin::{
     HostEvent, PluginHost, PluginInfo, PluginOp, PluginSnapshot, SelectionInfo, UiKind,
@@ -368,6 +370,9 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_FMT_ORDERED, key: "edit.orderedList", label: "有序列表", accel: Some("Ctrl+Shift+7") },
     CmdDef { id: CMD_FMT_TASK, key: "edit.taskList", label: "任务列表", accel: Some("Ctrl+Shift+9") },
     CmdDef { id: CMD_FMT_QUOTE, key: "edit.quote", label: "引用", accel: Some("Ctrl+Shift+Q") },
+    CmdDef { id: CMD_FOLD_TOGGLE, key: "view.foldToggle", label: "折叠/展开当前区块", accel: Some("Ctrl+Shift+[") },
+    CmdDef { id: CMD_FOLD_ALL, key: "view.foldAll", label: "全部折叠", accel: None },
+    CmdDef { id: CMD_UNFOLD_ALL, key: "view.unfoldAll", label: "全部展开", accel: None },
     CmdDef { id: CMD_COPY_WORD, key: "edit.copyWord", label: "复制为 Word 富文本", accel: None },
     CmdDef { id: CMD_TOGGLE_COMMENT, key: "edit.toggleComment", label: "切换注释", accel: Some("Ctrl+/") },
     CmdDef { id: CMD_REOPEN_CLOSED_TAB, key: "file.reopenClosedTab", label: "重新打开关闭的标签", accel: Some("Ctrl+Shift+T") },
@@ -3265,6 +3270,7 @@ impl App {
         let old_end = tab.doc.buffer.ceil_char_boundary(range.1).max(start);
         let start_pos = tab.doc.buffer.line_col(start);
         let old_end_pos = tab.doc.buffer.line_col(old_end);
+        let fold_edit = FoldEdit::between(&tab.doc.buffer, (start, old_end), text);
         let new_sel = tab.doc.edit(tab.sel, (start, old_end), text);
         let new_end = start + text.len();
         let new_end_pos = tab.doc.buffer.line_col(new_end);
@@ -3299,6 +3305,7 @@ impl App {
         tab.sel = new_sel;
         tab.last_edit = Instant::now();
         tab.hl_generation = 0;
+        self.remap_folds(&[fold_edit]);
         self.pending_change = true;
         self.mark_preview_dirty();
         self.snippet_adjust_after_edit(start, old_end, new_end);
@@ -3339,10 +3346,15 @@ impl App {
         }
         self.snippet_session = None;
         let tab = &mut self.tabs[idx];
+        let fold_edits: Vec<FoldEdit> = edits
+            .iter()
+            .map(|(start, end, text)| FoldEdit::between(&tab.doc.buffer, (*start, *end), text))
+            .collect();
         tab.sel = tab.doc.edit_many(tab.sel, edits, selection_after);
         tab.last_edit = Instant::now();
         tab.hl_generation = 0;
         Self::reparse_tab(tab);
+        self.remap_folds(&fold_edits);
         self.pending_change = true;
         self.mark_preview_dirty();
         self.after_edit();
@@ -3694,11 +3706,19 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        // 撤销前的缓冲就是事务应用后的状态：撤销把插入的文本换回删除的文本
+        let fold_edits = tab
+            .doc
+            .undo
+            .last()
+            .map(|tx| fold_edits_for_history(&tab.doc.buffer, tx, true))
+            .unwrap_or_default();
         if let Some(sel) = tab.doc.undo() {
             tab.sel = sel;
             tab.last_edit = Instant::now();
-            tab.folds.clear();
+            feather_core::fold::remap(&mut tab.folds, &fold_edits);
             Self::reparse_tab(tab);
+            self.fold_ranges();
             self.scroll_to_caret();
             self.update_title();
             if self.find.active && !self.find.query.is_empty() {
@@ -3713,11 +3733,19 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
+        // 重做前的缓冲是事务应用之前的状态：把删除的文本换回插入的文本
+        let fold_edits = tab
+            .doc
+            .undo
+            .next_redo()
+            .map(|tx| fold_edits_for_history(&tab.doc.buffer, tx, false))
+            .unwrap_or_default();
         if let Some(sel) = tab.doc.redo() {
             tab.sel = sel;
             tab.last_edit = Instant::now();
-            tab.folds.clear();
+            feather_core::fold::remap(&mut tab.folds, &fold_edits);
             Self::reparse_tab(tab);
+            self.fold_ranges();
             self.scroll_to_caret();
             self.update_title();
             if self.find.active && !self.find.query.is_empty() {
@@ -3792,15 +3820,21 @@ impl App {
             self.invalidate();
             return;
         }
-        {
+        let fold_edits = {
             let tab = &mut self.tabs[idx];
             let sel = tab.sel;
+            let edits_for_folds: Vec<FoldEdit> = block
+                .edits
+                .iter()
+                .map(|(start, end, text)| FoldEdit::between(&tab.doc.buffer, (*start, *end), text))
+                .collect();
             tab.doc.edit_many(sel, block.edits, block.selection);
             tab.sel = block.selection;
             tab.last_edit = Instant::now();
-            tab.folds.clear();
             Self::reparse_tab(tab);
-        }
+            edits_for_folds
+        };
+        self.remap_folds(&fold_edits);
         self.pending_change = true;
         self.mark_preview_dirty();
         self.after_edit();
@@ -4413,62 +4447,46 @@ impl App {
         true
     }
 
-    /// 每个标题行：`(行号, 层级, 标题文本)`。
-    fn heading_lines(&self) -> Vec<(usize, u8, String)> {
-        let Some(tab) = self.tab() else {
-            return Vec::new();
-        };
-        let count = tab.doc.buffer.line_count();
-        let mut out = Vec::new();
-        for line in 0..count {
-            let text = tab.doc.buffer.line_string(line);
-            if let Some((level, title)) = parse_heading(&text) {
-                out.push((line, level, title));
-            }
-        }
-        out
-    }
-
-    /// 每个可折叠标题的 `(起始行, 结束行)`。按缓冲代际缓存。
+    /// 当前文档的可折叠区间 `(起始行, 闭合行)`。按 (缓冲代际, 语言) 缓存；代际变化时
+    /// 先把现有折叠对齐到新的可折叠区间（起始行不再可折叠的折叠区自动展开）。
     pub(crate) fn fold_ranges(&mut self) -> Vec<(usize, usize)> {
         let index = self.active;
+        if self.tabs.get(index).is_none() || !self.settings.editor.folding {
+            return Vec::new();
+        }
         let Some(tab) = self.tabs.get(index) else {
             return Vec::new();
         };
+        let language = tab.doc.language.clone();
         let generation = tab.doc.buffer.generation();
-        if let Some((cached_generation, ranges)) = &tab.fold_cache {
-            if *cached_generation == generation {
+        if let Some((cached_generation, cached_language, ranges)) = &tab.fold_cache {
+            if *cached_generation == generation && *cached_language == language {
                 return ranges.clone();
             }
         }
-        let headings = self.heading_lines();
-        let count = tab.doc.buffer.line_count();
-        let mut ranges = Vec::new();
-        for (position, (line, level, _)) in headings.iter().enumerate() {
-            let end = headings[position + 1..]
-                .iter()
-                .find(|(_, next_level, _)| next_level <= level)
-                .map(|(next_line, _, _)| *next_line)
-                .unwrap_or(count);
-            if end > line + 1 {
-                ranges.push((*line, end));
-            }
-        }
+        let ranges = tab.fold_ranges();
         if let Some(tab) = self.tabs.get_mut(index) {
-            tab.fold_cache = Some((generation, ranges.clone()));
+            feather_core::fold::reanchor(&mut tab.folds, &ranges);
+            tab.fold_cache = Some((generation, language, ranges.clone()));
         }
         ranges
     }
 
+    /// 行号槽三角点击：折叠/展开以该行为首行的区块。
     fn toggle_fold_line(&mut self, line: usize) {
         let ranges = self.fold_ranges();
-        let Some((start, end)) = ranges.iter().find(|(s, _)| *s == line).copied() else {
+        let Some((start, end)) = ranges.iter().find(|(start, _)| *start == line).copied() else {
             return;
         };
         let caret = self.tab().map(|tab| tab.cursor_line()).unwrap_or(0);
+        self.toggle_fold(start, end, caret);
+    }
+
+    /// 折叠/展开区块；光标原本落在隐藏范围内时移到起始行。
+    fn toggle_fold(&mut self, start: usize, end: usize, caret: usize) {
         let hide_caret = start < caret && caret < end;
         if let Some(tab) = self.tab_mut() {
-            if let Some(pos) = tab.folds.iter().position(|(s, _)| *s == start) {
+            if let Some(pos) = tab.folds.iter().position(|(from, _)| *from == start) {
                 tab.folds.remove(pos);
             } else {
                 tab.folds.push((start, end));
@@ -4483,51 +4501,51 @@ impl App {
     }
 
     pub fn toggle_fold_at_caret(&mut self) {
-        if !self.markdown_active() {
-            self.toast("仅 Markdown 文件支持标题折叠");
-            return;
-        }
         let caret = self.tab().map(|tab| tab.cursor_line()).unwrap_or(0);
         let ranges = self.fold_ranges();
         if ranges.is_empty() {
-            self.toast("没有可折叠的标题");
+            self.toast("没有可折叠的区块");
             return;
         }
+        // 光标所在行本身可折叠时折它；否则折光标所在的最近一层外层区块
         let target = ranges
             .iter()
-            .find(|(s, e)| *s <= caret && caret < *e)
-            .or_else(|| ranges.iter().find(|(s, _)| *s == caret));
-        let Some((start, end)) = target.copied() else {
-            self.toast("光标不在可折叠的标题范围内");
+            .find(|(start, _)| *start == caret)
+            .or_else(|| {
+                ranges
+                    .iter()
+                    .filter(|(start, end)| *start < caret && caret < *end)
+                    .max_by_key(|(start, _)| *start)
+            })
+            .copied();
+        let Some((start, end)) = target else {
+            self.toast("光标不在可折叠的区块内");
             return;
         };
-        let hide_caret = start < caret && caret < end;
-        if let Some(tab) = self.tab_mut() {
-            if let Some(pos) = tab.folds.iter().position(|(s, _)| *s == start) {
-                tab.folds.remove(pos);
-            } else {
-                tab.folds.push((start, end));
-                if hide_caret {
-                    let offset = tab.doc.buffer.line_start(start);
-                    tab.sel = Selection::new(offset);
-                }
-            }
-        }
-        self.scroll_to_caret();
-        self.invalidate();
+        self.toggle_fold(start, end, caret);
     }
 
-    pub fn fold_all_headings(&mut self) {
-        if !self.markdown_active() {
-            return;
-        }
+    /// 全部折叠：只留最外层区块，光标所在区块折起后光标移到其首行。
+    pub fn fold_all(&mut self) {
         let ranges = self.fold_ranges();
-        if ranges.is_empty() {
-            self.toast("没有可折叠的标题");
+        let top = feather_core::fold::outermost(&ranges);
+        if top.is_empty() {
+            self.toast("没有可折叠的区块");
             return;
         }
+        let caret = self.tab().map(|tab| tab.cursor_line()).unwrap_or(0);
+        let target = top
+            .iter()
+            .filter(|(start, end)| *start < caret && caret < *end)
+            .max_by_key(|(start, _)| *start)
+            .or_else(|| top.iter().find(|(start, _)| *start == caret))
+            .copied();
         if let Some(tab) = self.tab_mut() {
-            tab.folds = ranges;
+            if let Some((start, _)) = target {
+                let offset = tab.doc.buffer.line_start(start);
+                tab.sel = Selection::new(offset);
+            }
+            tab.folds = top;
         }
         self.scroll_to_caret();
         self.invalidate();
@@ -4538,6 +4556,14 @@ impl App {
             tab.folds.clear();
         }
         self.invalidate();
+    }
+
+    /// 缓冲刚被编辑后调用：按编辑量平移折叠区，再对齐到重算的可折叠区间。
+    fn remap_folds(&mut self, edits: &[FoldEdit]) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            feather_core::fold::remap(&mut tab.folds, edits);
+        }
+        self.fold_ranges();
     }
 
     /// 大纲面板：复用命令面板的 Picker 模式，回车跳转到标题/符号。
@@ -4745,7 +4771,7 @@ impl App {
                 self.apply_markdown_format(feather_core::mdformat::FormatKind::Quote)
             }
             CMD_FOLD_TOGGLE => self.toggle_fold_at_caret(),
-            CMD_FOLD_ALL => self.fold_all_headings(),
+            CMD_FOLD_ALL => self.fold_all(),
             CMD_UNFOLD_ALL => self.unfold_all(),
             CMD_OUTLINE => self.open_outline(),
             CMD_COPY_WORD => self.copy_as_word(),
@@ -4886,6 +4912,8 @@ impl App {
         let (caret_line, caret_col) = self.tabs[idx].doc.buffer.line_col(sel.head);
         self.tabs[idx].doc.edit(sel, (0, len), &text);
         self.tabs[idx].doc.undo.clear();
+        // 重新解码等于整篇换文本：折叠区间无从对应，全部展开
+        self.tabs[idx].folds.clear();
         self.tabs[idx].doc.encoding = encoding;
         self.tabs[idx].doc.eol = eol;
         let head = self.tabs[idx].doc.buffer.byte_of_line_col(caret_line, caret_col);
@@ -5599,6 +5627,12 @@ impl App {
                             s.editor.show_line_numbers,
                         ),
                         Self::settings_toggle_row(
+                            "代码折叠",
+                            Some("行号左侧显示折叠三角：Markdown 标题与围栏、代码块、多行括号与注释可折叠"),
+                            SettingId::Folding,
+                            s.editor.folding,
+                        ),
+                        Self::settings_toggle_row(
                             "高亮当前行",
                             Some("突出显示光标所在的行"),
                             SettingId::HighlightCurrent,
@@ -6110,6 +6144,17 @@ impl App {
             SettingId::LineNumbers => {
                 self.settings.editor.show_line_numbers =
                     !self.settings.editor.show_line_numbers;
+                self.persist_settings();
+            }
+            SettingId::Folding => {
+                self.settings.editor.folding = !self.settings.editor.folding;
+                if !self.settings.editor.folding {
+                    // 关闭折叠后不能留下隐藏的行
+                    for tab in &mut self.tabs {
+                        tab.folds.clear();
+                    }
+                }
+                self.invalidate();
                 self.persist_settings();
             }
             SettingId::HighlightCurrent => {
@@ -7920,6 +7965,8 @@ impl App {
         let (caret_line, caret_col) = tab.doc.buffer.line_col(sel.head);
         tab.doc.edit(sel, (0, tab.doc.buffer.len()), &text);
         tab.doc.undo.clear();
+        // 文件已被外部改写：折叠区间无从对应，全部展开
+        tab.folds.clear();
         tab.doc.encoding = decoded.encoding;
         tab.doc.eol = decoded.eol;
         tab.doc.mark_saved(
@@ -9497,14 +9544,22 @@ impl App {
             .map(|x| x / 10.0)
             .unwrap_or(8.0 * self.scale);
         self.gutter_char_w = char_w;
-        let gutter_w = if self.settings.editor.show_line_numbers {
-            char_w * digits as f32 + 16.0 * self.scale
+        // 折叠三角独占一列（位于行号左侧）；关闭折叠时不占宽度。
+        let fold_w = if self.settings.editor.folding {
+            14.0 * self.scale
         } else {
-            8.0 * self.scale
+            0.0
         };
+        let gutter_w = fold_w
+            + if self.settings.editor.show_line_numbers {
+                char_w * digits as f32 + 16.0 * self.scale
+            } else {
+                8.0 * self.scale
+            };
         EditorLayout {
             gutter_left: 0.0,
             gutter_w,
+            fold_w,
             editor_left: gutter_w,
             editor_right,
             editor_top,
@@ -10181,6 +10236,8 @@ pub struct PaintRow {
 pub struct EditorLayout {
     pub gutter_left: f32,
     pub gutter_w: f32,
+    /// 行号槽左侧的折叠三角列宽（关闭折叠时为 0）。
+    pub fold_w: f32,
     pub editor_left: f32,
     pub editor_right: f32,
     pub editor_top: f32,
@@ -10238,74 +10295,19 @@ pub(crate) fn inside(x: f32, y: f32, r: (f32, f32, f32, f32)) -> bool {
     x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
 }
 
-/// 解析 ATX 标题行，返回 `(层级, 标题文本)`。
-fn parse_heading(line: &str) -> Option<(u8, String)> {
-    let trimmed = line.trim_start();
-    let mut level = 0usize;
-    for ch in trimmed.chars() {
-        if ch == '#' && level < 6 {
-            level += 1;
-        } else {
-            break;
-        }
-    }
-    if level == 0 {
-        return None;
-    }
-    let rest = &trimmed[level..];
-    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
-        return None;
-    }
-    Some((level as u8, rest.trim().to_string()))
-}
-
-/// 折叠区之前被隐藏的行数（标题行本身不计入隐藏）。
-fn hidden_before(folds: &[(usize, usize)], line: usize) -> usize {
-    let mut hidden = 0usize;
-    for (start, end) in folds {
-        let body_start = start + 1;
-        if *end <= line {
-            hidden += end.saturating_sub(body_start);
-        } else if body_start < line {
-            hidden += line - body_start;
-        }
-    }
-    hidden
-}
-
-/// 该行是否属于被折叠隐藏的正文（标题行返回 `None`）。
-fn fold_containing(folds: &[(usize, usize)], line: usize) -> Option<(usize, usize)> {
-    folds
+/// 撤销/重做对行号的影响。事务里的 ops 处在「当前缓冲」的坐标：撤销把插入的文本
+/// 换回删除的文本，重做把删除的文本换回插入的文本。
+fn fold_edits_for_history(buf: &Buffer, tx: &Transaction, undo: bool) -> Vec<FoldEdit> {
+    tx.ops
         .iter()
-        .find(|(start, end)| *start < line && line < *end)
-        .copied()
-}
-
-pub(crate) fn visible_count(folds: &[(usize, usize)], line_count: usize) -> usize {
-    let hidden: usize = folds
-        .iter()
-        .map(|(start, end)| end.saturating_sub(start + 1))
-        .sum();
-    line_count.saturating_sub(hidden)
-}
-
-/// 第 `visible` 个可见行对应的真实行号。
-fn line_at_visible(folds: &[(usize, usize)], visible: usize, line_count: usize) -> usize {
-    let mut line = 0usize;
-    let mut remaining = visible;
-    while line < line_count {
-        if let Some((start, end)) = fold_containing(folds, line) {
-            debug_assert!(start <= line);
-            line = end;
-            continue;
-        }
-        if remaining == 0 {
-            return line;
-        }
-        remaining -= 1;
-        line += 1;
-    }
-    line_count.saturating_sub(1)
+        .map(|op| {
+            if undo {
+                FoldEdit::between(buf, (op.start, op.start + op.inserted.len()), &op.removed)
+            } else {
+                FoldEdit::between(buf, (op.start, op.start + op.removed.len()), &op.inserted)
+            }
+        })
+        .collect()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -11324,6 +11326,10 @@ impl App {
             self.append_menu_item(view, CMD_SHOW_INVISIBLES, "显示不可见字符");
             self.append_menu_item(view, CMD_OPEN_TERMINAL, "打开终端");
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+            self.append_menu_item(view, CMD_FOLD_TOGGLE, "折叠/展开当前区块");
+            self.append_menu_item(view, CMD_FOLD_ALL, "全部折叠");
+            self.append_menu_item(view, CMD_UNFOLD_ALL, "全部展开");
+            let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(theme, CMD_THEME_FOLLOW_SYSTEM, "跟随系统深浅色");
             let _ = AppendMenuW(theme, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(theme, CMD_THEME_DARK, "暗色");
@@ -11529,6 +11535,11 @@ impl App {
                 set(id, is_markdown && editable);
             }
             set(CMD_COPY_WORD, is_markdown);
+            // 折叠：无标签页或关闭折叠时置灰。
+            let folding = has_tab && self.settings.editor.folding;
+            set(CMD_FOLD_TOGGLE, folding);
+            set(CMD_FOLD_ALL, folding);
+            set(CMD_UNFOLD_ALL, folding);
             // 查看：Markdown/CSV/JSON 等打开预览窗口，HTML/SVG 交给系统浏览器。
             set(CMD_PREVIEW, native_preview || browser_preview);
             set(CMD_EXPORT_IMAGE, preview_open && native_preview);
