@@ -806,6 +806,37 @@ pub(crate) struct SettingsGeom {
     pub content_h: f32,
 }
 
+/// 命令面板浮层的几何（客户区物理像素）。
+///
+/// 绘制与鼠标命中共用同一份计算，避免面板位置、行高、可见行数
+/// 在两边各写一份后漂移。
+pub(crate) struct PaletteGeom {
+    pub x0: f32,
+    pub y0: f32,
+    pub panel_w: f32,
+    pub panel_h: f32,
+    pub row_h: f32,
+    /// 首行列表的顶部 y（输入框/分隔线之下）。
+    pub rows_y: f32,
+    pub max_rows: usize,
+}
+
+impl PaletteGeom {
+    /// 坐标是否落在面板矩形内。
+    pub(crate) fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x <= self.x0 + self.panel_w && y >= self.y0 && y <= self.y0 + self.panel_h
+    }
+
+    /// `y` 对应的可见列表行号（0-based，相对可见窗口）；不在行区域内返回 `None`。
+    pub(crate) fn row_at(&self, y: f32, rows: usize) -> Option<usize> {
+        if y < self.rows_y {
+            return None;
+        }
+        let row = ((y - self.rows_y) / self.row_h).floor() as usize;
+        (row < rows.min(self.max_rows)).then_some(row)
+    }
+}
+
 /// Ctrl+Tab 最近使用（MRU）顺序（FE-15）。
 ///
 /// `order[0]` 为最近激活的标签页下标；切换命令本身不改变顺序，
@@ -7089,6 +7120,25 @@ impl App {
         self.open_palette_mode(PaletteMode::Commands);
     }
 
+    /// 命令面板浮层的几何；`w` 为客户端宽度（物理像素）。
+    pub(crate) fn palette_geometry(&self, w: f32) -> PaletteGeom {
+        let row_h = 28.0 * self.scale;
+        let max_rows = 12usize;
+        let rows = self.palette.filtered.len().min(max_rows);
+        let panel_w = (560.0 * self.scale).min(w - 40.0);
+        let panel_h = (rows.max(1) as f32) * row_h + 46.0 * self.scale;
+        let y0 = 90.0 * self.scale;
+        PaletteGeom {
+            x0: (w - panel_w) * 0.5,
+            y0,
+            panel_w,
+            panel_h,
+            row_h,
+            rows_y: y0 + 44.0 * self.scale,
+            max_rows,
+        }
+    }
+
     fn open_palette_mode(&mut self, mode: PaletteMode) {
         self.palette.active = true;
         self.palette.mode = mode;
@@ -7459,6 +7509,61 @@ impl App {
             PaletteAction::Snippet(index) => self.insert_snippet(index),
             PaletteAction::PluginUninstall(id) => self.uninstall_plugin(&id),
         }
+        self.invalidate();
+    }
+
+    /// 命令面板内的鼠标点击（点已在面板内）：重命名模式定位输入光标，
+    /// 其余模式点中某行即选中并执行。
+    fn palette_click(&mut self, x: f32, y: f32, shift: bool, geom: &PaletteGeom) {
+        if y < geom.rows_y {
+            if self.palette.mode == PaletteMode::Rename {
+                self.rename_click_caret(x, shift, geom);
+            }
+            return;
+        }
+        let rows = self.palette.filtered.len();
+        let Some(row) = geom.row_at(y, rows) else {
+            return;
+        };
+        // 与绘制一致：可见窗口以选中项为第 5 行为锚。
+        let visible_start = self.palette.selected.saturating_sub(5);
+        if visible_start + row < rows {
+            self.palette.selected = visible_start + row;
+            self.palette_execute();
+        }
+    }
+
+    /// 重命名输入框按点击位置定位光标：取离点击处最近的字符边界；
+    /// Shift+点击保持原锚点以延伸选区。
+    fn rename_click_caret(&mut self, x: f32, shift: bool, geom: &PaletteGeom) {
+        let font = 13.0 * self.scale;
+        let text_x = geom.x0 + 14.0 * self.scale;
+        let text_right = geom.x0 + geom.panel_w - 14.0 * self.scale;
+        let target = (x - text_x).clamp(0.0, (text_right - text_x).max(0.0));
+        let chars: Vec<char> = self.palette.query.chars().collect();
+        let mut prefix = String::new();
+        let mut best = 0usize;
+        let mut best_d = f32::MAX;
+        for i in 0..=chars.len() {
+            let w = self
+                .renderer
+                .measure_text(&prefix, font, Some("Segoe UI"), false)
+                .unwrap_or(0.0);
+            let d = (w - target).abs();
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+            if let Some(&ch) = chars.get(i) {
+                prefix.push(ch);
+            }
+        }
+        self.palette.anchor = if shift {
+            Some(self.palette.anchor.unwrap_or(self.palette.caret))
+        } else {
+            None
+        };
+        self.palette.caret = best;
         self.invalidate();
     }
 
@@ -8865,6 +8970,11 @@ impl App {
         // 任何新的按下都先解除挂起，双击分支按快照恢复。
         let was_armed = std::mem::take(&mut self.text_drag.armed);
         if self.palette.active {
+            let geom = self.palette_geometry(self.window_w);
+            if geom.contains(x, y) {
+                self.palette_click(x, y, shift, &geom);
+                return;
+            }
             // 点击面板外关闭
             self.palette.active = false;
             self.rename_target = None;
@@ -9597,6 +9707,17 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, delta: i32, x: f32, y: f32, shift: bool, ctrl: bool) {
+        // 命令面板是模态浮层：滚轮不穿透到下层文档；在面板内滚动选择项。
+        if self.palette.active {
+            let geom = self.palette_geometry(self.window_w);
+            if geom.contains(x, y) {
+                let step = if delta > 0 { -1 } else if delta < 0 { 1 } else { 0 };
+                if step != 0 {
+                    self.palette_move(step);
+                }
+            }
+            return;
+        }
         if self.nav_pane_visible() && self.nav_pane_hit(x, y) {
             self.on_nav_wheel(delta);
             return;
@@ -12490,5 +12611,31 @@ mod plugin_menu_tests {
         assert_eq!(max_scroll_offset(8.0, 400.0, 300.0), 108.0);
         // 内容远小于视口：不产生负上限。
         assert_eq!(max_scroll_offset(8.0, 100.0, 300.0), 0.0);
+    }
+
+    #[test]
+    fn palette_geometry_hit_tests() {
+        let geom = PaletteGeom {
+            x0: 100.0,
+            y0: 90.0,
+            panel_w: 560.0,
+            panel_h: 130.0, // 3 行 × 28 + 46 头部
+            row_h: 28.0,
+            rows_y: 134.0,
+            max_rows: 12,
+        };
+        // 面板内/外（含边界）。
+        assert!(geom.contains(100.0, 90.0));
+        assert!(geom.contains(380.0, 220.0));
+        assert!(!geom.contains(99.0, 150.0));
+        assert!(!geom.contains(380.0, 89.0));
+        assert!(!geom.contains(380.0, 220.5));
+        // 行区域从输入框/分隔线之下开始。
+        assert_eq!(geom.row_at(134.0, 3), Some(0));
+        assert_eq!(geom.row_at(133.9, 3), None);
+        assert_eq!(geom.row_at(190.0, 3), Some(2));
+        // 超出实际可见行数 / max_rows 都不给行号。
+        assert_eq!(geom.row_at(218.0, 3), None);
+        assert_eq!(geom.row_at(134.0 + 28.0 * 12.0, 20), None);
     }
 }

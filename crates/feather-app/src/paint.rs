@@ -1445,13 +1445,10 @@ impl App {
         let _ = self
             .renderer
             .fill_rect(rect(0.0, 0.0, w, h), 0x88000000);
-        let panel_w = (560.0 * self.scale).min(w - 40.0);
-        let row_h = 28.0 * self.scale;
-        let max_rows = 12usize;
-        let rows = self.palette.filtered.len().min(max_rows);
-        let panel_h = (rows.max(1) as f32) * row_h + 46.0 * self.scale;
-        let x0 = (w - panel_w) * 0.5;
-        let y0 = 90.0 * self.scale;
+        let geom = self.palette_geometry(w);
+        let (panel_w, row_h) = (geom.panel_w, geom.row_h);
+        let rows = self.palette.filtered.len().min(geom.max_rows);
+        let (x0, y0, panel_h) = (geom.x0, geom.y0, geom.panel_h);
         let _ = self.renderer.fill_rect(
             rect(x0, y0, x0 + panel_w, y0 + panel_h),
             theme.menu_bg,
@@ -1583,7 +1580,7 @@ impl App {
                 .copied();
             let Some(idx) = idx else { break };
             let item = &self.palette.items[idx];
-            let ry = y0 + 44.0 * self.scale + row as f32 * row_h;
+            let ry = geom.rows_y + row as f32 * row_h;
             let selected = Some(idx) == self.palette.filtered.get(self.palette.selected).copied();
             if selected {
                 let _ = self.renderer.fill_rect(
