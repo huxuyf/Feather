@@ -69,6 +69,58 @@ fn utf16_prefix(text: &str, units: u32) -> String {
     out
 }
 
+/// 标签栏 / 自绘菜单条文字用的字体（排版宽度按它测量，保证与绘制一致）。
+const TAB_FONT: &str = "Segoe UI";
+
+/// 中间省略的候选串：从头保留 `head` 个字符、从尾保留其余字符，中间用「…」代替。
+/// `drop` 是丢掉的字符数（两侧各至少保留 1 个字符）。
+fn ellipsis_candidate(chars: &[char], drop: usize) -> String {
+    let keep = chars.len() - drop; // 两侧一共保留的字符数
+    let head = (keep + 1) / 2;
+    let mut s: String = chars[..head].iter().collect();
+    s.push('…');
+    s.extend(chars[chars.len() - (keep - head)..].iter());
+    s
+}
+
+/// 长文件名中间省略：保留开头的主体与结尾的扩展名，二分出「删得最少但仍放得下」的
+/// 方案。`measure` 返回排版宽度，返回 `None`（排版失败）视为放不下。
+///
+/// 删掉的字符越多，留下的字符就越少（后一个候选是前一个的子序列），宽度单调不增，
+/// 所以要找的是「能放下的最小可删字符数」。写成「记录最后一个能放下的候选、命中就
+/// 往更大处二分」会反向收敛到删得最多的那个（`S…`），加一个「●」脏标记就能把整个
+/// 文件名截成几乎看不见。
+fn middle_ellipsis_by<F>(label: &str, avail: f32, mut measure: F) -> String
+where
+    F: FnMut(&str) -> Option<f32>,
+{
+    let chars: Vec<char> = label.chars().collect();
+    if chars.len() < 3 {
+        return label.to_string();
+    }
+    let fits = |m: &mut F, s: &str| m(s).map(|w| w <= avail).unwrap_or(false);
+    if fits(&mut measure, label) {
+        return label.to_string();
+    }
+    if !fits(&mut measure, "…") {
+        return String::new();
+    }
+    let mut lo = 1usize; // 原样都放不下，删 0 个（等于原样再插一个「…」）必然也放不下
+    let mut hi = chars.len() - 2; // 两侧至少各留 1 个字符
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let drop = (lo + hi) / 2;
+        let candidate = ellipsis_candidate(&chars, drop);
+        if fits(&mut measure, &candidate) {
+            best = Some(candidate);
+            hi = drop - 1;
+        } else {
+            lo = drop + 1;
+        }
+    }
+    best.unwrap_or_else(|| "…".to_string())
+}
+
 /// 画一个以 (cx, cy) 为中心的「×」（标签页关闭按钮、窗口关闭按钮共用）。
 fn paint_cross(renderer: &mut Renderer, cx: f32, cy: f32, arm: f32, argb: u32, width: f32) {
     let _ = renderer.draw_line_seg(cx - arm, cy - arm, cx + arm, cy + arm, argb, width);
@@ -114,27 +166,32 @@ impl App {
         }
         let _ = self.renderer.fill_rect(rect(0.0, 0.0, w, h), theme.tab_bar_bg);
         let metrics = self.tab_layout();
-        let labels: Vec<(String, bool)> = self
+        // 文件名与状态后缀（脏标记 / 外部修改）分开排版：后缀不参与省略，先给它留位，
+        // 只在剩下的宽度里截文件名。否则加一个「●」就可能把整个名字截成「S…」。
+        let labels: Vec<(String, String, bool)> = self
             .tabs
             .iter()
             .enumerate()
             .map(|(i, tab)| {
                 let name = tab.doc.display_name();
-                let mut label = name;
+                let mut suffix = String::new();
                 if tab.doc.is_dirty() {
-                    label.push_str(" ●");
+                    suffix.push_str(" ●");
                 }
                 if tab.external_conflict || tab.external_missing {
-                    label.push_str(" [外部修改]");
+                    suffix.push_str(" [外部修改]");
                 }
-                (label, i == self.active)
+                (name, suffix, i == self.active)
             })
             .collect();
         let font = 12.5 * self.scale;
         let pad = 12.0 * self.scale;
         let show_close = self.settings.editor.show_tab_close_button;
         for (i, (left, right, active)) in metrics.iter().enumerate() {
-            let label = labels.get(i).map(|(l, _)| l.clone()).unwrap_or_default();
+            let (name, suffix) = labels
+                .get(i)
+                .map(|(n, s, _)| (n.clone(), s.clone()))
+                .unwrap_or_default();
             let bg = if *active {
                 theme.tab_active_bg
             } else {
@@ -147,8 +204,8 @@ impl App {
                 theme.tab_fg
             };
             let ty = (h - font * 1.3) * 0.5;
-            // 文件名在「×」左侧的剩余区域水平居中；放不下时中间省略
-            // （保住扩展名，`very_na…tion.ts`）。
+            // 文件名 + 状态后缀在「×」左侧的剩余区域里整体居中；放不下时只把文件名
+            // 中间省略（保住扩展名，`very_na…tion.ts`），后缀照常显示。
             let text_left = left + pad;
             let text_right = if show_close {
                 right - 26.0 * self.scale
@@ -156,36 +213,41 @@ impl App {
                 right - pad
             };
             let avail = (text_right - text_left).max(10.0);
-            let mut text_w = self
-                .renderer
-                .measure_text(&label, font, None, false)
-                .unwrap_or(0.0);
-            let label = if text_w > avail {
-                let cut = self.middle_ellipsis_label(&label, font, avail);
-                text_w = self
-                    .renderer
-                    .measure_text(&cut, font, None, false)
-                    .unwrap_or(0.0);
-                cut
+            let suffix_w = self.tab_text_width(&suffix, font);
+            let name_avail = (avail - suffix_w).max(10.0);
+            let name = if self.tab_text_width(&name, font) > name_avail {
+                self.middle_ellipsis_label(&name, font, name_avail)
             } else {
-                label
+                name
             };
-            let (tx, max_w) = if text_w <= avail {
-                (text_left + (avail - text_w) * 0.5, text_w.max(10.0))
-            } else {
-                (text_left, avail)
-            };
+            let name_w = self.tab_text_width(&name, font);
+            let total_w = (name_w + suffix_w).min(avail);
+            let tx = text_left + (avail - total_w).max(0.0) * 0.5;
             let _ = self.renderer.draw_text(
-                &label,
+                &name,
                 tx,
                 ty,
                 font,
-                Some("Segoe UI"),
+                Some(TAB_FONT),
                 false,
                 color,
                 &[],
-                max_w,
+                name_w.max(10.0),
             );
+            if !suffix.is_empty() {
+                let sx = tx + name_w;
+                let _ = self.renderer.draw_text(
+                    &suffix,
+                    sx,
+                    ty,
+                    font,
+                    Some(TAB_FONT),
+                    false,
+                    color,
+                    &[],
+                    (text_right - sx).max(1.0),
+                );
+            }
             if *active {
                 let _ = self.renderer.fill_rect(
                     rect(*left, h - 2.0 * self.scale, *right, h),
@@ -377,42 +439,22 @@ impl App {
             .fill_rect(rect(0.0, top + h - 1.0, w, top + h), theme.border);
     }
 
-    /// 长文件名中间省略：保留开头的文件名主体与结尾的扩展名，二分最大可删字符数。
+    /// 标签文字（文件名 / 状态后缀）的排版宽度，与绘制同字体同字号。
+    fn tab_text_width(&mut self, text: &str, font: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.renderer
+            .measure_text(text, font, Some(TAB_FONT), false)
+            .unwrap_or(0.0)
+    }
+
+    /// 长文件名中间省略：保留开头的文件名主体与结尾的扩展名（见 [`middle_ellipsis_by`]）。
     fn middle_ellipsis_label(&mut self, label: &str, font: f32, avail: f32) -> String {
-        let chars: Vec<char> = label.chars().collect();
-        if chars.len() < 3 {
-            return label.to_string();
-        }
-        let mut fits = |s: &str| {
-            self.renderer
-                .measure_text(s, font, None, false)
-                .unwrap_or(f32::MAX)
-                <= avail
-        };
-        if !fits("…") {
-            return String::new();
-        }
-        let mut lo = 0usize;
-        let mut hi = chars.len() - 2; // 两侧至少各留 1 个字符
-        let mut best = "…".to_string();
-        while lo <= hi {
-            let mid = (lo + hi) / 2;
-            let keep = chars.len() - mid;
-            let head = (keep + 1) / 2;
-            let mut s: String = chars[..head].iter().collect();
-            s.push('…');
-            s.extend(chars[chars.len() - (keep - head)..].iter());
-            if fits(&s) {
-                best = s;
-                lo = mid + 1;
-            } else {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            }
-        }
-        best
+        let renderer = &mut self.renderer;
+        middle_ellipsis_by(label, avail, |s| {
+            renderer.measure_text(s, font, Some(TAB_FONT), false).ok()
+        })
     }
 
     fn paint_editor(&mut self, theme: &Theme, _w: f32, h: f32) {
@@ -2471,5 +2513,85 @@ impl App {
         let mut out: String = chars[..lo].iter().collect();
         out.push_str(ell);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ellipsis_candidate, middle_ellipsis_by};
+
+    /// 测试用宽度模型：CJK / 省略号 / 圆点按 12.0，空格 4.0，其余 ASCII 6.0。
+    fn width(s: &str) -> f32 {
+        s.chars()
+            .map(|c| match c {
+                ' ' => 4.0,
+                c if (c as u32) >= 0x2E80 || c == '…' || c == '●' => 12.0,
+                _ => 6.0,
+            })
+            .sum()
+    }
+
+    fn ellipsize(label: &str, avail: f32) -> String {
+        middle_ellipsis_by(label, avail, |s| Some(width(s)))
+    }
+
+    #[test]
+    fn fitting_label_is_untouched() {
+        let label = "SelectAction_视觉规范_v0.1.md";
+        assert_eq!(ellipsize(label, 182.0), label);
+    }
+
+    /// 回归：加上「●」脏标记只多一点宽度，不能把文件名截成几乎看不见。
+    #[test]
+    fn dirty_marker_keeps_the_file_name() {
+        let label = "SelectAction_视觉规范_v0.1.md ●"; // 宽 190，可用 182
+        assert_eq!(ellipsize(&label, 182.0), "SelectAction_…规范_v0.1.md ●");
+    }
+
+    /// 结果必须是「能放下的、删得最少」的那个候选：再少删一个字就放不下。
+    #[test]
+    fn result_is_the_widest_fitting_candidate() {
+        let labels = [
+            "SelectAction_视觉规范_v0.1.md",
+            "SelectAction_视觉规范_v0.1.md ●",
+            "very_long_project_file_name_with_details_v0.1.md ●",
+            "短名字.md",
+            "medium_length_file_name.ts [外部修改]",
+        ];
+        for label in labels {
+            for avail in [30.0, 60.0, 90.0, 120.0, 150.0, 182.0, 250.0, 400.0] {
+                let out = ellipsize(label, avail);
+                if out == label || out == "…" || out.is_empty() {
+                    continue; // 原样放得下，或连「…」都放不下
+                }
+                assert!(width(&out) <= avail, "{label} @ {avail} -> {out}");
+                let chars: Vec<char> = label.chars().collect();
+                let drop = chars.len() + 1 - out.chars().count();
+                let wider = ellipsis_candidate(&chars, drop - 1);
+                assert!(
+                    width(&wider) > avail,
+                    "{label} @ {avail} -> {out}：还能只删 {} 个字（{wider}）",
+                    drop - 1
+                );
+            }
+        }
+    }
+
+    /// 两侧各留至少一个字符；连「…」都放不下时退化为空串，而不是乱截。
+    #[test]
+    fn keeps_one_char_on_each_side() {
+        let label = "SelectAction_视觉规范_v0.1.md ●";
+        let out = ellipsize(label, 120.0); // 宽 190
+        assert!(out.starts_with('S'), "{out}");
+        assert!(out.ends_with('●'), "{out}");
+        assert_eq!(ellipsize(label, 8.0), "");
+    }
+
+    /// 排版失败（measure 返回 None）时当作放不下，不 panic。
+    #[test]
+    fn measure_failure_is_treated_as_overflow() {
+        let label = "SelectAction_视觉规范_v0.1.md ●";
+        let out = middle_ellipsis_by(label, 182.0, |_| None);
+        assert!(out.is_empty(), "{out}");
     }
 }
