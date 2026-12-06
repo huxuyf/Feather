@@ -49,6 +49,8 @@ pub const CMD_OPEN: u16 = 1002;
 pub const CMD_SAVE: u16 = 1003;
 pub const CMD_SAVE_AS: u16 = 1004;
 pub const CMD_CLOSE_TAB: u16 = 1005;
+/// 重命名当前标签页对应的文件（F2）；未落盘时等同另存为。
+pub const CMD_RENAME_TAB: u16 = 1129;
 pub const CMD_EXIT: u16 = 1006;
 pub const CMD_UNDO: u16 = 1010;
 pub const CMD_REDO: u16 = 1011;
@@ -321,6 +323,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_SAVE, key: "file.save", label: "保存", accel: Some("Ctrl+S") },
     CmdDef { id: CMD_SAVE_AS, key: "file.saveAs", label: "另存为…", accel: Some("Ctrl+Shift+S") },
     CmdDef { id: CMD_CLOSE_TAB, key: "file.closeTab", label: "关闭标签页", accel: Some("Ctrl+W") },
+    CmdDef { id: CMD_RENAME_TAB, key: "file.renameTab", label: "重命名文件…", accel: Some("F2") },
     CmdDef { id: CMD_EXIT, key: "file.exit", label: "退出", accel: None },
     CmdDef { id: CMD_UNDO, key: "edit.undo", label: "撤销", accel: Some("Ctrl+Z") },
     CmdDef { id: CMD_REDO, key: "edit.redo", label: "重做", accel: Some("Ctrl+Y") },
@@ -360,7 +363,7 @@ pub const COMMANDS: &[CmdDef] = &[
     CmdDef { id: CMD_PLUGIN_UNINSTALL, key: "plugin.uninstall", label: "卸载插件…", accel: None },
     CmdDef { id: CMD_PLUGIN_LOG, key: "plugin.log", label: "查看插件日志", accel: None },
     CmdDef { id: CMD_PLUGIN_ERRORS, key: "plugin.errors", label: "查看插件加载失败", accel: None },
-    CmdDef { id: CMD_SETTINGS, key: "view.settings", label: "设置…", accel: None },
+    CmdDef { id: CMD_SETTINGS, key: "view.settings", label: "设置…", accel: Some("Ctrl+,") },
     CmdDef { id: CMD_PLUGIN_DIR, key: "view.pluginDir", label: "打开插件目录", accel: None },
     CmdDef { id: CMD_ABOUT, key: "help.about", label: "关于", accel: None },
     CmdDef { id: CMD_FMT_BOLD, key: "edit.bold", label: "粗体", accel: Some("Ctrl+B") },
@@ -4148,16 +4151,19 @@ impl App {
         let folds = tab.folds.clone();
         let vis = line.saturating_sub(hidden_before(&folds, line));
         let y = vis as f32 * line_h;
+        // 文本绘制原点在 editor_top + pad（见 build_paint_rows），滚动量必须同样
+        // 把这块顶部留白算进去，否则滚到最底部时最后一行会被裁掉 pad 高度。
+        let pad = self.edge_padding();
         let mut scroll = tab.scroll_y;
         if self.settings.editor.typewriter_mode {
-            scroll = y + line_h * 0.5 - editor_h * 0.5;
+            scroll = pad + y + line_h * 0.5 - editor_h * 0.5;
         } else if y < scroll {
             scroll = y;
-        } else if y + line_h > scroll + editor_h {
-            scroll = y + line_h - editor_h;
+        } else if pad + y + line_h > scroll + editor_h {
+            scroll = pad + y + line_h - editor_h;
         }
         let total = visible_count(&folds, line_count) as f32 * line_h;
-        let max = (total - editor_h).max(0.0);
+        let max = max_scroll_offset(pad, total, editor_h);
         if let Some(tab) = self.tab_mut() {
             tab.scroll_y = scroll.clamp(0.0, max);
         }
@@ -4758,6 +4764,7 @@ impl App {
             CMD_SAVE => self.save_active(false),
             CMD_SAVE_AS => self.save_active(true),
             CMD_CLOSE_TAB => self.close_tab(self.active),
+            CMD_RENAME_TAB => self.rename_tab(self.active),
             CMD_EXIT => self.request_exit(),
             CMD_UNDO => self.undo(),
             CMD_REDO => self.redo(),
@@ -4844,10 +4851,9 @@ impl App {
             CMD_ABOUT => {
                 self.message(
                     "关于 Feather",
-                    concat!(
-                        "Feather 轻量文本编辑器 ",
-                        env!("CARGO_PKG_VERSION"),
-                        "\nRust + Direct2D 1.1 + DirectWrite\n插件：QuickJS（油猴式 JS）\n\n零遥测 · 单进程 · 无自动更新",
+                    &format!(
+                        "名称：Feather\n描述：轻量文本编辑器\n版本号：{}\n作者：huxuyf",
+                        env!("CARGO_PKG_VERSION")
                     ),
                 );
             }
@@ -9024,9 +9030,10 @@ impl App {
         }
         let line_h = self.line_height();
         let editor_h = self.editor_height(self.window_h);
+        let pad = self.edge_padding();
         let Some(tab) = self.tabs.get(self.active) else { return };
         let visible = visible_count(&tab.folds, tab.doc.buffer.line_count()) as f32;
-        let max = (visible * line_h - editor_h).max(0.0);
+        let max = max_scroll_offset(pad, visible * line_h, editor_h);
         let tab = &mut self.tabs[self.active];
         tab.scroll_y = (tab.scroll_y + amount).clamp(0.0, max);
     }
@@ -9158,8 +9165,8 @@ impl App {
         const CMD_TAB_CLOSE_OTHERS: u16 = 0xE204;
         const CMD_TAB_CLOSE_LEFT: u16 = 0xE205;
         const CMD_TAB_CLOSE_RIGHT: u16 = 0xE206;
-        const CMD_TAB_RENAME: u16 = 0xE207;
-        const CMD_TAB_SAVE_AS: u16 = 0xE208;
+        const CMD_TAB_COPY_FILE: u16 = 0xE208;
+        const CMD_TAB_SAVE_AS: u16 = 0xE209;
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
@@ -9170,6 +9177,9 @@ impl App {
             .and_then(|p| p.parent())
             .map(|p| clean_path(p));
         let full = path.as_ref().map(|p| clean_path(p));
+        // 写 CF_HDROP 前去掉 \\?\ 前缀（资源管理器对 verbatim 路径兼容性差）。
+        let file_path = full.clone().map(PathBuf::from);
+        let can_copy_file = file_path.as_ref().map(|p| p.exists()).unwrap_or(false);
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
@@ -9188,7 +9198,8 @@ impl App {
                 index + 1 < self.tabs.len(),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append("重命名(&M)", CMD_TAB_RENAME, true);
+            append("复制文件", CMD_TAB_COPY_FILE, can_copy_file);
+            append("重命名(&M)\tF2", CMD_RENAME_TAB, true);
             append("另存为(&A)...", CMD_TAB_SAVE_AS, true);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append("复制文件名(&N)", CMD_TAB_COPY_NAME, true);
@@ -9222,11 +9233,18 @@ impl App {
                         feather_win::clipboard_set_text(&full);
                     }
                 }
+                CMD_TAB_COPY_FILE => {
+                    if let Some(file) = file_path {
+                        if !feather_win::clipboard_set_files(std::slice::from_ref(&file)) {
+                            self.toast("复制文件失败：文件不存在或剪贴板被占用");
+                        }
+                    }
+                }
                 CMD_TAB_CLOSE => self.close_tab(index),
                 CMD_TAB_CLOSE_OTHERS => self.close_tabs_except(index),
                 CMD_TAB_CLOSE_LEFT => self.close_tabs_left(index),
                 CMD_TAB_CLOSE_RIGHT => self.close_tabs_right(index),
-                CMD_TAB_RENAME => self.rename_tab(index),
+                CMD_RENAME_TAB => self.rename_tab(index),
                 CMD_TAB_SAVE_AS => self.save_tab(index, true, false),
                 _ => {}
             }
@@ -9357,6 +9375,7 @@ impl App {
         let line_h = self.line_height();
         let amount = -(delta as f32 / 120.0) * line_h * 3.0;
         let editor_h = self.editor_height(self.window_h);
+        let pad = self.edge_padding();
         let layout = self.editor_layout();
         if self.settings.editor.word_wrap {
             let width = (layout.editor_right - layout.text_left - self.edge_padding()).max(40.0);
@@ -9365,7 +9384,7 @@ impl App {
             let line_count = tab.doc.buffer.line_count();
             let visible = visible_count(&tab.folds, line_count) as f32;
             let total = visible * line_h;
-            let max = (total - editor_h).max(0.0);
+            let max = max_scroll_offset(pad, total, editor_h);
             let horizontal = shift;
             let current_x = tab.scroll_x;
             let current_y = tab.scroll_y;
@@ -9802,7 +9821,8 @@ impl App {
         }
         let line_h = self.line_height();
         let wrap = self.settings.editor.word_wrap;
-        let total_h = self.scroll_content_height();
+        // 内容高度加上顶部留白：滚到底时最后一行要能完整露出（与滚动钳制一致）。
+        let total_h = self.scroll_content_height() + self.edge_padding();
         if total_h <= viewport + 0.5 {
             return None;
         }
@@ -9908,7 +9928,7 @@ impl App {
                 guard += 1;
             }
             let block = self.line_block_height(idx, line.min(line_count.saturating_sub(1)), width);
-            let max_off = (block - viewport).max(0.0);
+            let max_off = max_scroll_offset(self.edge_padding(), block, viewport);
             let off = (target - acc).clamp(0.0, max_off);
             if let Some(tab) = self.tabs.get_mut(idx) {
                 tab.wrap_top = line.min(line_count.saturating_sub(1));
@@ -10124,6 +10144,7 @@ impl App {
         }
         let line_count = self.tabs[idx].doc.buffer.line_count();
         let editor_h = self.editor_height(self.window_h);
+        let pad = self.edge_padding();
         let top_limit = line_count.saturating_sub(1);
         let folds = self.tabs[idx].folds.clone();
         let mut top = self.tabs[idx].wrap_top.min(top_limit);
@@ -10150,7 +10171,7 @@ impl App {
         }
         if top == top_limit {
             let block = self.line_block_height(idx, top, width);
-            off = off.min((block - editor_h).max(0.0));
+            off = off.min(max_scroll_offset(pad, block, editor_h));
         }
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.wrap_top = top;
@@ -10166,6 +10187,8 @@ impl App {
         let width = self.wrap_text_width();
         let line_h = self.line_height();
         let editor_h = self.editor_height(self.window_h);
+        // 绘制原点含顶部留白 pad（见 build_paint_rows），可见性判断与上限同样计入。
+        let pad = self.edge_padding();
         let line_count = self.tabs[idx].doc.buffer.line_count();
         let folds = self.tabs[idx].folds.clone();
         let (line, row, _x) = self.caret_visual(idx, width);
@@ -10196,28 +10219,28 @@ impl App {
         } else if l < line {
             top = line;
             off = if self.settings.editor.typewriter_mode {
-                (row_y - (editor_h * 0.5 - line_h * 0.5)).max(0.0)
+                (pad + row_y - (editor_h * 0.5 - line_h * 0.5)).max(0.0)
             } else {
                 row_y
             };
         } else {
             let caret_top = y + row_y;
             if self.settings.editor.typewriter_mode {
-                off += caret_top + line_h * 0.5 - editor_h * 0.5;
+                off += pad + caret_top + line_h * 0.5 - editor_h * 0.5;
                 if off < 0.0 {
                     off = 0.0;
                 }
-            } else if caret_top < 0.0 {
+            } else if pad + caret_top < 0.0 {
                 off += caret_top;
-            } else if caret_top + line_h > editor_h {
-                off += caret_top + line_h - editor_h;
+            } else if pad + caret_top + line_h > editor_h {
+                off += pad + caret_top + line_h - editor_h;
             }
             if off < 0.0 {
                 top = line;
                 off = row_y;
             }
             let block = self.line_block_height(idx, top, width);
-            let max_off = (block - editor_h).max(0.0);
+            let max_off = max_scroll_offset(pad, block, editor_h);
             off = off.min(max_off).max(0.0);
         }
         if let Some(tab) = self.tabs.get_mut(idx) {
@@ -10349,7 +10372,10 @@ impl App {
         let total_visible = visible_count(&folds, line_count).max(1);
         let (line, text_x) = {
             let tab = &self.tabs[idx];
-            let vis = ((y - layout.editor_top + tab.scroll_y) / line_h).floor() as isize;
+            // 行绘制原点比 editor_top 多出顶部留白 pad，命中换算要同样减掉，
+            // 否则点在行下半部分会落到下一行。
+            let pad = self.edge_padding();
+            let vis = ((y - layout.editor_top - pad + tab.scroll_y) / line_h).floor() as isize;
             let vis = vis.clamp(0, (total_visible as isize) - 1) as usize;
             let line = line_at_visible(&folds, vis, line_count);
             (line, x - layout.text_left + tab.scroll_x)
@@ -10725,6 +10751,12 @@ fn normalize_eol(text: &str, eol: &str) -> String {
     } else {
         unified.replace('\n', eol)
     }
+}
+
+/// 竖向滚动的最大偏移。绘制行从 `editor_top + pad` 开始（见 build_paint_rows），
+/// 所以内容高度要加上顶部留白；否则滚到底时最后一行会被裁掉 pad 高度。
+pub(crate) fn max_scroll_offset(pad: f32, content: f32, viewport: f32) -> f32 {
+    (pad + content - viewport).max(0.0)
 }
 
 pub fn prev_char_boundary(buf: &feather_core::Buffer, offset: usize) -> usize {
@@ -11677,9 +11709,9 @@ impl App {
             self.append_menu_item(view, CMD_PREVIEW, "预览");
             self.append_menu_item(view, CMD_WORD_WRAP, "自动换行");
             self.append_menu_item(view, CMD_LINE_NUMBERS, "显示行号");
+            self.append_menu_item(view, CMD_NAV_PANE, "导航窗格");
             self.append_menu_item(view, CMD_TITLE_BAR, "标题栏");
             self.append_menu_item(view, CMD_TAB_BAR, "标签栏");
-            self.append_menu_item(view, CMD_NAV_PANE, "导航窗格");
             self.append_menu_item(view, CMD_STATUS_BAR, "状态栏");
             let _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
             self.append_menu_item(view, CMD_ZOOM_IN, "放大");
@@ -12125,5 +12157,51 @@ mod plugin_menu_tests {
         assert_eq!(accel("view.zoomIn"), "Ctrl+=");
         assert_eq!(accel("view.zoomOut"), "Ctrl+-");
         assert_eq!(accel("view.zoomReset"), "Ctrl+0");
+    }
+
+    #[test]
+    fn settings_command_binds_ctrl_comma() {
+        // 「选项 → 设置」默认 Ctrl+,（逗号走 OEM 键 0xBC）。
+        let def = COMMANDS
+            .iter()
+            .find(|d| d.key == "view.settings")
+            .expect("view.settings 命令应存在");
+        assert_eq!(def.id, CMD_SETTINGS);
+        let combo = parse_keybinding(def.accel.expect("默认加速键应为 Ctrl+,"))
+            .expect("Ctrl+, 应可解析");
+        assert_eq!(combo.vk, 0xBC);
+        assert!(combo.ctrl && !combo.shift && !combo.alt);
+    }
+
+    #[test]
+    fn close_tab_and_rename_have_expected_accels() {
+        // 关闭标签页沿用 Ctrl+W；重命名文件新增 F2，且两者组合不冲突。
+        let find = |key: &str| {
+            COMMANDS
+                .iter()
+                .find(|d| d.key == key)
+                .unwrap_or_else(|| panic!("{key} 命令应存在"))
+        };
+        let close = find("file.closeTab");
+        assert_eq!(close.id, CMD_CLOSE_TAB);
+        let close_combo = parse_keybinding(close.accel.expect("Ctrl+W")).expect("应可解析");
+        assert_eq!(close_combo.vk, 0x57);
+        assert!(close_combo.ctrl && !close_combo.shift && !close_combo.alt);
+
+        let rename = find("file.renameTab");
+        assert_eq!(rename.id, CMD_RENAME_TAB);
+        let rename_combo = parse_keybinding(rename.accel.expect("F2")).expect("F2 应可解析");
+        assert_eq!(rename_combo.vk, 0x71);
+        assert!(!rename_combo.ctrl && !rename_combo.shift && !rename_combo.alt);
+    }
+
+    #[test]
+    fn max_scroll_offset_accounts_for_top_padding() {
+        // 内容与视口等高时，顶部留白仍会遮住最后一行的一部分，必须允许滚动 pad。
+        assert_eq!(max_scroll_offset(8.0, 300.0, 300.0), 8.0);
+        // 正常溢出：内容 + pad 减视口。
+        assert_eq!(max_scroll_offset(8.0, 400.0, 300.0), 108.0);
+        // 内容远小于视口：不产生负上限。
+        assert_eq!(max_scroll_offset(8.0, 100.0, 300.0), 0.0);
     }
 }

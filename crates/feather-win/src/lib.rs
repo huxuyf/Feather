@@ -12,7 +12,10 @@ pub mod window;
 pub use assoc::{
     apply_association, association_prog_id, notify_associations_changed, remove_association,
 };
-pub use clipboard::{clipboard_get_text, clipboard_has_text, clipboard_set_html, clipboard_set_text};
+pub use clipboard::{
+    clipboard_get_text, clipboard_has_text, clipboard_set_files, clipboard_set_html,
+    clipboard_set_text,
+};
 pub use dialog::{open_file_dialog, save_file_dialog, save_file_dialog_in};
 pub use fileio::atomic_write;
 pub use image::{clipboard_has_image, clipboard_image_to_png};

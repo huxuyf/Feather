@@ -15,7 +15,7 @@ members = [
 version = "0.7.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-authors = ["Feather contributors"]
+authors = ["huxuyf"]
 repository = "https://github.com/feather-editor/feather"
 
 [profile.release]

@@ -5,7 +5,7 @@ use feather_render::{Renderer, Theme};
 use feather_syntax::Style;
 use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
 
-use crate::app::{inside, App, PaintRow, SettingsGeom, SettingsRowGeom};
+use crate::app::{inside, max_scroll_offset, App, PaintRow, SettingsGeom, SettingsRowGeom};
 use crate::types::{CaptureTarget, Focus, SettingControl, SettingRow, SettingsPage};
 
 // 设置界面固定采用浅色，与 fly-island 设置窗口的视觉语言保持一致。
@@ -1092,7 +1092,8 @@ impl App {
                 feather_core::fold::visible_count(&self.tabs[active].folds, line_count);
             let total = visible as f32 * line_h;
             let editor_h = (layout.editor_bottom - layout.editor_top).max(1.0);
-            let max = (total - editor_h).max(0.0);
+            // 行绘制从 editor_top + pad 开始，滚动上限要把顶部留白算进去。
+            let max = max_scroll_offset(pad, total, editor_h);
             let clamped = self.tabs[active].scroll_y.clamp(0.0, max);
             if (self.tabs[active].scroll_y - clamped).abs() > 0.1 {
                 self.tabs[active].scroll_y = clamped;

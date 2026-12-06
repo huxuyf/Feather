@@ -26,7 +26,7 @@ fn main() {
     let _ = writeln!(rc, "  BEGIN");
     let _ = writeln!(rc, "    BLOCK \"040904b0\""); // 英语(美国) + Unicode
     let _ = writeln!(rc, "    BEGIN");
-    let _ = writeln!(rc, "      VALUE \"CompanyName\", \"Feather contributors\"");
+    let _ = writeln!(rc, "      VALUE \"CompanyName\", \"huxuyf\"");
     let _ = writeln!(rc, "      VALUE \"FileDescription\", \"Feather lightweight text editor\"");
     let _ = writeln!(rc, "      VALUE \"FileVersion\", \"{version}\"");
     let _ = writeln!(rc, "      VALUE \"InternalName\", \"feather\"");
