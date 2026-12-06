@@ -16,19 +16,18 @@
 // 偏移单位为 UTF-8 字节（docs/plugin-api.md），行内容一律通过 getLine 读取，
 // 避免把字节偏移误当成 JS 字符串下标。
 
-function charBytes(c) {
-  // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点
-  // 「（）、，」等）仍是 3 字节，一并记 0 会让行块选区端点偏左。
-  return c >= 0xd800 && c <= 0xdbff ? 4
-       : c >= 0xdc00 && c <= 0xdfff ? 0
-       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
-}
-
-function utf8Len(s) {
+// UTF-8 字节长度：权威实现在宿主（feather.byteLength，API 1.3）；
+// 旧宿主没有该成员时按同一口径退回本地实现（只为兼容，别另写换算逻辑）。
+var byteLength = (feather && feather.byteLength) || function (s) {
   let n = 0;
-  for (let i = 0; i < s.length; i++) n += charBytes(s.charCodeAt(i));
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点
+    // 「（）、，」等）仍是 3 字节，一并记 0 会让行块选区端点偏左。
+    n += c >= 0xd800 && c <= 0xdbff ? 4 : c >= 0xdc00 && c <= 0xdfff ? 0 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  }
   return n;
-}
+};
 
 function context() {
   let sel = editor.getSelection();
@@ -65,7 +64,7 @@ function replaceBlock(ctx, first, last, out) {
   const trailing = last + 1 < ctx.lines.length ? ctx.eol : "";
   const text = out.join(ctx.eol) + trailing;
   editor.replaceRange(start, end, text);
-  editor.setSelection(start, start + utf8Len(text));
+  editor.setSelection(start, start + byteLength(text));
 }
 
 function firstNumber(line) {

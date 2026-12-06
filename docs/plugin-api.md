@@ -1,8 +1,8 @@
-# Feather 插件 API v1.2
+# Feather 插件 API v1.3
 
 Feather 插件是「油猴式」JavaScript：一个 `.js` 文件（或含 `plugin.json` 的目录）放进插件目录即可加载。脚本运行在与 UI 隔离的 QuickJS 沙箱中，默认没有任何宿主能力；只有清单里 `@grant` 声明的能力才可用。
 
-- 当前宿主 API 版本：`1.2`（脚本内可读 `feather.apiVersion`）
+- 当前宿主 API 版本：`1.3`（脚本内可读 `feather.apiVersion`；1.3 起提供 `feather.byteLength` / `feather.byteIndexOf`）
 - 插件用 `@api` 声明最低要求；要求高于宿主的插件不会加载，错误显示在「设置 → 插件 → 诊断 → 查看插件加载失败」
 - 执行模型：每个插件独占 Runtime + Context，全部 JS 在独立 Host 线程运行；UI 线程在帧边界批量应用插件产生的操作
 - 同步 / 异步：读取类 API 同步返回快照；写入类 API 立即返回 `Promise`，操作排队到本命令结束后由 UI 线程应用
@@ -143,9 +143,15 @@ events.on("beforeSave", function (ev) {
 
 ## API
 
-位置单位：**UTF-8 字节偏移（0-based）**；同时提供 `pos(line, col)` / `lineOf(offset)` 做行列与偏移互转（均按 UTF-8 字节累加，非 ASCII 文本安全）：`pos(line, col)` 的 `col` 是行内 JS 字符下标，返回该位置的字节偏移；`lineOf(offset)` 的 `offset` 是字节偏移，返回行号。注意 JS 字符串的 `.length`/`slice` 按 UTF-16 码元计，与字节偏移不相等，不要把字节偏移直接用于 `getText()` 结果的切片——用 `pos`/`lineOf`/`getLine` 换算。
+位置单位：**UTF-8 字节偏移（0-based）**。字节偏移与 JS 下标的互转一律用宿主提供的换算函数，别自己发明：
 
-插件若自己逐字符累加字节宽，只应把**代理区**（`D800`–`DFFF`）特殊化：高位代理记 4、低位代理记 0。按 `c >= 0xdc00` 一律记 0 是错的——码点 ≥ `U+DC00` 的普通 BMP 字符（全角标点「（）、，」、半角片假名、CJK 兼容表意等）都是 3 字节；少算会让累计字节数短缺，字节偏移换算走过头，选区靠近文档尾部时切片直接变空，插件把空结果写回选区、毁掉选中内容。
+- `pos(line, col)` / `lineOf(offset)`：行列 ↔ 字节偏移互转（均按 UTF-8 字节累加，非 ASCII 文本安全）。`pos(line, col)` 的 `col` 是行内 JS 字符下标，返回该位置的字节偏移；`lineOf(offset)` 的 `offset` 是字节偏移，返回行号。
+- `feather.byteLength(s)`：JS 字符串的 UTF-8 字节长度。
+- `feather.byteIndexOf(s, offset)`：字节偏移 → 可传给 `s.slice`/`s.substr` 的 JS 下标；偏移超出长度时钳到末尾，落在 4 字节字符（emoji 等代理对）内部时贴到该字符之后，不会切出孤立代理。
+
+注意 JS 字符串的 `.length`/`slice` 按 UTF-16 码元计，与字节偏移不相等，不要把字节偏移直接用于 `getText()` 结果的切片。
+
+插件若自己逐字符累加字节宽（例如宿主 API < 1.3 时的兜底），只应把**代理区**（`D800`–`DFFF`）特殊化：高位代理记 4、低位代理记 0。按 `c >= 0xdc00` 一律记 0 是错的——码点 ≥ `U+DC00` 的普通 BMP 字符（全角标点「（）、，」、半角片假名、CJK 兼容表意等）都是 3 字节；少算会让累计字节数短缺，字节偏移换算走过头，选区靠近文档尾部时切片直接变空，插件把空结果写回选区、毁掉选中内容。
 
 | 对象 | 成员 | 同步性 |
 |-|-|-|
@@ -160,7 +166,7 @@ events.on("beforeSave", function (ev) {
 | `formatters` | `register(spec)`、`unregister(id)` | 同步（尚未接入格式化流程） |
 | `syntax` | `registerRules(language, rules)` | 同步（尚未接入高亮流程） |
 | `console` | `log/info/warn/error` | 同步，输出到状态栏与插件日志 |
-| 全局 | `feather.apiVersion`、`feather.version`、`pos(line, col)`、`lineOf(offset)` | 同步 |
+| 全局 | `feather.apiVersion`、`feather.version`、`feather.byteLength(s)`、`feather.byteIndexOf(s, offset)`、`pos(line, col)`、`lineOf(offset)` | 同步 |
 
 ### editor 读写
 

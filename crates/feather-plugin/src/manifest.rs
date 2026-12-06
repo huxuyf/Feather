@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// 当前宿主实现的插件 API 版本。插件用 `@api` 声明最低要求。
-pub const API_VERSION: &str = "1.2";
+/// 1.3：新增 `feather.byteLength` / `feather.byteIndexOf`（UTF-8 字节宽换算）。
+pub const API_VERSION: &str = "1.3";
 
 /// 插件命令在界面中的去处。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

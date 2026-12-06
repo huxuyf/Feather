@@ -9,23 +9,29 @@
 // @order       101
 // ==/FeatherPlugin==
 
-// 行内「JS 下标 → UTF-8 字节偏移」映射（getCursor 偏移单位为字节；
-// 数字与前缀均为 ASCII，但行首可能含多字节字符，须按字节宽换算）。
-function byteMap(line) {
-  const starts = [];
-  let b = 0;
-  for (let i = 0; i < line.length; i++) {
-    starts[i] = b;
-    const c = line.charCodeAt(i);
-    // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点等）
-    // 仍是 3 字节，一并记 0 会让行内字节偏移偏左、改错位置。
-    b += c >= 0xd800 && c <= 0xdbff ? 4
-       : c >= 0xdc00 && c <= 0xdfff ? 0
-       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+// getCursor / getLine 的偏移口径不同：光标是字节偏移，行内容按 JS 下标取。
+// 字节宽换算用宿主提供的 feather.byteLength / feather.byteIndexOf（API 1.3）；
+// 旧宿主没有这两个成员时按同一口径退回本地实现（只为兼容，别另写换算逻辑）。
+var byteLength = (feather && feather.byteLength) || function (s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点等）仍 3 字节。
+    n += c >= 0xd800 && c <= 0xdbff ? 4 : c >= 0xdc00 && c <= 0xdfff ? 0 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
   }
-  starts[line.length] = b;
-  return starts;
-}
+  return n;
+};
+var byteIndexOf = (feather && feather.byteIndexOf) || function (s, byte) {
+  let b = 0, i = 0;
+  while (i < s.length && b < byte) {
+    const c = s.charCodeAt(i);
+    b += c >= 0xd800 && c <= 0xdbff ? 4 : c >= 0xdc00 && c <= 0xdfff ? 0 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    i++;
+  }
+  // 4 字节字符的低位代理字节宽为 0，上面的循环会在半个代理对处停下，补跳过去。
+  while (i < s.length && s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff) i++;
+  return i;
+};
 
 function findNumber(line, cj) {
   const isD = (ch) => ch >= "0" && ch <= "9";
@@ -60,14 +66,9 @@ function bump(delta) {
   const ln = lineOf(cursor);
   const lineStart = pos(ln, 0);
   const line = editor.getLine(ln);
-  const starts = byteMap(line);
-  const rel = cursor - lineStart;
-  if (rel < 0 || rel > starts[line.length]) return false;
-  let lo = 0, hi = line.length;              // 字节偏移 → JS 下标（二分）
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (starts[mid] < rel) lo = mid + 1; else hi = mid;
-  }
+  const rel = cursor - lineStart;            // 行内字节偏移
+  if (rel < 0 || rel > byteLength(line)) return false;
+  const lo = byteIndexOf(line, rel);         // 字节偏移 → JS 下标
   const m = findNumber(line, lo);
   if (!m) { status.set("increment-number", "未找到数字"); return false; }
   const digits = line.slice(m.s, m.e);
@@ -82,10 +83,10 @@ function bump(delta) {
   if (upper) body = body.toUpperCase();
   body = body.padStart(digits.length, "0");  // 前导零保持宽度
   const text = (next < 0 ? "-" : "") + m.prefix + body;
-  const from = lineStart + starts[m.s];
-  const to = lineStart + starts[m.e];
+  const from = lineStart + byteLength(line.slice(0, m.s));
+  const to = lineStart + byteLength(line.slice(0, m.e));
   editor.replaceRange(from, to, text);
-  editor.setSelection(from, from + text.length);
+  editor.setSelection(from, from + byteLength(text));
   return true;
 }
 

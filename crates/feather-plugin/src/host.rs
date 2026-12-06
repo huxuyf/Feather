@@ -973,7 +973,39 @@ const PRELUDE: &str = r#"
   var __grant = new Set(__GRANTS__);
   var __perm = function (cond, name) { if (!cond) throw new Error("PermissionError: " + name); };
 
-  globalThis.feather = { apiVersion: "__API_VERSION__", version: "__APP_VERSION__" };
+  // UTF-8 字节宽换算的权威实现：插件一律经 feather.byteLength / feather.byteIndexOf
+  // 复用，不要再各自抄一份（曾因抄错一处，6 个插件的偏移换算同时出错）。
+  // 只把代理区（D800–DFFF）特殊化：高位代理记 4、低位代理记 0；码点 ≥ U+DC00 的
+  // 普通 BMP 字符（全角标点「（）、，」、半角片假名、CJK 兼容表意等）都是 3 字节，
+  // 按 `c >= 0xdc00` 一并记 0 会让累计字节数短缺、换算走过头（切片越界变空）。
+  var __charBytes = function (c) {
+    return c >= 0xd800 && c <= 0xdbff ? 4
+         : c >= 0xdc00 && c <= 0xdfff ? 0
+         : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+  };
+  var __byteLen = function (s) {
+    var b = 0;
+    for (var i = 0; i < s.length; i++) b += __charBytes(s.charCodeAt(i));
+    return b;
+  };
+  // 字节偏移 → 该处的 JS 下标（偏移超出长度时钳到末尾）。
+  var __byteIndexOf = function (s, byte) {
+    var b = 0, i = 0;
+    while (i < s.length && b < byte) { b += __charBytes(s.charCodeAt(i)); i++; }
+    // 4 字节字符（代理对）的低位代理字节宽为 0，上面的循环会在半个代理对处停下；
+    // 补跳过去，避免切出孤立代理（切片/替换把 emoji 劈成乱码）。
+    while (i < s.length && s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff) i++;
+    return i;
+  };
+
+  globalThis.feather = {
+    apiVersion: "__API_VERSION__",
+    version: "__APP_VERSION__",
+    // UTF-8 字节长度（JS 字符串的 .length 是 UTF-16 码元数，非 ASCII 时不同）。
+    byteLength: function (s) { return __byteLen(String(s)); },
+    // 字节偏移 → JS 下标，供 getText()/getLine() 结果的切片换算。
+    byteIndexOf: function (s, offset) { return __byteIndexOf(String(s), Number(offset) || 0); }
+  };
 
   globalThis.editor = {
     getText: function () { __perm(__grant.has("editor.read"), "editor.read"); return __snap.text; },
@@ -1107,19 +1139,7 @@ const PRELUDE: &str = r#"
   };
 
   // 快照偏移单位是 UTF-8 字节（docs/plugin-api.md），JS 字符串的 .length 是
-  // UTF-16 码元数，两者对非 ASCII 文本不相等；行列换算必须按字节宽累加。
-  var __byteLen = function (s) {
-    var b = 0;
-    for (var i = 0; i < s.length; i++) {
-      var c = s.charCodeAt(i);
-      // 只把代理区（D800–DFFF）特殊化：码点 ≥ U+DC00 的普通 BMP 字符（全角标点
-      // 「（）、，」、半角片假名、CJK 兼容表意等）仍是 3 字节，不能一并记 0。
-      b += c >= 0xd800 && c <= 0xdbff ? 4
-         : c >= 0xdc00 && c <= 0xdfff ? 0
-         : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
-    }
-    return b;
-  };
+  // UTF-16 码元数，两者对非 ASCII 文本不相等；行列换算按 __byteLen 累加。
   // pos(line, col)：col 为行内 JS 字符下标，返回该位置的字节偏移。
   globalThis.pos = function (line, col) {
     let off = 0;
@@ -1368,6 +1388,61 @@ commands.register("probe", function () {
             msg.as_deref(),
             Some("pos01=3 pos10=13 line12=0 line13=1"),
             "pos/lineOf 应按 UTF-8 字节计（错误换算会得到 pos10=7）"
+        );
+        host.shutdown();
+    }
+
+    /// `feather.byteLength` / `feather.byteIndexOf` 是插件换算字节偏移的唯一出处
+    /// （旧宿主没有时插件退回同口径本地实现，见插件目录里的兜底分支）。
+    /// 覆盖全角字符（3 字节）、emoji（代理对 4 字节）与超界钳制。
+    #[test]
+    fn feather_byte_helpers_count_utf8_bytes() {
+        let (dir, storage) = temp_plugin(
+            "byte-helpers",
+            r#"// ==FeatherPlugin==
+// @id demo-helpers
+// @name Helpers
+// @grant ui.notify
+// ==/FeatherPlugin==
+commands.register("probe", function () {
+  if (typeof feather.byteLength !== "function" || typeof feather.byteIndexOf !== "function") {
+    throw new Error("feather.byteLength / feather.byteIndexOf 未提供");
+  }
+  const s = "（中文）ab";      // 3+3+3+3+1+1 = 14 字节
+  const e = "🙂a";             // 代理对 4 字节 + 1
+  ui.notify("len=" + feather.byteLength(s)
+    + " i3=" + feather.byteIndexOf(s, 3)
+    + " i12=" + feather.byteIndexOf(s, 12)
+    + " i14=" + feather.byteIndexOf(s, 14)
+    + " clamp=" + feather.byteIndexOf(s, 999)
+    + " emoji=" + feather.byteLength(e) + "/" + feather.byteIndexOf(e, 4)
+    + " mid=" + feather.byteIndexOf(e, 2));
+});
+"#,
+        );
+        let mut host = PluginHost::spawn(vec![dir], storage, 16, 2000);
+        wait_loaded(&host);
+        host.execute("demo-helpers", "probe", PluginSnapshot::default());
+        let mut msg = None;
+        for _ in 0..100 {
+            for event in host.poll() {
+                if let HostEvent::Ops { ops, .. } = event {
+                    if let Some(PluginOp::Notify { msg: m, .. }) =
+                        ops.into_iter().find(|op| matches!(op, PluginOp::Notify { .. }))
+                    {
+                        msg = Some(m);
+                    }
+                }
+            }
+            if msg.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            msg.as_deref(),
+            Some("len=14 i3=1 i12=4 i14=6 clamp=6 emoji=5/2 mid=2"),
+            "feather.byteLength / byteIndexOf 的字节口径不对"
         );
         host.shutdown();
     }

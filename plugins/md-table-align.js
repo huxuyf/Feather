@@ -10,19 +10,21 @@
 // 偏移单位为 UTF-8 字节（docs/plugin-api.md）：getSelection 返回字节偏移，
 // JS 字符串的 slice 按 UTF-16 码元计，须先换算再切片。
 // 列宽按显示宽度（CJK/全角记 2 列）；`\|` 转义不拆列；分隔行按内容探测。
-function charBytes(c) {
-  // 只把代理区（D800–DFFF）特殊化。码点 ≥ U+DC00 的普通 BMP 字符（全角标点
-  // 「（）、，」、半角片假名、CJK 兼容表意等）仍是 3 字节，若一并记 0，
-  // 累计字节数会短缺，选区起点会被推到文末、切片变空（整张表被写成「|     |」）。
-  return c >= 0xd800 && c <= 0xdbff ? 4
-       : c >= 0xdc00 && c <= 0xdfff ? 0
-       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
-}
-function byteIndex(s, byte) {
+// 字节偏移 → JS 下标：权威实现在宿主（feather.byteIndexOf，API 1.3）；
+// 旧宿主没有该成员时按同一口径退回本地实现（只为兼容，别另写换算逻辑）。
+var byteIndexOf = (feather && feather.byteIndexOf) || function (s, byte) {
   let b = 0, i = 0;
-  while (i < s.length && b < byte) { b += charBytes(s.charCodeAt(i)); i++; }
+  while (i < s.length && b < byte) {
+    const c = s.charCodeAt(i);
+    // 只把代理区（D800–DFFF）特殊化：码点 ≥ U+DC00 的普通 BMP 字符（全角标点
+    // 「（）、，」、半角片假名、CJK 兼容表意等）仍是 3 字节；一并记 0 会短缺。
+    b += c >= 0xd800 && c <= 0xdbff ? 4 : c >= 0xdc00 && c <= 0xdfff ? 0 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    i++;
+  }
+  // 4 字节字符的低位代理字节宽为 0，上面的循环会在半个代理对处停下，补跳过去。
+  while (i < s.length && s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff) i++;
   return i;
-}
+};
 // 显示宽度（近似）：CJK 相关区段记 2 列，其余记 1。
 function dispLen(s) {
   let w = 0;
@@ -77,7 +79,7 @@ commands.register("md-table-align", function () {
     return;
   }
   const all = editor.getText();
-  const text = all.slice(byteIndex(all, sel.start), byteIndex(all, sel.end));
+  const text = all.slice(byteIndexOf(all, sel.start), byteIndexOf(all, sel.end));
   const eol = editor.eol();
   // 选区以换行结尾时 split 会多出一个空行，去掉并在输出末尾补回换行。
   const endsWithEol = /(\r\n|\n|\r)$/.test(text);

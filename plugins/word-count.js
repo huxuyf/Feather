@@ -21,18 +21,21 @@ var cachedWords = 0;             // 缓存的全文词数（同一文档的 curs
 var cachedKey = null;            // 缓存对应的（路径|语言），换文档时强制重算
 var cached = false;
 
-function charBytes(c) {
-  // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点
-  // 「（）、，」等）仍是 3 字节，一并记 0 会让字节换算短缺。
-  return c >= 0xd800 && c <= 0xdbff ? 4
-       : c >= 0xdc00 && c <= 0xdfff ? 0
-       : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
-}
-function byteIndex(s, byte) {
+// 字节偏移 → JS 下标：权威实现在宿主（feather.byteIndexOf，API 1.3）；
+// 旧宿主没有该成员时按同一口径退回本地实现（只为兼容，别另写换算逻辑）。
+var byteIndexOf = (feather && feather.byteIndexOf) || function (s, byte) {
   let b = 0, i = 0;
-  while (i < s.length && b < byte) { b += charBytes(s.charCodeAt(i)); i++; }
+  while (i < s.length && b < byte) {
+    const c = s.charCodeAt(i);
+    // 只把代理区（D800–DFFF）特殊化；码点 ≥ U+DC00 的普通 BMP 字符（全角标点
+    // 「（）、，」等）仍是 3 字节，一并记 0 会让字节换算短缺。
+    b += c >= 0xd800 && c <= 0xdbff ? 4 : c >= 0xdc00 && c <= 0xdfff ? 0 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    i++;
+  }
+  // 4 字节字符的低位代理字节宽为 0，上面的循环会在半个代理对处停下，补跳过去。
+  while (i < s.length && s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff) i++;
   return i;
-}
+};
 
 function isCjk(cp) {
   return (cp >= 0x3400 && cp <= 0x4dbf)      // CJK 扩展 A
@@ -103,7 +106,7 @@ function showStats(recount, ev) {
   }
   var sel = editor.getSelection();
   if (sel && !sel.empty) {
-    var piece = all.slice(byteIndex(all, sel.start), byteIndex(all, sel.end));
+    var piece = all.slice(byteIndexOf(all, sel.start), byteIndexOf(all, sel.end));
     var s = countText(piece);
     status.set("word-count", "已选 " + s.chars + " 字符 · " + s.words + " 词");
   } else {
