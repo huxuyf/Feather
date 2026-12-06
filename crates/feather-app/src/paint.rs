@@ -1144,32 +1144,24 @@ impl App {
         if !self.find.active {
             return;
         }
-        let (w, _) = self.renderer.size();
-        let w = w as f32;
-        let top = self.tab_bar_height() + self.menu_bar_height();
-        let height = self.editor_top(self.window_h) - top;
-        let _ = self
-            .renderer
-            .fill_rect(rect(0.0, top, w, top + height), theme.find_bar_bg);
+        // 绘制与命中判定共用 find_bar_layout() 的坐标，两边不会再各算一套。
+        let lay = self.find_bar_layout();
         let _ = self.renderer.fill_rect(
-            rect(0.0, top + height - 1.0, w, top + height),
+            rect(lay.bar.0, lay.bar.1, lay.bar.2, lay.bar.3),
+            theme.find_bar_bg,
+        );
+        let _ = self.renderer.fill_rect(
+            rect(lay.bar.0, lay.bar.3 - 1.0, lay.bar.2, lay.bar.3),
             theme.border,
         );
-        let layout = self.editor_layout();
-        let row_h = self.find_row_height();
-        let font = 12.5 * self.scale;
-        let left = layout.gutter_left + 12.0 * self.scale;
-        let field_w = (w - left - 340.0 * self.scale).max(140.0);
-        let field_y = top + 5.0 * self.scale;
-        let field_h = row_h - 10.0 * self.scale;
+        let font = lay.font;
+        let gap = 2.0 * self.scale;
 
         // 查询框
-        let _ = self.renderer.fill_rect(
-            rect(left, field_y, left + field_w, field_y + field_h),
-            theme.bg,
-        );
+        let q = lay.query;
+        let _ = self.renderer.fill_rect(rect(q.0, q.1, q.2, q.3), theme.bg);
         let _ = self.renderer.draw_rect(
-            rect(left, field_y, left + field_w, field_y + field_h),
+            rect(q.0, q.1, q.2, q.3),
             if self.focus == Focus::FindQuery {
                 theme.accent
             } else {
@@ -1184,8 +1176,8 @@ impl App {
         };
         let _ = self.renderer.draw_text(
             &query_display,
-            left + 8.0 * self.scale,
-            field_y + (field_h - font * 1.3) * 0.5,
+            q.0 + 8.0 * self.scale,
+            q.1 + (q.3 - q.1 - font * 1.3) * 0.5,
             font,
             Some("Segoe UI"),
             false,
@@ -1195,27 +1187,25 @@ impl App {
                 theme.fg
             },
             &[],
-            field_w - 16.0,
+            (q.2 - q.0) - 16.0,
         );
 
-        // 开关
-        let bx = left + field_w + 8.0 * self.scale;
-        let btn_w = 30.0 * self.scale;
+        // 开关（Aa / W / .*），底色右侧留 2 像素间隙。
         let toggles = [
             ("Aa", self.find.options.case_sensitive),
             ("W", self.find.options.whole_word),
             (".*", self.find.options.use_regex),
         ];
         for (i, (label, on)) in toggles.iter().enumerate() {
-            let x = bx + i as f32 * btn_w;
+            let r = lay.toggles[i];
             let _ = self.renderer.fill_rect(
-                rect(x, field_y, x + btn_w - 2.0, field_y + field_h),
+                rect(r.0, r.1, r.2 - gap, r.3),
                 if *on { theme.accent } else { theme.find_bar_bg },
             );
             let _ = self.renderer.draw_text(
                 label,
-                x + 6.0 * self.scale,
-                field_y + (field_h - font * 1.3) * 0.5,
+                r.0 + 6.0 * self.scale,
+                r.1 + (r.3 - r.1 - font * 1.3) * 0.5,
                 font,
                 Some("Segoe UI"),
                 *on,
@@ -1224,14 +1214,15 @@ impl App {
                 40.0,
             );
         }
-        let nav_x = bx + 3.0 * btn_w;
+
+        // 上一个 / 下一个 / 关闭
         for (i, label) in ["↑", "↓", "×"].iter().enumerate() {
-            let x = nav_x + i as f32 * btn_w;
+            let r = lay.nav[i];
             let color = if *label == "×" { theme.dim } else { theme.fg };
             let _ = self.renderer.draw_text(
                 label,
-                x + 6.0 * self.scale,
-                field_y + (field_h - 15.0 * self.scale) * 0.5,
+                r.0 + 6.0 * self.scale,
+                r.1 + (r.3 - r.1 - 15.0 * self.scale) * 0.5,
                 15.0 * self.scale,
                 Some("Segoe UI"),
                 false,
@@ -1240,6 +1231,7 @@ impl App {
                 40.0,
             );
         }
+
         // 匹配计数
         if !self.find.matches.is_empty() {
             let info = format!(
@@ -1249,8 +1241,8 @@ impl App {
             );
             let _ = self.renderer.draw_text(
                 &info,
-                nav_x + 3.0 * btn_w + 6.0 * self.scale,
-                field_y + (field_h - font * 1.3) * 0.5,
+                lay.count_at.0,
+                lay.count_at.1,
                 font,
                 Some("Segoe UI"),
                 false,
@@ -1262,13 +1254,10 @@ impl App {
 
         // 替换行
         if self.find.replace_mode {
-            let ry = top + row_h + 4.0 * self.scale;
-            let _ = self.renderer.fill_rect(
-                rect(left, ry, left + field_w, ry + field_h),
-                theme.bg,
-            );
+            let f = lay.replace;
+            let _ = self.renderer.fill_rect(rect(f.0, f.1, f.2, f.3), theme.bg);
             let _ = self.renderer.draw_rect(
-                rect(left, ry, left + field_w, ry + field_h),
+                rect(f.0, f.1, f.2, f.3),
                 if self.focus == Focus::FindReplace {
                     theme.accent
                 } else {
@@ -1283,8 +1272,8 @@ impl App {
             };
             let _ = self.renderer.draw_text(
                 &replacement_display,
-                left + 8.0 * self.scale,
-                ry + (field_h - font * 1.3) * 0.5,
+                f.0 + 8.0 * self.scale,
+                f.1 + (f.3 - f.1 - font * 1.3) * 0.5,
                 font,
                 Some("Segoe UI"),
                 false,
@@ -1294,17 +1283,17 @@ impl App {
                     theme.fg
                 },
                 &[],
-                field_w - 16.0,
+                (f.2 - f.0) - 16.0,
             );
-            let rb = bx;
+            let b1 = lay.replace_btn;
             let _ = self.renderer.fill_rect(
-                rect(rb, ry, rb + 70.0 * self.scale, ry + field_h),
+                rect(b1.0, b1.1, b1.2, b1.3),
                 theme.accent,
             );
             let _ = self.renderer.draw_text(
                 "替换",
-                rb + 16.0 * self.scale,
-                ry + (field_h - font * 1.3) * 0.5,
+                b1.0 + 16.0 * self.scale,
+                b1.1 + (b1.3 - b1.1 - font * 1.3) * 0.5,
                 font,
                 Some("Segoe UI"),
                 false,
@@ -1312,14 +1301,15 @@ impl App {
                 &[],
                 60.0,
             );
+            let b2 = lay.replace_all_btn;
             let _ = self.renderer.fill_rect(
-                rect(rb + 76.0 * self.scale, ry, rb + 156.0 * self.scale, ry + field_h),
+                rect(b2.0, b2.1, b2.2, b2.3),
                 theme.find_bar_bg,
             );
             let _ = self.renderer.draw_text(
                 "全部替换",
-                rb + 84.0 * self.scale,
-                ry + (field_h - font * 1.3) * 0.5,
+                b2.0 + 8.0 * self.scale,
+                b2.1 + (b2.3 - b2.1 - font * 1.3) * 0.5,
                 font,
                 Some("Segoe UI"),
                 false,

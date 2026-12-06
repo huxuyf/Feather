@@ -9209,58 +9209,52 @@ impl App {
     }
 
     fn handle_find_click(&mut self, x: f32, y: f32) {
-        let row_h = self.find_row_height();
-        let top = self.tab_bar_height() + self.menu_bar_height();
-        let bar = self.editor_layout();
-        let left = bar.gutter_left + 12.0;
-        let field_w = (bar.editor_right - bar.editor_left - 320.0 * self.scale).max(120.0);
-        let query_rect = (left, top + 4.0, left + field_w, top + row_h - 4.0);
-        let replace_rect = (
-            left,
-            top + row_h + 2.0,
-            left + field_w,
-            top + row_h * 2.0 - 4.0,
-        );
-        if inside(x, y, query_rect) {
-            self.find.focus_replace = false;
-            self.focus = Focus::FindQuery;
-            self.invalidate();
+        let Some(hit) = self.find_bar_layout().hit(x, y) else {
             return;
-        }
-        if self.find.replace_mode && inside(x, y, replace_rect) {
-            self.find.focus_replace = true;
-            self.focus = Focus::FindReplace;
-            self.invalidate();
-            return;
-        }
-        // 按钮区域
-        let bx = query_rect.2 + 8.0;
-        let btn = |i: f32| (bx + i * 34.0 * self.scale, top + 4.0, bx + (i + 1.0) * 34.0 * self.scale, top + row_h - 4.0);
-        if inside(x, y, btn(0.0)) {
-            self.find.options.case_sensitive = !self.find.options.case_sensitive;
-            self.refresh_find_matches();
-        } else if inside(x, y, btn(1.0)) {
-            self.find.options.whole_word = !self.find.options.whole_word;
-            self.refresh_find_matches();
-        } else if inside(x, y, btn(2.0)) {
-            self.find.options.use_regex = !self.find.options.use_regex;
-            self.refresh_find_matches();
-        } else if inside(x, y, btn(3.0)) {
-            self.find_next(true);
-        } else if inside(x, y, btn(4.0)) {
-            self.find_next(false);
-        } else if inside(x, y, btn(5.0)) {
-            self.close_find();
-        } else if self.find.replace_mode {
-            let ry = top + row_h + 2.0;
-            let ra = (bx, ry, bx + 74.0 * self.scale, ry + row_h - 6.0);
-            let rb = (bx + 78.0 * self.scale, ry, bx + 164.0 * self.scale, ry + row_h - 6.0);
-            if inside(x, y, ra) {
-                self.replace_current();
-            } else if inside(x, y, rb) {
-                self.replace_all();
+        };
+        match hit {
+            FindBarHit::Query => {
+                self.find.focus_replace = false;
+                self.focus = Focus::FindQuery;
+                self.invalidate();
             }
+            FindBarHit::ReplaceField => {
+                self.find.focus_replace = true;
+                self.focus = Focus::FindReplace;
+                self.invalidate();
+            }
+            FindBarHit::ToggleCase => {
+                self.find.options.case_sensitive = !self.find.options.case_sensitive;
+                self.refresh_find_matches();
+            }
+            FindBarHit::ToggleWord => {
+                self.find.options.whole_word = !self.find.options.whole_word;
+                self.refresh_find_matches();
+            }
+            FindBarHit::ToggleRegex => {
+                self.find.options.use_regex = !self.find.options.use_regex;
+                self.refresh_find_matches();
+            }
+            FindBarHit::Prev => self.find_next(true),
+            FindBarHit::Next => self.find_next(false),
+            FindBarHit::Close => self.close_find(),
+            FindBarHit::ReplaceOne => self.replace_current(),
+            FindBarHit::ReplaceAll => self.replace_all(),
         }
+    }
+
+    /// 当前查找栏的控件几何（绘制与命中判定共用）。
+    pub fn find_bar_layout(&mut self) -> FindBarLayout {
+        let (w, _) = self.renderer.size();
+        let layout = self.editor_layout();
+        find_bar_geometry(
+            w as f32,
+            layout.gutter_left,
+            self.tab_bar_height() + self.menu_bar_height(),
+            self.find_row_height(),
+            self.scale,
+            self.find.replace_mode,
+        )
     }
 
     // ------------------------------------------------------------------
@@ -10221,6 +10215,128 @@ impl App {
             bytes += c.len_utf8();
         }
         bytes
+    }
+}
+
+/// 查找栏控件几何：绘制与命中判定共用同一份坐标，避免两套常量各算一遍。
+#[derive(Clone, Copy)]
+pub struct FindBarLayout {
+    /// 查找栏区域（底色与底边线）。
+    pub bar: (f32, f32, f32, f32),
+    /// 查找输入框。
+    pub query: (f32, f32, f32, f32),
+    /// 三个开关（Aa / W / .*）的整格矩形；绘制底色时右侧留 2 像素间隙。
+    pub toggles: [(f32, f32, f32, f32); 3],
+    /// 上一个 / 下一个 / 关闭的整格矩形（只有字形，没有底色）。
+    pub nav: [(f32, f32, f32, f32); 3],
+    /// 匹配计数文字的左上位置。
+    pub count_at: (f32, f32),
+    /// 替换输入框与两个按钮；非替换形态下落在查找栏区域之外，命中判定自然失效。
+    pub replace: (f32, f32, f32, f32),
+    pub replace_btn: (f32, f32, f32, f32),
+    pub replace_all_btn: (f32, f32, f32, f32),
+    pub font: f32,
+}
+
+/// 查找栏中一个可点击的控件。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FindBarHit {
+    Query,
+    ReplaceField,
+    ToggleCase,
+    ToggleWord,
+    ToggleRegex,
+    Prev,
+    Next,
+    Close,
+    ReplaceOne,
+    ReplaceAll,
+}
+
+fn find_rect_contains(r: (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
+}
+
+impl FindBarLayout {
+    /// 命中判定：按从左到右的顺序返回控件，边界点归左侧控件。
+    pub fn hit(&self, x: f32, y: f32) -> Option<FindBarHit> {
+        if !find_rect_contains(self.bar, x, y) {
+            return None;
+        }
+        if find_rect_contains(self.query, x, y) {
+            return Some(FindBarHit::Query);
+        }
+        if find_rect_contains(self.replace, x, y) {
+            return Some(FindBarHit::ReplaceField);
+        }
+        for (rect, hit) in self
+            .toggles
+            .iter()
+            .zip([FindBarHit::ToggleCase, FindBarHit::ToggleWord, FindBarHit::ToggleRegex])
+        {
+            if find_rect_contains(*rect, x, y) {
+                return Some(hit);
+            }
+        }
+        for (rect, hit) in self
+            .nav
+            .iter()
+            .zip([FindBarHit::Prev, FindBarHit::Next, FindBarHit::Close])
+        {
+            if find_rect_contains(*rect, x, y) {
+                return Some(hit);
+            }
+        }
+        if find_rect_contains(self.replace_btn, x, y) {
+            return Some(FindBarHit::ReplaceOne);
+        }
+        if find_rect_contains(self.replace_all_btn, x, y) {
+            return Some(FindBarHit::ReplaceAll);
+        }
+        None
+    }
+}
+
+/// 计算查找栏几何。`left_edge` 是查找栏左缘（开启导航窗格后为窗格右缘），
+/// `top` 是查找栏上沿（标签栏与自绘菜单栏之下），`row_h` 是单行高度。
+pub fn find_bar_geometry(
+    w: f32,
+    left_edge: f32,
+    top: f32,
+    row_h: f32,
+    scale: f32,
+    replace: bool,
+) -> FindBarLayout {
+    let font = 12.5 * scale;
+    let left = left_edge + 12.0 * scale;
+    let field_h = row_h - 10.0 * scale;
+    let field_w = (w - left - 340.0 * scale).max(140.0);
+    let field_y = top + 5.0 * scale;
+    let bx = left + field_w + 8.0 * scale;
+    let cell = 30.0 * scale;
+    let toggles = std::array::from_fn(|i| {
+        let x = bx + i as f32 * cell;
+        (x, field_y, x + cell, field_y + field_h)
+    });
+    let nav = std::array::from_fn(|i| {
+        let x = bx + (i + 3) as f32 * cell;
+        (x, field_y, x + cell, field_y + field_h)
+    });
+    let ry = top + row_h + 4.0 * scale;
+    let bar_h = row_h * if replace { 2.0 } else { 1.0 };
+    FindBarLayout {
+        bar: (left_edge, top, w, top + bar_h),
+        query: (left, field_y, left + field_w, field_y + field_h),
+        toggles,
+        nav,
+        count_at: (
+            bx + 6.0 * cell + 6.0 * scale,
+            field_y + (field_h - font * 1.3) * 0.5,
+        ),
+        replace: (left, ry, left + field_w, ry + field_h),
+        replace_btn: (bx, ry, bx + 70.0 * scale, ry + field_h),
+        replace_all_btn: (bx + 76.0 * scale, ry, bx + 156.0 * scale, ry + field_h),
+        font,
     }
 }
 
@@ -11192,6 +11308,75 @@ mod tests {
             url,
             "file:///C:/%E6%96%87%E6%A1%A3/a%20b.html"
         );
+    }
+
+    #[test]
+    fn find_bar_geometry_hits_own_controls() {
+        for scale in [1.0f32, 1.5] {
+            let layout = find_bar_geometry(1200.0, 0.0, 34.0, 34.0, scale, false);
+            let controls = [
+                (layout.toggles[0], FindBarHit::ToggleCase),
+                (layout.toggles[1], FindBarHit::ToggleWord),
+                (layout.toggles[2], FindBarHit::ToggleRegex),
+                (layout.nav[0], FindBarHit::Prev),
+                (layout.nav[1], FindBarHit::Next),
+                (layout.nav[2], FindBarHit::Close),
+            ];
+            for (rect, want) in controls {
+                let y = (rect.1 + rect.3) * 0.5;
+                for x in [rect.0 + 0.1, (rect.0 + rect.2) * 0.5, rect.2 - 0.1] {
+                    assert_eq!(layout.hit(x, y), Some(want), "scale {scale} rect {rect:?} x {x}");
+                }
+            }
+            let q = layout.query;
+            let qy = (q.1 + q.3) * 0.5;
+            assert_eq!(layout.hit((q.0 + q.2) * 0.5, qy), Some(FindBarHit::Query));
+            // 匹配计数文字不响应点击。
+            assert_eq!(layout.hit(layout.count_at.0, qy), None);
+        }
+    }
+
+    #[test]
+    fn find_bar_geometry_replace_row_and_pane_offset() {
+        let layout = find_bar_geometry(1200.0, 0.0, 34.0, 34.0, 1.0, true);
+        let mid = |r: (f32, f32, f32, f32)| ((r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5);
+        let (x, y) = mid(layout.replace);
+        assert_eq!(layout.hit(x, y), Some(FindBarHit::ReplaceField));
+        let (x, y) = mid(layout.replace_btn);
+        assert_eq!(layout.hit(x, y), Some(FindBarHit::ReplaceOne));
+        let (x, y) = mid(layout.replace_all_btn);
+        assert_eq!(layout.hit(x, y), Some(FindBarHit::ReplaceAll));
+        // 两个按钮之间的空隙不命中。
+        let gap = (layout.replace_btn.2 + layout.replace_all_btn.0) * 0.5;
+        assert_eq!(layout.hit(gap, mid(layout.replace_btn).1), None);
+        // 非替换形态：替换行落在查找栏之外，不命中。
+        let single = find_bar_geometry(1200.0, 0.0, 34.0, 34.0, 1.0, false);
+        let (x, y) = mid(layout.replace_btn);
+        assert_eq!(single.hit(x, y), None);
+        // 导航窗格开启：输入框左缘随窗格右移，按钮组仍贴右侧，命中关系不变。
+        for left_edge in [220.0f32, 400.0] {
+            let shifted = find_bar_geometry(1200.0, left_edge, 34.0, 34.0, 1.0, true);
+            assert!((shifted.query.0 - (layout.query.0 + left_edge)).abs() < 0.01);
+            let (x, y) = mid(shifted.toggles[1]);
+            assert_eq!(shifted.hit(x, y), Some(FindBarHit::ToggleWord));
+            let (x, y) = mid(shifted.nav[2]);
+            assert_eq!(shifted.hit(x, y), Some(FindBarHit::Close));
+            let (x, y) = mid(shifted.replace);
+            assert_eq!(shifted.hit(x, y), Some(FindBarHit::ReplaceField));
+        }
+    }
+
+    #[test]
+    fn find_bar_geometry_clamps_narrow_window() {
+        let layout = find_bar_geometry(400.0, 0.0, 34.0, 34.0, 1.0, false);
+        assert!((layout.query.2 - layout.query.0 - 140.0).abs() < 0.01);
+        assert!(layout.toggles[0].0 > layout.query.2);
+        // 六个按钮从左到右首尾相接，互不重叠。
+        let mut last = layout.toggles[0].2;
+        for r in layout.toggles.iter().skip(1).chain(layout.nav.iter()) {
+            assert!((r.0 - last).abs() < 0.01);
+            last = r.2;
+        }
     }
 }
 
