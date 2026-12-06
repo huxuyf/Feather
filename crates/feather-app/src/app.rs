@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, HMENU, HWND_TOP, IDCANCEL, IDYES, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    MB_ICONINFORMATION, MB_YESNOCANCEL,
+    MB_OK, MB_YESNOCANCEL,
     MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
@@ -8254,11 +8254,12 @@ impl App {
         let m = wide(text);
         self.modal_prompt_open = true;
         unsafe {
+            // 不带 MB_ICON*：带图标会让 Windows 播放系统消息框音效（关于/提示框应静音）。
             MessageBoxW(
                 self.hwnd,
                 PCWSTR(m.as_ptr()),
                 PCWSTR(t.as_ptr()),
-                MB_ICONINFORMATION,
+                MB_OK,
             );
         }
         self.modal_prompt_open = false;
