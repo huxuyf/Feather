@@ -10326,6 +10326,7 @@ impl App {
         let font = self.font_px();
         let family = self.settings.font.family.clone();
         let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
         let total = chars.len();
         let mut start = 0usize;
         while start < total {
@@ -10349,19 +10350,13 @@ impl App {
                     hi = mid - 1;
                 }
             }
-            let mut end = fit.max(start + 1).min(total);
-            // 优先在空白处折行
-            if end < total {
-                let slice = &text[chars[start].0..chars[end].0];
-                if let Some(pos) = slice.rfind(|c: char| c == ' ' || c == '\t') {
-                    let cut = chars[start].0 + pos + 1;
-                    if let Ok(next) = chars.binary_search_by_key(&cut, |(b, _)| *b) {
-                        if next > start {
-                            end = next;
-                        }
-                    }
-                }
-            }
+            let fit_end = fit.max(start + 1).min(total);
+            // 段内挑断点：空白优先；中文可在字间断行，并避开行首/行尾标点。
+            let end = if fit_end < total {
+                feather_core::wrap::choose_break(&plain, start, fit_end)
+            } else {
+                fit_end
+            };
             let end_byte = if end >= total { text.len() } else { chars[end].0 };
             out.push((line_start + chars[start].0, line_start + end_byte));
             start = end;

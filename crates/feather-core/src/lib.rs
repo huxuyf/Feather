@@ -18,6 +18,7 @@ pub mod settings;
 pub mod snippet;
 pub mod stats;
 pub mod undo;
+pub mod wrap;
 
 pub use buffer::Buffer;
 pub use document::Document;
