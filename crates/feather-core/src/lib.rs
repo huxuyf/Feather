@@ -11,6 +11,7 @@ pub mod fold;
 pub mod format;
 pub mod fuzzy;
 pub mod mdformat;
+pub mod nav;
 pub mod search;
 pub mod selection;
 pub mod settings;

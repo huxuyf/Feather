@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use feather_core::{Document, SearchOptions, Selection, SnippetStop};
@@ -60,6 +61,19 @@ pub struct Tab {
     pub fold_cache: Option<(u64, String, Vec<(usize, usize)>)>,
     /// 软换行下的内容总高度缓存：(缓冲代际, 宽度, 折叠数, 总高度)。
     pub wrap_total: Option<(u64, f32, usize, f32)>,
+    /// 导航窗格状态：根目录、已展开文件夹与滚动位置，各标签页互不影响。
+    pub nav: TabNavState,
+}
+
+/// 单个标签页的导航窗格状态（只存内存，不写入会话文件）。
+#[derive(Debug, Clone, Default)]
+pub struct TabNavState {
+    /// 当前根目录；`None` 表示尚未确定（首次显示时按文件目录或上一标签页确定）。
+    pub root: Option<PathBuf>,
+    /// 已展开的文件夹。
+    pub expanded: HashSet<PathBuf>,
+    /// 目录树的滚动偏移（像素）。
+    pub scroll: f32,
 }
 
 impl Tab {
@@ -97,6 +111,7 @@ impl Tab {
             folds: Vec::new(),
             fold_cache: None,
             wrap_total: None,
+            nav: TabNavState::default(),
         }
     }
 

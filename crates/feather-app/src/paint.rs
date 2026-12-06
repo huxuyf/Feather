@@ -2379,7 +2379,7 @@ impl App {
         }
     }
 
-    fn elide_text(&mut self, text: &str, font: f32, family: &str, max_w: f32) -> String {
+    pub(crate) fn elide_text(&mut self, text: &str, font: f32, family: &str, max_w: f32) -> String {
         let fits = self
             .renderer
             .measure_text(text, font, Some(family), false)

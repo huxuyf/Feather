@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
 
+use crate::nav::NavPaneState;
 use crate::types::{
     CaptureTarget, CommandItem, FindState, Focus, PaletteAction, PaletteMode,
     PaletteState, SettingControl, SettingId, SettingRow, SettingsGroup, SettingsPage,
@@ -612,6 +613,8 @@ pub struct App {
     pub scale: f32,
     pub focus: Focus,
     pub find: FindState,
+    /// 导航窗格：目录缓存、命中区与刷新标记（按标签页的状态在 `Tab::nav`）。
+    pub nav: NavPaneState,
     pub palette: PaletteState,
     pub settings_ui: SettingsState,
     pub langs: Arc<LanguageRegistry>,
@@ -1056,6 +1059,7 @@ impl App {
             scale: feather_win::dpi_scale(hwnd),
             focus: Focus::Editor,
             find: FindState::default(),
+            nav: NavPaneState::default(),
             palette: PaletteState::default(),
             settings_ui: SettingsState::default(),
             langs,
@@ -1249,6 +1253,8 @@ impl App {
             // 瞬时提示属于原标签页：可见文档变化时清空，避免误读到新文档上
             //（再次激活当前标签不算切换，保留提示）。
             if index != self.active {
+                // 记录上一个标签页的根目录，供未命名标签页沿用（FR-5.3）。
+                let _ = self.nav_root_for(self.active);
                 self.hint = None;
             }
             self.active = index;
@@ -1482,6 +1488,7 @@ impl App {
                     tab.doc.language = spec.id.clone();
                     tab.syntax.set_spec(spec);
                 }
+                self.nav_on_path_changed(idx);
                 if !quiet {
                     // 路径经 canonicalize 带 `\\?\` 前缀，显示时去掉（与标题栏一致）。
                     self.toast(format!("已保存: {}", Self::display_path(&path)));
@@ -1640,6 +1647,8 @@ impl App {
             } else {
                 self.langs = Arc::new(LanguageRegistry::load(&[languages_dir]));
                 self.assoc_formats = build_assoc_formats(&self.langs);
+                // 文件关联或语言配置变化会改变窗格的扩展名过滤，清空缓存重读。
+                self.nav.clear_format_cache();
                 for index in 0..self.tabs.len() {
                     let spec = match self.tabs[index].doc.path.clone() {
                         Some(path) => self.langs.resolve_path(&path),
@@ -1906,6 +1915,7 @@ impl App {
             tab.doc.language = spec.id.clone();
             tab.syntax.set_spec(spec);
         }
+        self.nav_on_path_changed(index);
         self.toast(format!("已重命名: {}", new_path.display()));
         self.update_title();
         self.sync_menu_checks();
@@ -7889,6 +7899,7 @@ impl App {
                 self.poll_plugin_changes();
                 self.check_autosave();
                 self.save_snapshot();
+                self.nav_poll();
             }
             _ => {}
         }
@@ -8051,6 +8062,7 @@ impl App {
     pub fn on_focus(&mut self, focused: bool) {
         if focused {
             self.check_external_change();
+            self.nav_on_activate();
         } else {
             // 失焦时终止进行中的拖选与选中文本拖动，避免出界自动滚动在后台继续。
             self.mouse_down = false;
@@ -8545,6 +8557,10 @@ impl App {
             self.update_chrome_hover(hit);
             return;
         }
+        if self.nav_pane_visible() && self.nav_pane_hit(x, y) {
+            self.on_nav_mouse_down(x, y, clicks);
+            return;
+        }
         if self.find.active && y < self.editor_top(self.window_h) {
             self.handle_find_click(x, y);
             return;
@@ -8933,6 +8949,10 @@ impl App {
             }
             return;
         }
+        if self.nav_pane_visible() && self.nav_pane_hit(x, y) {
+            // 窗格内的右键菜单见 M3；此阶段不弹菜单，也不落到编辑器菜单。
+            return;
+        }
         let layout = self.editor_layout();
         if y >= layout.editor_top
             && y <= layout.editor_bottom
@@ -9185,6 +9205,10 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, delta: i32, x: f32, y: f32, shift: bool, ctrl: bool) {
+        if self.nav_pane_visible() && self.nav_pane_hit(x, y) {
+            self.on_nav_wheel(delta);
+            return;
+        }
         if ctrl
             && y >= self.editor_top(self.window_h)
             && y <= self.window_h - self.status_height()
@@ -10387,7 +10411,7 @@ pub struct EditorLayout {
 // 工具函数
 // ---------------------------------------------------------------------------
 
-fn clean_path(path: &Path) -> String {
+pub(crate) fn clean_path(path: &Path) -> String {
     let raw = path.to_string_lossy().into_owned();
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
 }
