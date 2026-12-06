@@ -145,6 +145,60 @@ impl Tab {
     }
 }
 
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+    use feather_syntax::LanguageRegistry;
+
+    fn tab(id: &str, text: &str) -> Tab {
+        let spec = LanguageRegistry::builtin().resolve_id(id);
+        Tab::new(Document::from_text(text.to_string(), None, 1), spec)
+    }
+
+    // 折叠来源按语言分发：Markdown 词法、有关键语法树、无语法树退回括号。
+    #[test]
+    fn fold_ranges_dispatch_by_language() {
+        // Markdown：标题 + 围栏
+        let ranges = tab("markdown", "# 标题\ntext\n```sh\nls\n```\n").fold_ranges();
+        assert!(ranges.contains(&(0, 6)), "{ranges:?}");
+        assert!(ranges.contains(&(2, 4)), "{ranges:?}");
+
+        // Python：语法树给出的类主体
+        assert_eq!(
+            tab("python", "class A:\n    def m(self):\n        pass\n").fold_ranges(),
+            vec![(0, 2)]
+        );
+
+        // C++：没有语法树（也没配 grammar），走括号扫描
+        assert_eq!(
+            tab("cpp", "void f() {\n    int x = 0;\n}\n").fold_ranges(),
+            vec![(0, 2)]
+        );
+
+        // JSON：对象与数组
+        let ranges = tab("json", "{\n  \"a\": [\n    1\n  ]\n}\n").fold_ranges();
+        assert_eq!(ranges, vec![(0, 4), (1, 3)]);
+
+        // 纯文本不提供折叠
+        assert!(tab("plain", "a\nb\n").fold_ranges().is_empty());
+    }
+
+    // 超过 FOLD_LIMIT 的大文件不做扫描。
+    #[test]
+    fn fold_ranges_skip_large_files() {
+        let text = "void f() {\n".repeat(200_000);
+        assert!(text.len() > feather_core::fold::FOLD_LIMIT);
+        assert!(tab("cpp", &text).fold_ranges().is_empty());
+    }
+
+    // CRLF 文档的行号与 LF 一致。
+    #[test]
+    fn fold_ranges_handle_crlf() {
+        let ranges = tab("markdown", "# A\r\ntext\r\n## B\r\nb\r\n").fold_ranges();
+        assert!(ranges.contains(&(0, 5)), "{ranges:?}");
+    }
+}
+
 /// 选中文本拖放的手势状态机：按下（选区内）→ 移动越阈值 → 拖动 → 释放投放。
 #[derive(Default)]
 pub struct TextDragState {

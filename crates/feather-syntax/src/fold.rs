@@ -112,8 +112,8 @@ fn fold_range(node: Node<'_>, src: &[u8], body: bool) -> Option<(usize, usize)> 
     if node.end_position().column == 0 && end > start {
         end -= 1;
     }
-    // 主体自己不足两行时没有可隐藏的内容，也不把上方的注释/空行卷进来
-    if end < start + 2 {
+    // 只有一行的节点没有可折叠的内容；一行主体也不把上方的注释/空行卷进来
+    if end <= start {
         return None;
     }
     if body && starts_line(node, src) {
@@ -124,7 +124,8 @@ fn fold_range(node: Node<'_>, src: &[u8], body: bool) -> Option<(usize, usize)> 
             }
         }
     }
-    Some((start, end))
+    // 起点提到声明行后至少还要有一行可隐藏
+    (end >= start + 2).then_some((start, end))
 }
 
 fn is_header(kind: &str) -> bool {
@@ -194,6 +195,20 @@ mod tests {
         let src = "class A:\n    \"\"\"Doc.\n\n    More.\n    \"\"\"\n    def m(self):\n        if x:\n            # why\n            return 1\n        return 2\n";
         // 类主体提到 class 行；docstring 是多行字符串；方法主体提到 def 行；单行 if 体不折叠
         assert_eq!(ranges("python", src), vec![(0, 9), (1, 4), (5, 9)]);
+    }
+
+    // 只有两行主体的块（类里只有一个方法）也要能折；单行主体的 if 不折，
+    // 也不把它上方的注释行卷进来。
+    #[test]
+    fn two_line_body_still_folds() {
+        assert_eq!(
+            ranges("python", "class A:\n    def m(self):\n        pass\n"),
+            vec![(0, 2)]
+        );
+        assert_eq!(
+            ranges("python", "if x:\n    # why\n    return 1\n"),
+            Vec::<(usize, usize)>::new()
+        );
     }
 
     // Allman 风格的 `{` 独占一行：起点提到上方的声明行。
