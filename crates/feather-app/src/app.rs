@@ -647,6 +647,12 @@ pub struct App {
     pub scale: f32,
     pub focus: Focus,
     pub find: FindState,
+    /// 搜索历史（跨标签共享，退出时写入 settings.find.history）。
+    pub find_history: Vec<String>,
+    /// 查找/替换输入框正在拖选：`Some(true)` 为替换框，`Some(false)` 为查找框。
+    pub find_drag: Option<bool>,
+    /// 命令面板/重命名输入框正在拖选。
+    pub palette_text_drag: bool,
     /// 导航窗格：目录缓存、命中区与刷新标记（按标签页的状态在 `Tab::nav`）。
     pub nav: NavPaneState,
     pub palette: PaletteState,
@@ -1126,6 +1132,9 @@ impl App {
             scale: feather_win::dpi_scale(hwnd),
             focus: Focus::Editor,
             find: FindState::default(),
+            find_history: Vec::new(),
+            find_drag: None,
+            palette_text_drag: false,
             nav: NavPaneState::default(),
             palette: PaletteState::default(),
             settings_ui: SettingsState::default(),
@@ -1228,7 +1237,7 @@ impl App {
             whole_word: app.settings.find.whole_word,
             use_regex: app.settings.find.use_regex,
         };
-        app.find.history = app.settings.find.history.clone();
+        app.find_history = app.settings.find.history.clone();
         let _ = std::fs::create_dir_all(&app.crash_dir);
         app.load_recent();
         app.load_mru();
@@ -1295,8 +1304,11 @@ impl App {
         let doc = Document::new_untitled(self.next_untitled);
         self.next_untitled += 1;
         let spec = self.langs.plain();
+        // 查找状态按标签页保存：先把当前状态存回原标签。
+        self.stash_find(self.active);
         self.tabs.push(Tab::new(doc, spec));
         self.active = self.tabs.len() - 1;
+        self.load_find(self.active);
         self.hint = None;
         self.mru.activate(self.active);
         self.focus = Focus::Editor;
@@ -1306,6 +1318,25 @@ impl App {
         self.update_title();
         self.sync_menu_checks();
         self.invalidate();
+    }
+
+    /// 把活动标签的查找状态暂存回该标签。
+    fn stash_find(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.find = std::mem::take(&mut self.find);
+        } else {
+            self.find = FindState::default();
+        }
+    }
+
+    /// 载入目标标签的查找状态（该标签未用过查找时为空闲状态）。
+    fn load_find(&mut self, index: usize) {
+        self.find = self
+            .tabs
+            .get_mut(index)
+            .map(|tab| std::mem::take(&mut tab.find))
+            .unwrap_or_default();
+        self.find_drag = None;
     }
 
     pub fn activate(&mut self, index: usize) {
@@ -1318,14 +1349,20 @@ impl App {
     fn activate_no_mru(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.snippet_session = None;
+            let prev = self.active;
             // 瞬时提示属于原标签页：可见文档变化时清空，避免误读到新文档上
             //（再次激活当前标签不算切换，保留提示）。
-            if index != self.active {
+            if index != prev {
                 // 记录上一个标签页的根目录，供未命名标签页沿用（FR-5.3）。
                 let _ = self.nav_root_for(self.active);
                 self.hint = None;
+                // 查找/替换状态随标签页保存与恢复。
+                self.stash_find(prev);
             }
             self.active = index;
+            if index != prev {
+                self.load_find(index);
+            }
             self.focus = Focus::Editor;
             self.sync_preview_target();
             self.update_title();
@@ -1364,8 +1401,10 @@ impl App {
                 return;
             }
         };
+        self.stash_find(self.active);
         self.tabs.push(loaded.tab);
         self.active = self.tabs.len() - 1;
+        self.load_find(self.active);
         self.hint = None;
         self.mru.activate(self.active);
         self.focus = Focus::Editor;
@@ -1428,6 +1467,9 @@ impl App {
         // 替换时窗格状态保持不变，只有当前文件高亮移动（FR-3.4）。
         tab.nav = old_nav;
         self.tabs[idx] = tab;
+        // 整个 Tab 被替换：查找状态一并重置为闲置。
+        self.find = FindState::default();
+        self.find_drag = None;
         if let Some(old) = old_path {
             self.closed_tabs
                 .insert(0, old.to_string_lossy().into_owned());
@@ -1943,13 +1985,23 @@ impl App {
         }
         self.mru.remove(index);
         if self.tabs.is_empty() {
+            if closed_active {
+                self.find = FindState::default();
+            }
             self.new_untitled();
-        } else if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-            self.mru.activate(self.active);
-        } else if self.active > index {
-            self.active -= 1;
-            self.mru.activate(self.active);
+        } else {
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+                self.mru.activate(self.active);
+            } else if self.active > index {
+                self.active -= 1;
+                self.mru.activate(self.active);
+            }
+            // 关掉的是活动标签：查找状态随标签丢弃，载入新活动标签的状态。
+            if closed_active {
+                self.find = FindState::default();
+                self.load_find(self.active);
+            }
         }
         if closed_active {
             self.hint = None;
@@ -2037,9 +2089,9 @@ impl App {
         self.palette.active = true;
         self.palette.mode = PaletteMode::Rename;
         self.palette.title = None;
-        self.palette.query = name;
-        self.palette.caret = stem_chars;
-        self.palette.anchor = Some(0);
+        self.palette.input.set_text(name);
+        let stem_end = char_byte_index(&self.palette.input.text, stem_chars);
+        self.palette.input.set_selection(0, stem_end);
         self.palette.items.clear();
         self.palette.filtered.clear();
         self.palette.selected = 0;
@@ -2063,7 +2115,7 @@ impl App {
             self.close_rename_prompt();
             return;
         };
-        let name = self.palette.query.trim().to_string();
+        let name = self.palette.input.text.trim().to_string();
         if name.is_empty() {
             self.toast("文件名不能为空");
             return;
@@ -2122,10 +2174,9 @@ impl App {
     fn close_rename_prompt(&mut self) {
         self.rename_target = None;
         self.palette.active = false;
+        self.palette_text_drag = false;
         self.palette.mode = PaletteMode::Commands;
-        self.palette.query.clear();
-        self.palette.caret = 0;
-        self.palette.anchor = None;
+        self.palette.input.clear();
         self.focus = Focus::Editor;
         self.invalidate();
     }
@@ -2142,7 +2193,7 @@ impl App {
         self.settings.find.case_sensitive = self.find.options.case_sensitive;
         self.settings.find.whole_word = self.find.options.whole_word;
         self.settings.find.use_regex = self.find.options.use_regex;
-        self.settings.find.history = self.find.history.clone();
+        self.settings.find.history = self.find_history.clone();
         // 设置文件解析失败时绝不回写，避免把用户可修复的配置覆盖成默认值。
         if self.settings_broken.is_none() {
             let _ = self.settings.save(&self.settings_path);
@@ -3446,6 +3497,8 @@ impl App {
         if !self.tabs.is_empty() {
             self.active = saved_active.min(self.tabs.len() - 1);
         }
+        self.find = FindState::default();
+        self.load_find(self.active);
         self.mru.reset(self.active, self.tabs.len());
         self.hint = None;
         self.mark_snapshot_dirty();
@@ -4348,9 +4401,16 @@ impl App {
     // ------------------------------------------------------------------
 
     pub fn show_find(&mut self, replace: bool) {
+        // 打开时若正文有选区，自动带入查找框（只取首行，搜索框是单行的）。
+        if !self.find.active {
+            if let Some(text) = self.selection_query_text() {
+                self.find.query.set_text(text);
+            }
+        }
         self.find.active = true;
         self.find.replace_mode = replace;
         self.find.focus_replace = false;
+        self.find.history_nav = None;
         self.focus = Focus::FindQuery;
         if !self.find.query.is_empty() {
             self.refresh_find_matches();
@@ -4358,8 +4418,44 @@ impl App {
         self.invalidate();
     }
 
+    /// Ctrl+F / Ctrl+H：显示/隐藏切换；当前是另一种形态时先切换形态。
+    pub fn toggle_find(&mut self, replace: bool) {
+        if !self.find.active {
+            self.show_find(replace);
+            return;
+        }
+        if self.find.replace_mode == replace {
+            self.close_find();
+        } else {
+            self.find.replace_mode = replace;
+            self.find.focus_replace = false;
+            self.focus = Focus::FindQuery;
+            self.invalidate();
+        }
+    }
+
+    /// 当前选区的首行文本（用于打开查找框时预填）。
+    fn selection_query_text(&self) -> Option<String> {
+        let tab = self.tab()?;
+        let (start, end) = tab.sel.range();
+        if start >= end {
+            return None;
+        }
+        let text = tab.doc.buffer.byte_slice(start, end);
+        let first = text.split('\n').next().unwrap_or("");
+        let first = first.strip_suffix('\r').unwrap_or(first);
+        if first.is_empty() {
+            None
+        } else {
+            Some(first.to_string())
+        }
+    }
+
     pub fn close_find(&mut self) {
         self.find.active = false;
+        self.find.matches.clear();
+        self.find.current = 0;
+        self.find_drag = None;
         self.focus = Focus::Editor;
         if let Some(tab) = self.tab_mut() {
             tab.matches.clear();
@@ -4372,7 +4468,7 @@ impl App {
         let text = self.tab().map(|t| t.doc.text()).unwrap_or_default();
         let matches = feather_core::search_all(
             &text,
-            &self.find.query,
+            &self.find.query.text,
             &self.find.options,
             20000,
         );
@@ -4400,7 +4496,7 @@ impl App {
         };
         if let Some((start, end)) = feather_core::search::find_next(
             &text,
-            &self.find.query,
+            &self.find.query.text,
             &self.find.options,
             from,
             backwards,
@@ -4453,30 +4549,30 @@ impl App {
 
     /// 回车提交查询词进历史（去重、最近在前、上限 20 条）。
     fn find_commit_history(&mut self) {
-        let query = self.find.query.clone();
+        let query = self.find.query.text.clone();
         if query.is_empty() {
             return;
         }
-        self.find.history.retain(|h| h != &query);
-        self.find.history.insert(0, query);
-        self.find.history.truncate(20);
+        self.find_history.retain(|h| h != &query);
+        self.find_history.insert(0, query);
+        self.find_history.truncate(20);
         self.find.history_nav = None;
     }
 
     /// 查找栏 Up：调出上一条（更近的）搜索历史；首次按下记住当前草稿。
     fn find_history_up(&mut self) {
-        if self.find.history.is_empty() {
+        if self.find_history.is_empty() {
             return;
         }
         if self.find.history_nav.is_none() {
-            self.find.draft = self.find.query.clone();
+            self.find.draft = self.find.query.text.clone();
             self.find.history_nav = Some(0);
         } else {
             let nav = self.find.history_nav.unwrap();
-            self.find.history_nav = Some((nav + 1).min(self.find.history.len() - 1));
+            self.find.history_nav = Some((nav + 1).min(self.find_history.len() - 1));
         }
-        let query = self.find.history[self.find.history_nav.unwrap()].clone();
-        self.find.query = query;
+        let query = self.find_history[self.find.history_nav.unwrap()].clone();
+        self.find.query.set_text_caret_end(query);
         self.find_query_edited();
         self.invalidate();
     }
@@ -4488,10 +4584,12 @@ impl App {
         };
         if nav == 0 {
             self.find.history_nav = None;
-            self.find.query = self.find.draft.clone();
+            let draft = self.find.draft.clone();
+            self.find.query.set_text_caret_end(draft);
         } else {
             self.find.history_nav = Some(nav - 1);
-            self.find.query = self.find.history[nav - 1].clone();
+            let query = self.find_history[nav - 1].clone();
+            self.find.query.set_text_caret_end(query);
         }
         self.find_query_edited();
         self.invalidate();
@@ -4509,7 +4607,7 @@ impl App {
         }
         let index = self.find.current.min(self.find.matches.len() - 1);
         let (start, end) = self.find.matches[index];
-        let replacement = self.find.replacement.clone();
+        let replacement = self.find.replacement.text.clone();
         if let Some(tab) = self.tab_mut() {
             tab.sel = Selection::with_anchor(start, end);
         }
@@ -4522,8 +4620,8 @@ impl App {
         let text = self.tab().map(|t| t.doc.text()).unwrap_or_default();
         let (new_text, count) = feather_core::search::replace_all(
             &text,
-            &self.find.query,
-            &self.find.replacement,
+            &self.find.query.text,
+            &self.find.replacement.text,
             &self.find.options,
         );
         if count == 0 {
@@ -4935,8 +5033,8 @@ impl App {
             CMD_COPY => self.copy(),
             CMD_PASTE => self.paste(),
             CMD_SELECT_ALL => self.select_all(),
-            CMD_FIND => self.show_find(false),
-            CMD_REPLACE => self.show_find(true),
+            CMD_FIND => self.toggle_find(false),
+            CMD_REPLACE => self.toggle_find(true),
             CMD_GOTO => self.open_palette_with(":"),
             CMD_FORMAT_DOC => self.format_active(false),
             CMD_FORMAT_SEL => self.format_active(true),
@@ -7209,8 +7307,13 @@ impl App {
         let max_rows = 12usize;
         let rows = self.palette.filtered.len().min(max_rows);
         let panel_w = (560.0 * self.scale).min(w - 40.0);
-        let panel_h = (rows.max(1) as f32) * row_h + 46.0 * self.scale;
         let y0 = 90.0 * self.scale;
+        // 重命名对话框没有列表：高度只留输入行 + 提示行，不按列表行预留。
+        let panel_h = if self.palette.mode == PaletteMode::Rename {
+            44.0 * self.scale + 28.0 * self.scale
+        } else {
+            (rows.max(1) as f32) * row_h + 46.0 * self.scale
+        };
         PaletteGeom {
             x0: (w - panel_w) * 0.5,
             y0,
@@ -7226,9 +7329,7 @@ impl App {
         self.palette.active = true;
         self.palette.mode = mode;
         self.palette.title = None;
-        self.palette.query.clear();
-        self.palette.caret = 0;
-        self.palette.anchor = None;
+        self.palette.input.clear();
         self.palette.selected = 0;
         self.rename_target = None;
         self.pending_reply = None;
@@ -7243,9 +7344,7 @@ impl App {
         self.palette.active = true;
         self.palette.mode = PaletteMode::Commands;
         self.palette.title = None;
-        self.palette.query = query.to_string();
-        self.palette.caret = self.palette.query.chars().count();
-        self.palette.anchor = None;
+        self.palette.input.set_text_caret_end(query);
         self.palette.selected = 0;
         self.rename_target = None;
         self.pending_reply = None;
@@ -7260,9 +7359,7 @@ impl App {
         self.palette.active = true;
         self.palette.mode = PaletteMode::Picker;
         self.palette.title = Some(title.to_string());
-        self.palette.query.clear();
-        self.palette.caret = 0;
-        self.palette.anchor = None;
+        self.palette.input.clear();
         self.palette.selected = 0;
         self.palette.items = items;
         self.rename_target = None;
@@ -7287,7 +7384,7 @@ impl App {
         if matches!(self.palette.mode, PaletteMode::Picker | PaletteMode::Rename) {
             return;
         }
-        self.palette.mode = match self.palette.query.chars().next() {
+        self.palette.mode = match self.palette.input.text.chars().next() {
             Some('>') => PaletteMode::OnlyCommands,
             Some('@') => PaletteMode::Symbols,
             Some(':') => PaletteMode::Lines,
@@ -7296,7 +7393,7 @@ impl App {
     }
 
     fn palette_raw_query(&self) -> String {
-        let q = self.palette.query.as_str();
+        let q = self.palette.input.text.as_str();
         let stripped = match self.palette.mode {
             PaletteMode::OnlyCommands => q.strip_prefix('>').unwrap_or(""),
             PaletteMode::Symbols => q.strip_prefix('@').unwrap_or(""),
@@ -7557,7 +7654,7 @@ impl App {
             && self.palette.items.is_empty()
             && self.pending_reply.is_some()
         {
-            let text = self.palette.query.clone();
+            let text = self.palette.input.text.clone();
             self.finish_pending_reply(Some(text));
             return;
         }
@@ -7573,6 +7670,7 @@ impl App {
             return;
         }
         self.palette.active = false;
+        self.palette_text_drag = false;
         self.focus = Focus::Editor;
         match item.action {
             PaletteAction::Command(id) => {
@@ -7595,13 +7693,29 @@ impl App {
         self.invalidate();
     }
 
-    /// 命令面板内的鼠标点击（点已在面板内）：重命名模式定位输入光标，
-    /// 其余模式点中某行即选中并执行。
-    fn palette_click(&mut self, x: f32, y: f32, shift: bool, geom: &PaletteGeom) {
-        if y < geom.rows_y {
-            if self.palette.mode == PaletteMode::Rename {
-                self.rename_click_caret(x, shift, geom);
+    /// 命令面板内的鼠标点击（点已在面板内）：输入区定位光标并开始拖选，
+    /// 其余区域点中某行即选中并执行。
+    fn palette_click(&mut self, x: f32, y: f32, shift: bool, clicks: u8, geom: &PaletteGeom) {
+        // 重命名对话框没有列表：输入行定位光标，提示行/空白聚焦输入框并放到末尾。
+        if self.palette.mode == PaletteMode::Rename {
+            if y < geom.rows_y {
+                self.palette_click_input(x, shift, clicks, geom);
+            } else {
+                if clicks >= 2 {
+                    self.palette.input.select_all();
+                } else {
+                    self.palette.input.move_caret_to(usize::MAX, false);
+                }
+                self.palette_text_drag = false;
+                self.caret_on = true;
+                self.caret_timer = Instant::now();
+                self.update_ime_position();
+                self.invalidate();
             }
+            return;
+        }
+        if y < geom.rows_y {
+            self.palette_click_input(x, shift, clicks, geom);
             return;
         }
         let rows = self.palette.filtered.len();
@@ -7616,183 +7730,128 @@ impl App {
         }
     }
 
-    /// 重命名输入框按点击位置定位光标：取离点击处最近的字符边界；
-    /// Shift+点击保持原锚点以延伸选区。
-    fn rename_click_caret(&mut self, x: f32, shift: bool, geom: &PaletteGeom) {
+    /// 命令面板输入区（命令过滤 / Picker / 重命名共用）的点击与选区。
+    fn palette_click_input(&mut self, x: f32, shift: bool, clicks: u8, geom: &PaletteGeom) {
+        let offset = self.palette_text_offset(x, geom);
+        let (start, end) = match clicks {
+            2 => self.palette.input.word_range(offset),
+            3 => (0, self.palette.input.text.len()),
+            _ => (offset, offset),
+        };
+        if clicks >= 2 {
+            self.palette.input.set_selection(start, end);
+        } else if shift {
+            // Shift+点击：保持锚点，移动光标扩展选区。
+            self.palette.input.caret = start;
+        } else {
+            self.palette.input.set_selection(offset, offset);
+        }
+        // 只有单击后按住才进入拖选，避免双击/三击选词后被微动截断。
+        self.palette_text_drag = clicks == 1;
+        self.caret_on = true;
+        self.caret_timer = Instant::now();
+        self.update_ime_position();
+        self.invalidate();
+    }
+
+    /// 命令面板输入框拖选：按当前指针位置移动光标（锚点保持不变）。
+    fn update_palette_text_drag(&mut self, x: f32) {
+        let geom = self.palette_geometry(self.window_w);
+        let rect = self.palette_text_rect(&geom);
+        let x = x.clamp(rect.0, rect.2);
+        let text = self.palette.input.text.clone();
+        let scroll = self.palette.input.scroll_x;
         let font = 13.0 * self.scale;
-        let text_x = geom.x0 + 14.0 * self.scale;
-        let text_right = geom.x0 + geom.panel_w - 14.0 * self.scale;
-        let target = (x - text_x).clamp(0.0, (text_right - text_x).max(0.0));
-        let chars: Vec<char> = self.palette.query.chars().collect();
-        let mut prefix = String::new();
-        let mut best = 0usize;
-        let mut best_d = f32::MAX;
-        for i in 0..=chars.len() {
-            let w = self
-                .renderer
-                .measure_text(&prefix, font, Some("Segoe UI"), false)
-                .unwrap_or(0.0);
-            let d = (w - target).abs();
-            if d < best_d {
-                best_d = d;
-                best = i;
-            }
-            if let Some(&ch) = chars.get(i) {
-                prefix.push(ch);
-            }
-        }
-        self.palette.anchor = if shift {
-            Some(self.palette.anchor.unwrap_or(self.palette.caret))
-        } else {
-            None
-        };
-        self.palette.caret = best;
+        let offset = self.text_offset_at_point(&text, rect.0, scroll, x, font);
+        self.palette.input.caret = offset;
+        self.caret_on = true;
+        self.caret_timer = Instant::now();
+        self.update_ime_position();
         self.invalidate();
     }
 
-    /// 重命名输入框的选区（字符索引，`[start, end)`）。
-    fn rename_selection(&self) -> (usize, usize) {
-        match self.palette.anchor {
-            Some(anchor) => (
-                anchor.min(self.palette.caret),
-                anchor.max(self.palette.caret),
-            ),
-            None => (self.palette.caret, self.palette.caret),
-        }
+    /// 输入框文本区矩形（绘制与命中判定共用）。
+    fn palette_text_rect(&self, geom: &PaletteGeom) -> (f32, f32, f32, f32) {
+        let pad = 14.0 * self.scale;
+        (
+            geom.x0 + pad,
+            geom.y0 + 4.0 * self.scale,
+            geom.x0 + geom.panel_w - pad,
+            geom.y0 + 34.0 * self.scale,
+        )
     }
 
-    /// 重命名输入框：插入字符（有选区时先替换）。
-    fn rename_insert(&mut self, ch: char) {
-        let (start, end) = self.rename_selection();
-        let query = &mut self.palette.query;
-        let start_b = char_byte_index(query, start);
-        let end_b = char_byte_index(query, end);
-        query.replace_range(start_b..end_b, &ch.to_string());
-        self.palette.caret = start + 1;
-        self.palette.anchor = None;
-        self.invalidate();
+    /// 面板输入框的鼠标横坐标 → 字节偏移。
+    fn palette_text_offset(&mut self, x: f32, geom: &PaletteGeom) -> usize {
+        let rect = self.palette_text_rect(geom);
+        let text = self.palette.input.text.clone();
+        let scroll = self.palette.input.scroll_x;
+        let font = 13.0 * self.scale;
+        let x = x.clamp(rect.0, rect.2);
+        self.text_offset_at_point(&text, rect.0, scroll, x, font)
     }
 
-    /// 重命名输入框：退格（有选区时只删选区）。
-    fn rename_backspace(&mut self) {
-        let (start, end) = self.rename_selection();
-        let (start, end) = if start == end {
-            (start.saturating_sub(1), end)
-        } else {
-            (start, end)
-        };
-        let query = &mut self.palette.query;
-        let start_b = char_byte_index(query, start);
-        let end_b = char_byte_index(query, end);
-        query.replace_range(start_b..end_b, "");
-        self.palette.caret = start;
-        self.palette.anchor = None;
-        self.invalidate();
-    }
-
-    /// 重命名输入框：删除光标后的字符。
-    fn rename_delete_forward(&mut self) {
-        let (start, end) = self.rename_selection();
-        let len = self.palette.query.chars().count();
-        let (start, end) = if start == end {
-            (start, (end + 1).min(len))
-        } else {
-            (start, end)
-        };
-        if start == end {
-            return;
-        }
-        let query = &mut self.palette.query;
-        let start_b = char_byte_index(query, start);
-        let end_b = char_byte_index(query, end);
-        query.replace_range(start_b..end_b, "");
-        self.palette.caret = start;
-        self.palette.anchor = None;
-        self.invalidate();
-    }
-
-    /// 重命名输入框：左右移动光标；`extend` 为 Shift 扩选。
-    fn rename_move(&mut self, delta: isize, extend: bool) {
-        let (start, end) = self.rename_selection();
-        let len = self.palette.query.chars().count() as isize;
-        let target = if !extend && start != end {
-            if delta < 0 {
-                start
-            } else {
-                end
-            }
-        } else {
-            (self.palette.caret as isize + delta).clamp(0, len) as usize
-        };
-        if extend {
-            if self.palette.anchor.is_none() {
-                self.palette.anchor = Some(self.palette.caret);
-            }
-        } else {
-            self.palette.anchor = None;
-        }
-        self.palette.caret = target;
-        self.invalidate();
-    }
-
-    /// 重命名输入框：Home / End。
-    fn rename_home_end(&mut self, end: bool, extend: bool) {
-        if extend {
-            if self.palette.anchor.is_none() {
-                self.palette.anchor = Some(self.palette.caret);
-            }
-        } else {
-            self.palette.anchor = None;
-        }
-        self.palette.caret = if end {
-            self.palette.query.chars().count()
-        } else {
-            0
-        };
-        self.invalidate();
-    }
-
-    /// 重命名输入框：粘贴剪贴板文本（过滤控制字符，保持单行）。
-    fn rename_paste(&mut self) {
-        let Some(text) = feather_win::clipboard_get_text() else {
-            return;
-        };
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        if text.is_empty() {
-            return;
-        }
-        let (start, end) = self.rename_selection();
-        let query = &mut self.palette.query;
-        let start_b = char_byte_index(query, start);
-        let end_b = char_byte_index(query, end);
-        query.replace_range(start_b..end_b, &text);
-        self.palette.caret = start + text.chars().count();
-        self.palette.anchor = None;
-        self.invalidate();
-    }
-
-    /// 重命名输入框的按键处理。
-    fn rename_prompt_key(&mut self, vk_num: u16, shift: bool, ctrl: bool) {
+    /// 面板输入框的通用编辑键（重命名 / 命令过滤 / Picker 共用）。
+    /// 返回 true 表示按键已被消费。
+    fn palette_text_key(&mut self, vk_num: u16, shift: bool, ctrl: bool) -> bool {
         match vk_num {
-            0x0D => {
-                self.suppress_char = true;
-                self.apply_rename_input();
+            0x08 => self.palette.input.backspace(),
+            0x2E => self.palette.input.delete_forward(),
+            0x25 => {
+                if ctrl {
+                    self.palette.input.move_word(false, shift);
+                } else {
+                    self.palette.input.move_caret(-1, shift);
+                }
             }
-            0x1B => self.close_rename_prompt(),
-            0x08 => self.rename_backspace(),
-            0x2E => self.rename_delete_forward(),
-            0x25 => self.rename_move(-1, shift),
-            0x27 => self.rename_move(1, shift),
-            0x24 => self.rename_home_end(false, shift),
-            0x23 => self.rename_home_end(true, shift),
-            0x41 if ctrl => {
-                self.palette.anchor = Some(0);
-                self.palette.caret = self.palette.query.chars().count();
+            0x27 => {
+                if ctrl {
+                    self.palette.input.move_word(true, shift);
+                } else {
+                    self.palette.input.move_caret(1, shift);
+                }
+            }
+            0x24 => self.palette.input.move_caret_to(0, shift),
+            0x23 => self.palette.input.move_caret_to(usize::MAX, shift),
+            0x41 if ctrl => self.palette.input.select_all(),
+            0x43 if ctrl => {
+                if let Some((start, end)) = self.palette.input.selection() {
+                    feather_win::clipboard_set_text(&self.palette.input.text[start..end]);
+                }
                 self.invalidate();
+                return true;
             }
-            0x56 if ctrl => self.rename_paste(),
-            _ => {}
+            0x58 if ctrl => {
+                if let Some((start, end)) = self.palette.input.selection() {
+                    let text = self.palette.input.text[start..end].to_string();
+                    feather_win::clipboard_set_text(&text);
+                    self.palette.input.backspace();
+                    self.palette_query_changed();
+                }
+                self.invalidate();
+                return true;
+            }
+            0x56 if ctrl => {
+                if let Some(text) = feather_win::clipboard_get_text() {
+                    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        self.palette.input.insert(&text);
+                        self.palette_query_changed();
+                    }
+                }
+                self.invalidate();
+                return true;
+            }
+            _ => return false,
         }
+        // 重命名模式不参与过滤，只请求重绘；其余模式按新文本刷新列表。
+        if self.palette.mode == PaletteMode::Rename {
+            self.invalidate();
+        } else {
+            self.palette_query_changed();
+        }
+        self.update_ime_position();
+        true
     }
 
     fn finish_pending_reply(&mut self, value: Option<String>) {
@@ -7804,6 +7863,7 @@ impl App {
             }
         }
         self.palette.active = false;
+        self.palette_text_drag = false;
         self.focus = Focus::Editor;
         self.pending_ui_prompt.clear();
         self.invalidate();
@@ -8600,14 +8660,8 @@ impl App {
         const GCS_COMPSTR: u32 = 0x0008;
         if flags & GCS_RESULTSTR != 0 {
             if let Some(text) = feather_win::ime::composition_string(self.hwnd, true) {
-                // 重命名输入框聚焦时把提交的文本写进文件名，而不是文档。
-                if self.palette.active && self.palette.mode == PaletteMode::Rename {
-                    for ch in text.chars().filter(|c| !c.is_control()) {
-                        self.rename_insert(ch);
-                    }
-                } else {
-                    self.insert_text(&text);
-                }
+                // 按当前焦点分发：重命名/命令面板/查找替换框/正文。
+                self.insert_focused_text(&text);
             }
         }
         if flags & GCS_COMPSTR != 0 {
@@ -8616,8 +8670,63 @@ impl App {
         self.update_ime_position();
     }
 
+    /// 把外部输入（IME 提交串、粘贴等）写进当前持有焦点的输入目标。
+    pub(crate) fn insert_focused_text(&mut self, text: &str) {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        if self.palette.active {
+            // 重命名/命令过滤/Picker 共用单行输入模型。
+            self.palette.input.insert(&text);
+            if self.palette.mode == PaletteMode::Rename {
+                self.invalidate();
+            } else {
+                self.palette_query_changed();
+            }
+            self.invalidate();
+            return;
+        }
+        if self.find_focused() {
+            if self.find.focus_replace {
+                self.find.replacement.insert(&text);
+            } else {
+                self.find.query.insert(&text);
+                self.find_query_edited();
+            }
+            self.invalidate();
+            return;
+        }
+        if self.focus == Focus::Nav {
+            return;
+        }
+        self.insert_text(&text);
+    }
+
     pub fn update_ime_position(&mut self) {
         let line_h = self.line_height();
+        if self.find_focused() {
+            if let Some((x, y, h)) = self.find_caret_point() {
+                feather_win::ime::set_ime_position(
+                    self.hwnd,
+                    x.round() as i32,
+                    y.round() as i32,
+                    h.round() as i32,
+                );
+                return;
+            }
+        }
+        if self.palette.active {
+            if let Some((x, y, h)) = self.palette_caret_point() {
+                feather_win::ime::set_ime_position(
+                    self.hwnd,
+                    x.round() as i32,
+                    y.round() as i32,
+                    h.round() as i32,
+                );
+                return;
+            }
+        }
         if let Some((x, y)) = self.caret_client_point() {
             feather_win::ime::set_ime_position(
                 self.hwnd,
@@ -8631,6 +8740,79 @@ impl App {
         let x = (self.nav_pane_width() + self.edge_padding()).round() as i32;
         let y = (self.editor_top(self.window_h) + self.edge_padding()).round() as i32;
         feather_win::ime::set_ime_position(self.hwnd, x, y, line_h.round() as i32);
+    }
+
+    /// 查找/替换输入框中光标的客户区像素位置（x, y, 行高）。
+    pub(crate) fn find_caret_point(&mut self) -> Option<(f32, f32, f32)> {
+        if !self.find_focused() {
+            return None;
+        }
+        let replace = self.find.focus_replace;
+        let layout = self.find_bar_layout();
+        let rect = if replace {
+            layout.replace
+        } else {
+            layout.query
+        };
+        let text = if replace {
+            self.find.replacement.text.clone()
+        } else {
+            self.find.query.text.clone()
+        };
+        let caret = if replace {
+            self.find.replacement.caret_byte()
+        } else {
+            self.find.query.caret_byte()
+        };
+        let scroll = if replace {
+            self.find.replacement.scroll_x
+        } else {
+            self.find.query.scroll_x
+        };
+        let font = layout.font;
+        let pad = 8.0 * self.scale;
+        let caret_x = self
+            .renderer
+            .measure_text(&text[..caret], font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let inner_w = (rect.2 - rect.0) - pad * 2.0;
+        let mut scroll = scroll;
+        if caret_x - scroll > inner_w {
+            scroll = caret_x - inner_w;
+        }
+        if caret_x - scroll < 0.0 {
+            scroll = caret_x;
+        }
+        let x = (rect.0 + pad + caret_x - scroll.max(0.0)).clamp(rect.0, rect.2);
+        let y = rect.1 + 4.0 * self.scale;
+        Some((x, y, rect.3 - rect.1 - 8.0 * self.scale))
+    }
+
+    /// 命令面板/重命名输入框中光标的客户区像素位置（x, y, 行高）。
+    pub(crate) fn palette_caret_point(&mut self) -> Option<(f32, f32, f32)> {
+        if !self.palette.active {
+            return None;
+        }
+        let geom = self.palette_geometry(self.window_w);
+        let rect = self.palette_text_rect(&geom);
+        let text = self.palette.input.text.clone();
+        let caret = self.palette.input.caret_byte();
+        let mut scroll = self.palette.input.scroll_x;
+        let font = 13.0 * self.scale;
+        let inner_w = (rect.2 - rect.0).max(1.0);
+        let caret_x = self
+            .renderer
+            .measure_text(&text[..caret], font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        if caret_x - scroll > inner_w {
+            scroll = caret_x - inner_w;
+        }
+        if caret_x - scroll < 0.0 {
+            scroll = caret_x;
+        }
+        let x = (rect.0 + caret_x - scroll.max(0.0)).clamp(rect.0, rect.2);
+        let y = rect.1 + 2.0 * self.scale;
+        Some((x, y, rect.3 - rect.1 - 4.0 * self.scale))
     }
 
     /// 光标在客户区中的像素位置，供 IME 组合窗口/候选框定位。
@@ -8724,29 +8906,27 @@ impl App {
             return;
         }
         if self.palette.active {
-            if self.palette.mode == PaletteMode::Rename {
-                if !ch.is_control() {
-                    self.rename_insert(ch);
-                }
-                return;
-            }
             if !ch.is_control() {
-                if self.palette.mode == PaletteMode::Picker {
-                    self.palette.query.push(ch);
-                    self.filter_palette();
+                let mut buf = [0u8; 4];
+                let text = ch.encode_utf8(&mut buf);
+                self.palette.input.insert(text);
+                if self.palette.mode == PaletteMode::Rename {
+                    self.invalidate();
                 } else {
-                    self.palette.query.push(ch);
                     self.palette_query_changed();
                 }
+                self.update_ime_position();
             }
             return;
         }
         if self.find_focused() {
             if !ch.is_control() {
+                let mut buf = [0u8; 4];
+                let text = ch.encode_utf8(&mut buf);
                 if self.find.focus_replace {
-                    self.find.replacement.push(ch);
+                    self.find.replacement.insert(text);
                 } else {
-                    self.find.query.push(ch);
+                    self.find.query.insert(text);
                     self.find_query_edited();
                 }
                 self.invalidate();
@@ -8815,31 +8995,38 @@ impl App {
         }
 
         if self.palette.active {
-            if self.palette.mode == PaletteMode::Rename {
-                self.rename_prompt_key(vk_num, shift, ctrl);
-                return;
-            }
             match vk_num {
-                0x26 => self.palette_move(-1), // Up
-                0x28 => self.palette_move(1),  // Down
+                0x26 => {
+                    // Rename 没有列表，上下键不移动选择。
+                    if self.palette.mode != PaletteMode::Rename {
+                        self.palette_move(-1);
+                    }
+                }
+                0x28 => {
+                    if self.palette.mode != PaletteMode::Rename {
+                        self.palette_move(1);
+                    }
+                }
                 0x0D => {
                     self.suppress_char = true;
                     self.palette_execute();
                 }
                 0x1B => {
-                    if self.pending_reply.is_some() {
+                    if self.palette.mode == PaletteMode::Rename {
+                        self.close_rename_prompt();
+                    } else if self.pending_reply.is_some() {
                         self.finish_pending_reply(None);
                     } else {
                         self.palette.active = false;
+                        self.palette_text_drag = false;
                         self.focus = Focus::Editor;
                         self.invalidate();
                     }
                 }
-                0x08 => {
-                    self.palette.query.pop();
-                    self.palette_query_changed();
+                _ => {
+                    // 输入框通用编辑键（方向键/Home/End/删除/Ctrl+A/C/X/V）。
+                    self.palette_text_key(vk_num, shift, ctrl);
                 }
-                _ => {}
             }
             return;
         }
@@ -8849,6 +9036,75 @@ impl App {
             if vk_num == VK_F11.0 && !ctrl && !shift && !alt {
                 self.command(CMD_FULLSCREEN);
                 return;
+            }
+            // Ctrl+F / Ctrl+H 在输入框内也要能切换显示/隐藏（走可配置快捷键表）。
+            if ctrl
+                && matches!(
+                    self.command_for_combo(vk_num, ctrl, shift, alt),
+                    Some(CMD_FIND) | Some(CMD_REPLACE)
+                )
+            {
+                self.suppress_char = true;
+                self.toggle_find(
+                    self.command_for_combo(vk_num, ctrl, shift, alt) == Some(CMD_REPLACE),
+                );
+                return;
+            }
+            if ctrl {
+                match vk_num {
+                    0x41 => {
+                        // Ctrl+A：全选当前输入框
+                        self.suppress_char = true;
+                        let field = self.find_field_mut();
+                        field.anchor = 0;
+                        field.caret = field.text.len();
+                        self.invalidate();
+                        return;
+                    }
+                    0x43 => {
+                        // Ctrl+C：复制输入框选区
+                        self.suppress_char = true;
+                        let field = self.find_field_mut();
+                        if let Some((start, end)) = field.selection() {
+                            feather_win::clipboard_set_text(&field.text[start..end]);
+                        }
+                        return;
+                    }
+                    0x58 => {
+                        // Ctrl+X：剪切输入框选区
+                        self.suppress_char = true;
+                        let text = {
+                            let field = self.find_field_mut();
+                            match field.selection() {
+                                Some((start, end)) => {
+                                    let text = field.text[start..end].to_string();
+                                    feather_win::clipboard_set_text(&text);
+                                    field.backspace();
+                                    text
+                                }
+                                None => String::new(),
+                            }
+                        };
+                        if !text.is_empty() && !self.find.focus_replace {
+                            self.find_query_edited();
+                        }
+                        self.invalidate();
+                        return;
+                    }
+                    0x56 => {
+                        // Ctrl+V：粘贴进输入框
+                        self.suppress_char = true;
+                        if let Some(text) = feather_win::clipboard_get_text() {
+                            let text: String =
+                                text.chars().filter(|c| !c.is_control()).collect();
+                            if !text.is_empty() {
+                                self.insert_focused_text(&text);
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
             }
             match vk_num {
                 0x1B => self.close_find(),
@@ -8875,17 +9131,44 @@ impl App {
                         self.invalidate();
                     }
                 }
+                0x25 => {
+                    // Left
+                    self.find_field_mut().move_caret(-1, shift);
+                    self.invalidate();
+                }
+                0x27 => {
+                    // Right
+                    self.find_field_mut().move_caret(1, shift);
+                    self.invalidate();
+                }
+                0x24 => {
+                    // Home
+                    self.find_field_mut().move_caret_to(0, shift);
+                    self.invalidate();
+                }
+                0x23 => {
+                    // End
+                    self.find_field_mut().move_caret_to(usize::MAX, shift);
+                    self.invalidate();
+                }
+                0x2E => {
+                    // Delete
+                    self.find_field_mut().delete_forward();
+                    if !self.find.focus_replace {
+                        self.find_query_edited();
+                    }
+                    self.invalidate();
+                }
                 0x08 => {
-                    if self.find.focus_replace {
-                        self.find.replacement.pop();
-                    } else {
-                        self.find.query.pop();
+                    self.find_field_mut().backspace();
+                    if !self.find.focus_replace {
                         self.find_query_edited();
                     }
                     self.invalidate();
                 }
                 _ => {}
             }
+            self.update_ime_position();
             return;
         }
 
@@ -9001,8 +9284,12 @@ impl App {
             }
             v if v == VK_DELETE.0 => self.delete_forward(),
             v if v == VK_ESCAPE.0 => {
-                self.focus = Focus::Editor;
-                self.invalidate();
+                if self.find.active {
+                    self.close_find();
+                } else {
+                    self.focus = Focus::Editor;
+                    self.invalidate();
+                }
             }
             0x72 => self.find_next(false), // F3
             _ => {}
@@ -9056,11 +9343,12 @@ impl App {
         if self.palette.active {
             let geom = self.palette_geometry(self.window_w);
             if geom.contains(x, y) {
-                self.palette_click(x, y, shift, &geom);
+                self.palette_click(x, y, shift, clicks, &geom);
                 return;
             }
             // 点击面板外关闭
             self.palette.active = false;
+            self.palette_text_drag = false;
             self.rename_target = None;
             self.focus = Focus::Editor;
             self.invalidate();
@@ -9122,7 +9410,7 @@ impl App {
             return;
         }
         if self.find.active && y < self.editor_top(self.window_h) {
-            self.handle_find_click(x, y);
+            self.handle_find_click(x, y, shift, clicks);
             return;
         }
         // 折叠三角优先响应。
@@ -9359,6 +9647,24 @@ impl App {
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        // 命令面板/重命名输入框拖选中：持续更新光标（锚点保持不变）。
+        if self.palette_text_drag {
+            if self.palette.active {
+                self.update_palette_text_drag(x);
+            } else {
+                self.palette_text_drag = false;
+            }
+            return;
+        }
+        // 查找/替换输入框拖选中：持续更新光标（锚点保持不变）。
+        if let Some(replace) = self.find_drag {
+            if self.find.active {
+                self.update_find_drag(x, replace);
+            } else {
+                self.find_drag = None;
+            }
+            return;
+        }
         // 窗格分隔线/滚动条拖动中。
         if self.nav_mouse_move(x, y) {
             return;
@@ -9753,6 +10059,9 @@ impl App {
     /// 鼠标左键松开；`(x, y)` 为松开处的客户区坐标（按住期间窗口持有捕获，
     /// 移出窗口也会送到这里）。
     pub fn on_mouse_up(&mut self, x: f32, y: f32) {
+        // 查找框拖选结束。
+        self.find_drag = None;
+        self.palette_text_drag = false;
         // 拖放释放：按 armed 来源收尾。
         if self.text_drag.active {
             self.finish_text_drag();
@@ -9855,7 +10164,97 @@ impl App {
         self.find.active && matches!(self.focus, Focus::FindQuery | Focus::FindReplace)
     }
 
-    fn handle_find_click(&mut self, x: f32, y: f32) {
+    /// 当前聚焦的查找输入框（替换框或查找框）。
+    fn find_field_mut(&mut self) -> &mut crate::types::TextFieldState {
+        if self.find.focus_replace {
+            &mut self.find.replacement
+        } else {
+            &mut self.find.query
+        }
+    }
+
+    /// 鼠标横坐标换算为输入框内的字节偏移（吸附到字符边界）。
+    fn find_field_offset(&mut self, rect: (f32, f32, f32, f32), x: f32, replace: bool) -> usize {
+        let (text, scroll) = if replace {
+            (
+                self.find.replacement.text.clone(),
+                self.find.replacement.scroll_x,
+            )
+        } else {
+            (self.find.query.text.clone(), self.find.query.scroll_x)
+        };
+        let font = 12.5 * self.scale;
+        let pad = 8.0 * self.scale;
+        self.text_offset_at_point(&text, rect.0 + pad, scroll, x, font)
+    }
+
+    /// 单行输入框的鼠标横坐标换算为字节偏移：取离点击处最近的字符边界。
+    fn text_offset_at_point(
+        &mut self,
+        text: &str,
+        text_left: f32,
+        scroll: f32,
+        x: f32,
+        font: f32,
+    ) -> usize {
+        let local = x - text_left + scroll;
+        if local <= 0.0 {
+            return 0;
+        }
+        let mut prev_x = 0.0f32;
+        let mut prev_i = 0usize;
+        for (i, ch) in text.char_indices() {
+            let end = i + ch.len_utf8();
+            let w = self
+                .renderer
+                .measure_text(&text[..end], font, Some("Segoe UI"), false)
+                .unwrap_or(0.0);
+            if w >= local {
+                return if local - prev_x < w - local { prev_i } else { end };
+            }
+            prev_x = w;
+            prev_i = end;
+        }
+        text.len()
+    }
+
+    /// 查找框点击后的光标/选区设置，并按点击次数选词/全选。
+    fn apply_find_click(&mut self, offset: usize, shift: bool, clicks: u8, replace: bool) {
+        let (start, end) = {
+            let field = if replace {
+                &self.find.replacement
+            } else {
+                &self.find.query
+            };
+            match clicks {
+                2 => field.word_range(offset),
+                3 => (0, field.text.len()),
+                _ => (offset, offset),
+            }
+        };
+        let field = if replace {
+            &mut self.find.replacement
+        } else {
+            &mut self.find.query
+        };
+        if clicks >= 2 {
+            field.set_selection(start, end);
+        } else if shift {
+            // Shift+点击：保持锚点，移动光标扩展选区。
+            field.caret = start;
+        } else {
+            field.set_selection(offset, offset);
+        }
+        // 只有单击后按住才进入拖选，避免双击/三击选词后被微动截断。
+        self.find_drag = if clicks == 1 { Some(replace) } else { None };
+        self.caret_on = true;
+        self.caret_timer = Instant::now();
+        self.update_ime_position();
+        self.invalidate();
+    }
+
+    fn handle_find_click(&mut self, x: f32, y: f32, shift: bool, clicks: u8) {
+        self.find_drag = None;
         let Some(hit) = self.find_bar_layout().hit(x, y) else {
             return;
         };
@@ -9863,12 +10262,16 @@ impl App {
             FindBarHit::Query => {
                 self.find.focus_replace = false;
                 self.focus = Focus::FindQuery;
-                self.invalidate();
+                let rect = self.find_bar_layout().query;
+                let offset = self.find_field_offset(rect, x, false);
+                self.apply_find_click(offset, shift, clicks, false);
             }
             FindBarHit::ReplaceField => {
                 self.find.focus_replace = true;
                 self.focus = Focus::FindReplace;
-                self.invalidate();
+                let rect = self.find_bar_layout().replace;
+                let offset = self.find_field_offset(rect, x, true);
+                self.apply_find_click(offset, shift, clicks, true);
             }
             FindBarHit::ToggleCase => {
                 self.find.options.case_sensitive = !self.find.options.case_sensitive;
@@ -9889,6 +10292,27 @@ impl App {
             FindBarHit::ReplaceAll => self.replace_all(),
         }
     }
+
+    /// 查找输入框拖选：按当前指针位置移动光标（锚点保持不变）。
+    fn update_find_drag(&mut self, x: f32, replace: bool) {
+        let rect = if replace {
+            self.find_bar_layout().replace
+        } else {
+            self.find_bar_layout().query
+        };
+        let x = x.clamp(rect.0 + 1.0, rect.2 - 1.0);
+        let offset = self.find_field_offset(rect, x, replace);
+        let field = if replace {
+            &mut self.find.replacement
+        } else {
+            &mut self.find.query
+        };
+        field.caret = offset;
+        self.caret_on = true;
+        self.caret_timer = Instant::now();
+        self.invalidate();
+    }
+
 
     /// 当前查找栏的控件几何（绘制与命中判定共用）。
     pub fn find_bar_layout(&mut self) -> FindBarLayout {

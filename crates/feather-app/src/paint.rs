@@ -1144,26 +1144,76 @@ impl App {
 
         self.paint_scrollbar(theme);
 
-        // IME 组合串提示：跟随光标绘制，避免出现在编辑区底部。
-        if let Some(comp) = self.ime_composition.clone() {
-            if !comp.is_empty() {
-                let (cx, cy) = self
-                    .caret_client_point()
-                    .unwrap_or((layout.text_left, layout.editor_bottom - 24.0 * self.scale));
-                let _ = self.renderer.draw_text(
-                    &comp,
-                    cx,
-                    cy,
-                    font,
-                    Some("Segoe UI"),
-                    false,
-                    theme.dim,
-                    &[],
-                    800.0,
-                );
+        // IME 组合串提示：跟随编辑器光标绘制，避免出现在编辑区底部。
+        if self.focus == Focus::Editor {
+            if let Some(comp) = self.ime_composition.clone() {
+                if !comp.is_empty() {
+                    let (cx, cy) = self
+                        .caret_client_point()
+                        .unwrap_or((layout.text_left, layout.editor_bottom - 24.0 * self.scale));
+                    let _ = self.renderer.draw_text(
+                        &comp,
+                        cx,
+                        cy,
+                        font,
+                        Some("Segoe UI"),
+                        false,
+                        theme.dim,
+                        &[],
+                        800.0,
+                    );
+                }
             }
         }
         let _ = h;
+    }
+
+    /// 单行输入框的绘制度量：滚动偏移（回写）、光标 x 与选区像素区间。
+    /// 查找/替换、命令面板与重命名输入框共用。
+    fn text_field_metrics(
+        &mut self,
+        text: &str,
+        caret: usize,
+        anchor: usize,
+        scroll: &mut f32,
+        text_left: f32,
+        text_right: f32,
+        font: f32,
+    ) -> (f32, Option<(f32, f32)>) {
+        let inner_w = (text_right - text_left).max(1.0);
+        let caret = caret.min(text.len());
+        let caret_x = self
+            .renderer
+            .measure_text(&text[..caret], font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let total_w = self
+            .renderer
+            .measure_text(text, font, Some("Segoe UI"), false)
+            .unwrap_or(0.0);
+        let mut sc = *scroll;
+        if caret_x - sc > inner_w {
+            sc = caret_x - inner_w;
+        }
+        if caret_x - sc < 0.0 {
+            sc = caret_x;
+        }
+        sc = sc.clamp(0.0, (total_w - inner_w).max(0.0));
+        *scroll = sc;
+        let selection = if anchor != caret {
+            let (a, b) = (anchor.min(caret), anchor.max(caret));
+            let ax = self
+                .renderer
+                .measure_text(&text[..a], font, Some("Segoe UI"), false)
+                .unwrap_or(0.0);
+            let bx = self
+                .renderer
+                .measure_text(&text[..b], font, Some("Segoe UI"), false)
+                .unwrap_or(0.0);
+            Some((ax, bx))
+        } else {
+            None
+        };
+        (caret_x, selection)
     }
 
     /// 编辑器右侧竖向滚动条（覆盖层，不改变文本排版宽度）。
@@ -1203,36 +1253,107 @@ impl App {
 
         // 查询框
         let q = lay.query;
+        let focus_query = self.focus == Focus::FindQuery;
         let _ = self.renderer.fill_rect(rect(q.0, q.1, q.2, q.3), theme.bg);
         let _ = self.renderer.draw_rect(
             rect(q.0, q.1, q.2, q.3),
-            if self.focus == Focus::FindQuery {
+            if focus_query {
                 theme.accent
             } else {
                 theme.find_bar_border
             },
             1.0,
         );
-        let query_display = if self.find.query.is_empty() {
-            "查找".to_string()
-        } else {
-            self.find.query.clone()
-        };
-        let _ = self.renderer.draw_text(
-            &query_display,
-            q.0 + 8.0 * self.scale,
-            q.1 + (q.3 - q.1 - font * 1.3) * 0.5,
-            font,
-            Some("Segoe UI"),
-            false,
-            if self.find.query.is_empty() {
-                theme.dim
+        let text_y = q.1 + (q.3 - q.1 - font * 1.3) * 0.5;
+        let pad = 8.0 * self.scale;
+        {
+            let text = self.find.query.text.clone();
+            let caret = self.find.query.caret_byte();
+            let anchor = self
+                .find
+                .query
+                .anchor
+                .min(self.find.query.text.len());
+            let mut scroll = self.find.query.scroll_x;
+            let (caret_x, selection) = self.text_field_metrics(
+                &text,
+                caret,
+                anchor,
+                &mut scroll,
+                q.0 + pad,
+                q.2 - pad,
+                font,
+            );
+            self.find.query.scroll_x = scroll;
+            let text_x = q.0 + pad - scroll;
+            let _ = self.renderer.push_clip(rect(
+                q.0 + 1.0,
+                q.1 + 1.0,
+                q.2 - 1.0,
+                q.3 - 1.0,
+            ));
+            if let Some((a, b)) = selection {
+                let _ = self.renderer.fill_rect(
+                    rect(text_x + a, q.1 + 2.0, text_x + b, q.3 - 2.0),
+                    theme.selection,
+                );
+            }
+            if text.is_empty() {
+                let _ = self.renderer.draw_text(
+                    "查找",
+                    q.0 + pad,
+                    text_y,
+                    font,
+                    Some("Segoe UI"),
+                    false,
+                    theme.dim,
+                    &[],
+                    100000.0,
+                );
             } else {
-                theme.fg
-            },
-            &[],
-            (q.2 - q.0) - 16.0,
-        );
+                let _ = self.renderer.draw_text(
+                    &text,
+                    text_x,
+                    text_y,
+                    font,
+                    Some("Segoe UI"),
+                    false,
+                    theme.fg,
+                    &[],
+                    100000.0,
+                );
+            }
+            if focus_query && self.caret_on {
+                let cx = text_x + caret_x;
+                let _ = self.renderer.draw_line_seg(
+                    cx,
+                    q.1 + 3.0 * self.scale,
+                    cx,
+                    q.3 - 3.0 * self.scale,
+                    theme.caret,
+                    1.5 * self.scale,
+                );
+            }
+            // IME 组合串跟随查找框光标，而不是编辑器光标。
+            if focus_query {
+                if let Some(comp) = self.ime_composition.clone() {
+                    if !comp.is_empty() {
+                        let _ = self.renderer.draw_text(
+                            &comp,
+                            text_x + caret_x,
+                            text_y,
+                            font,
+                            Some("Segoe UI"),
+                            false,
+                            theme.dim,
+                            &[],
+                            100000.0,
+                        );
+                    }
+                }
+            }
+            self.renderer.pop_clip();
+        }
 
         // 开关（Aa / W / .*），底色右侧留 2 像素间隙。
         let toggles = [
@@ -1299,36 +1420,105 @@ impl App {
         // 替换行
         if self.find.replace_mode {
             let f = lay.replace;
+            let focus_replace = self.focus == Focus::FindReplace;
             let _ = self.renderer.fill_rect(rect(f.0, f.1, f.2, f.3), theme.bg);
             let _ = self.renderer.draw_rect(
                 rect(f.0, f.1, f.2, f.3),
-                if self.focus == Focus::FindReplace {
+                if focus_replace {
                     theme.accent
                 } else {
                     theme.find_bar_border
                 },
                 1.0,
             );
-            let replacement_display = if self.find.replacement.is_empty() {
-                "替换为".to_string()
-            } else {
-                self.find.replacement.clone()
-            };
-            let _ = self.renderer.draw_text(
-                &replacement_display,
-                f.0 + 8.0 * self.scale,
-                f.1 + (f.3 - f.1 - font * 1.3) * 0.5,
-                font,
-                Some("Segoe UI"),
-                false,
-                if self.find.replacement.is_empty() {
-                    theme.dim
+            let text_y = f.1 + (f.3 - f.1 - font * 1.3) * 0.5;
+            {
+                let text = self.find.replacement.text.clone();
+                let caret = self.find.replacement.caret_byte();
+                let anchor = self
+                    .find
+                    .replacement
+                    .anchor
+                    .min(self.find.replacement.text.len());
+                let mut scroll = self.find.replacement.scroll_x;
+                let (caret_x, selection) = self.text_field_metrics(
+                    &text,
+                    caret,
+                    anchor,
+                    &mut scroll,
+                    f.0 + pad,
+                    f.2 - pad,
+                    font,
+                );
+                self.find.replacement.scroll_x = scroll;
+                let text_x = f.0 + pad - scroll;
+                let _ = self.renderer.push_clip(rect(
+                    f.0 + 1.0,
+                    f.1 + 1.0,
+                    f.2 - 1.0,
+                    f.3 - 1.0,
+                ));
+                if let Some((a, b)) = selection {
+                    let _ = self.renderer.fill_rect(
+                        rect(text_x + a, f.1 + 2.0, text_x + b, f.3 - 2.0),
+                        theme.selection,
+                    );
+                }
+                if text.is_empty() {
+                    let _ = self.renderer.draw_text(
+                        "替换为",
+                        f.0 + pad,
+                        text_y,
+                        font,
+                        Some("Segoe UI"),
+                        false,
+                        theme.dim,
+                        &[],
+                        100000.0,
+                    );
                 } else {
-                    theme.fg
-                },
-                &[],
-                (f.2 - f.0) - 16.0,
-            );
+                    let _ = self.renderer.draw_text(
+                        &text,
+                        text_x,
+                        text_y,
+                        font,
+                        Some("Segoe UI"),
+                        false,
+                        theme.fg,
+                        &[],
+                        100000.0,
+                    );
+                }
+                if focus_replace && self.caret_on {
+                    let cx = text_x + caret_x;
+                    let _ = self.renderer.draw_line_seg(
+                        cx,
+                        f.1 + 3.0 * self.scale,
+                        cx,
+                        f.3 - 3.0 * self.scale,
+                        theme.caret,
+                        1.5 * self.scale,
+                    );
+                }
+                if focus_replace {
+                    if let Some(comp) = self.ime_composition.clone() {
+                        if !comp.is_empty() {
+                            let _ = self.renderer.draw_text(
+                                &comp,
+                                text_x + caret_x,
+                                text_y,
+                                font,
+                                Some("Segoe UI"),
+                                false,
+                                theme.dim,
+                                &[],
+                                100000.0,
+                            );
+                        }
+                    }
+                }
+                self.renderer.pop_clip();
+            }
             let b1 = lay.replace_btn;
             let _ = self.renderer.fill_rect(
                 rect(b1.0, b1.1, b1.2, b1.3),
@@ -1497,52 +1687,45 @@ impl App {
         );
         let _ = self.renderer.draw_rect(rect(x0, y0, x0 + panel_w, y0 + panel_h), theme.border, 1.0);
         let font = 13.0 * self.scale;
-        // 重命名输入框：先画选区底色，再画文本与光标。
+        // 输入框：所有模式共用选区、光标与水平滚动（重命名 / 命令过滤 / Picker）。
         let is_rename = self.palette.mode == crate::types::PaletteMode::Rename;
         let text_x = x0 + 14.0 * self.scale;
         let text_right = x0 + panel_w - 14.0 * self.scale;
-        let mut caret_x = None;
-        if is_rename {
-            let (start, end) = match self.palette.anchor {
-                Some(anchor) => (
-                    anchor.min(self.palette.caret),
-                    anchor.max(self.palette.caret),
+        let text = self.palette.input.text.clone();
+        let caret = self.palette.input.caret_byte();
+        let anchor = self.palette.input.anchor.min(self.palette.input.text.len());
+        let mut scroll = self.palette.input.scroll_x;
+        let (caret_x, selection) = self.text_field_metrics(
+            &text,
+            caret,
+            anchor,
+            &mut scroll,
+            text_x,
+            text_right,
+            font,
+        );
+        self.palette.input.scroll_x = scroll;
+        let draw_x = text_x - scroll;
+        let _ = self.renderer.push_clip(rect(
+            text_x - 2.0,
+            y0 + 4.0 * self.scale,
+            text_right + 2.0,
+            y0 + 34.0 * self.scale,
+        ));
+        if let Some((left, right)) = selection {
+            let _ = self.renderer.fill_rect(
+                rect(
+                    (draw_x + left).min(text_right),
+                    y0 + 7.0 * self.scale,
+                    (draw_x + right).min(text_right),
+                    y0 + 31.0 * self.scale,
                 ),
-                None => (self.palette.caret, self.palette.caret),
-            };
-            let prefix: String = self.palette.query.chars().take(start).collect();
-            let selected: String = self
-                .palette
-                .query
-                .chars()
-                .skip(start)
-                .take(end - start)
-                .collect();
-            let prefix_w = self
-                .renderer
-                .measure_text(&prefix, font, Some("Segoe UI"), false)
-                .unwrap_or(0.0);
-            let sel_w = if end > start {
-                self.renderer
-                    .measure_text(&selected, font, Some("Segoe UI"), false)
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            if end > start {
-                let left = (text_x + prefix_w).min(text_right);
-                let right = (text_x + prefix_w + sel_w).min(text_right);
-                if right > left {
-                    let _ = self.renderer.fill_rect(
-                        rect(left, y0 + 7.0 * self.scale, right, y0 + 31.0 * self.scale),
-                        theme.selection,
-                    );
-                }
-            }
-            caret_x = Some((text_x + prefix_w).min(text_right));
+                theme.selection,
+            );
         }
-        let query = if self.palette.query.is_empty() {
-            self.palette
+        if text.is_empty() {
+            let placeholder = self
+                .palette
                 .title
                 .clone()
                 .unwrap_or_else(|| match self.palette.mode {
@@ -1550,35 +1733,59 @@ impl App {
                     crate::types::PaletteMode::Symbols => "输入符号名（@ 前缀）".to_string(),
                     crate::types::PaletteMode::Lines => "输入行号或文本（: 前缀）".to_string(),
                     _ => "输入命令，或 > 命令 / @ 符号 / : 行号".to_string(),
-                })
+                });
+            let _ = self.renderer.draw_text(
+                &placeholder,
+                text_x,
+                y0 + 10.0 * self.scale,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.dim,
+                &[],
+                100000.0,
+            );
         } else {
-            self.palette.query.clone()
-        };
-        let _ = self.renderer.draw_text(
-            &query,
-            x0 + 14.0 * self.scale,
-            y0 + 10.0 * self.scale,
-            font,
-            Some("Segoe UI"),
-            false,
-            if self.palette.query.is_empty() {
-                theme.dim
-            } else {
-                theme.fg
-            },
-            &[],
-            panel_w - 28.0,
-        );
-        if let Some(caret_x) = caret_x {
+            let _ = self.renderer.draw_text(
+                &text,
+                draw_x,
+                y0 + 10.0 * self.scale,
+                font,
+                Some("Segoe UI"),
+                false,
+                theme.fg,
+                &[],
+                100000.0,
+            );
+        }
+        if self.caret_on {
+            let cx = draw_x + caret_x;
             let _ = self.renderer.draw_line_seg(
-                caret_x,
+                cx,
                 y0 + 8.0 * self.scale,
-                caret_x,
+                cx,
                 y0 + 30.0 * self.scale,
                 theme.caret,
                 1.5 * self.scale,
             );
         }
+        // IME 组合串跟随面板输入框光标。
+        if let Some(comp) = self.ime_composition.clone() {
+            if !comp.is_empty() {
+                let _ = self.renderer.draw_text(
+                    &comp,
+                    draw_x + caret_x,
+                    y0 + 10.0 * self.scale,
+                    font,
+                    Some("Segoe UI"),
+                    false,
+                    theme.dim,
+                    &[],
+                    100000.0,
+                );
+            }
+        }
+        self.renderer.pop_clip();
         let _ = self.renderer.fill_rect(
             rect(
                 x0 + 10.0 * self.scale,

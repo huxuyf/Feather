@@ -63,6 +63,8 @@ pub struct Tab {
     pub wrap_total: Option<(u64, f32, usize, f32)>,
     /// 导航窗格状态：根目录、已展开文件夹与滚动位置，各标签页互不影响。
     pub nav: TabNavState,
+    /// 查找/替换状态：各标签页互不影响（切换标签时随标签保存/恢复）。
+    pub find: FindState,
 }
 
 /// 单个标签页的导航窗格状态（只存内存，不写入会话文件）。
@@ -114,6 +116,7 @@ impl Tab {
             fold_cache: None,
             wrap_total: None,
             nav: TabNavState::default(),
+            find: FindState::default(),
         }
     }
 
@@ -216,6 +219,61 @@ mod fold_tests {
     }
 }
 
+#[cfg(test)]
+mod text_field_tests {
+    use super::*;
+
+    // 插入中文后光标按字符边界推进；退格只删一个字符而不是一个字节。
+    #[test]
+    fn insert_and_backspace_keep_char_boundary() {
+        let mut field = TextFieldState::default();
+        field.insert("查找");
+        field.insert("a");
+        assert_eq!(field.text, "查找a");
+        assert_eq!(field.caret, "查找a".len());
+        field.backspace();
+        assert_eq!(field.text, "查找");
+        assert_eq!(field.caret, "查找".len());
+        assert!(field.text.is_char_boundary(field.caret));
+    }
+
+    // 选中文本后输入会替换选区，Backspace 只删选区。
+    #[test]
+    fn selection_replaced_by_insert() {
+        let mut field = TextFieldState::default();
+        field.set_text_caret_end("abcdef");
+        field.set_selection(2, 5);
+        assert_eq!(field.selection(), Some((2, 5)));
+        field.insert("中");
+        assert_eq!(field.text, "ab中f");
+        assert_eq!(field.caret, "ab中".len());
+        assert_eq!(field.selection(), None);
+    }
+
+    // 双击选词：识别连续字母数字下划线。
+    #[test]
+    fn word_range_picks_identifier() {
+        let mut field = TextFieldState::default();
+        field.set_text_caret_end("foo bar_baz 12");
+        let offset = field.text.find("bar_baz").unwrap() + 2;
+        let (start, end) = field.word_range(offset);
+        assert_eq!(&field.text[start..end], "bar_baz");
+    }
+
+    // Shift 扩选保留锚点，方向键无 Shift 时收敛到选区边缘。
+    #[test]
+    fn shift_extends_and_plain_moves_collapse() {
+        let mut field = TextFieldState::default();
+        field.set_text_caret_end("abcd");
+        field.move_caret_to(1, false);
+        field.move_caret(1, true);
+        assert_eq!(field.selection(), Some((1, 2)));
+        field.move_caret(1, false);
+        assert_eq!(field.selection(), None);
+        assert_eq!(field.caret, 2);
+    }
+}
+
 /// 选中文本拖放的手势状态机：按下（选区内）→ 移动越阈值 → 拖动 → 释放投放。
 #[derive(Default)]
 pub struct TextDragState {
@@ -270,11 +328,237 @@ pub enum Focus {
     Nav,
 }
 
+/// 单行输入框状态：文本 + 光标 + 选区 + 水平滚动偏移。
+/// 查找/替换两个输入框共用，字节偏移始终落在字符边界上。
+#[derive(Debug, Clone, Default)]
+pub struct TextFieldState {
+    pub text: String,
+    /// 光标（字节偏移）。
+    pub caret: usize,
+    /// 选区锚点（字节偏移）；与 `caret` 相同表示没有选区。
+    pub anchor: usize,
+    /// 水平滚动偏移（像素），保证光标可见。
+    pub scroll_x: f32,
+}
+
+impl TextFieldState {
+    fn clamp_boundary(&self, offset: usize) -> usize {
+        floor_char_boundary(&self.text, offset)
+    }
+
+    /// 选区范围；没有选区时为 None。
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let (a, b) = if self.anchor <= self.caret {
+            (self.anchor, self.caret)
+        } else {
+            (self.caret, self.anchor)
+        };
+        if a < b {
+            Some((self.clamp_boundary(a), self.clamp_boundary(b)))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// 整体替换并全选（打开查找时带入选区文本）。
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.caret = self.text.len();
+        self.anchor = 0;
+        self.scroll_x = 0.0;
+    }
+
+    /// 整体替换并把光标放到末尾（不带选区，供历史回填）。
+    pub fn set_text_caret_end(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.caret = self.text.len();
+        self.anchor = self.caret;
+        self.scroll_x = 0.0;
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.caret = 0;
+        self.anchor = 0;
+        self.scroll_x = 0.0;
+    }
+
+    /// 设置选区（自动排序并吸附到字符边界）。
+    pub fn set_selection(&mut self, anchor: usize, caret: usize) {
+        self.anchor = self.clamp_boundary(anchor);
+        self.caret = self.clamp_boundary(caret);
+    }
+
+    /// 有选区时先删除选区。
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        self.text.replace_range(start..end, "");
+        self.caret = start;
+        self.anchor = start;
+        true
+    }
+
+    /// 插入一段文本（有选区时替换选区）。
+    pub fn insert(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        let caret = self.clamp_boundary(self.caret);
+        self.text.insert_str(caret, text);
+        self.caret = caret + text.len();
+        self.anchor = self.caret;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.caret == 0 {
+            return;
+        }
+        let caret = self.clamp_boundary(self.caret);
+        let prev = prev_char_boundary(&self.text, caret);
+        self.text.replace_range(prev..caret, "");
+        self.caret = prev;
+        self.anchor = prev;
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let caret = self.clamp_boundary(self.caret);
+        if caret >= self.text.len() {
+            return;
+        }
+        let next = next_char_boundary(&self.text, caret);
+        self.text.replace_range(caret..next, "");
+        self.anchor = caret;
+    }
+
+    /// 把光标移到指定位置；`extend` 为 true 时保留锚点（Shift 扩选）。
+    pub fn move_caret_to(&mut self, offset: usize, extend: bool) {
+        let offset = self.clamp_boundary(offset);
+        self.caret = offset;
+        if !extend {
+            self.anchor = offset;
+        }
+    }
+
+    /// 左右移动一个字符；无 Shift 且已有选区时收敛到选区边缘。
+    pub fn move_caret(&mut self, delta: isize, extend: bool) {
+        if !extend {
+            if let Some((start, end)) = self.selection() {
+                self.move_caret_to(if delta < 0 { start } else { end }, false);
+                return;
+            }
+        }
+        let caret = self.clamp_boundary(self.caret);
+        let target = if delta < 0 {
+            prev_char_boundary(&self.text, caret)
+        } else {
+            next_char_boundary(&self.text, caret)
+        };
+        self.move_caret_to(target, extend);
+    }
+
+    /// 双击选词：返回 `offset` 所在连续词字符的字节区间。
+    pub fn word_range(&self, offset: usize) -> (usize, usize) {
+        let offset = self.clamp_boundary(offset);
+        let mut start = offset;
+        while start > 0 {
+            let prev = prev_char_boundary(&self.text, start);
+            let ch = self.text[prev..start].chars().next();
+            if !ch.map(is_word_char).unwrap_or(false) {
+                break;
+            }
+            start = prev;
+        }
+        let mut end = offset;
+        while end < self.text.len() {
+            let next = next_char_boundary(&self.text, end);
+            let ch = self.text[end..next].chars().next();
+            if !ch.map(is_word_char).unwrap_or(false) {
+                break;
+            }
+            end = next;
+        }
+        (start, end)
+    }
+
+    /// 光标对应的字节偏移（历史/测试用）。
+    pub fn caret_byte(&self) -> usize {
+        self.clamp_boundary(self.caret)
+    }
+
+    /// 全选（Ctrl+A）。
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.text.len();
+    }
+
+    /// 按词左右移动光标（Ctrl+←/→）；`extend` 为 Shift 扩选。
+    pub fn move_word(&mut self, forward: bool, extend: bool) {
+        if !extend {
+            if let Some((start, end)) = self.selection() {
+                self.move_caret_to(if forward { end } else { start }, false);
+                return;
+            }
+        }
+        let mut offset = self.clamp_boundary(self.caret);
+        if forward {
+            while offset < self.text.len() {
+                let next = next_char_boundary(&self.text, offset);
+                let ch = self.text[offset..next].chars().next();
+                if ch.map(is_word_char).unwrap_or(false) {
+                    break;
+                }
+                offset = next;
+            }
+            while offset < self.text.len() {
+                let next = next_char_boundary(&self.text, offset);
+                let ch = self.text[offset..next].chars().next();
+                if !ch.map(is_word_char).unwrap_or(false) {
+                    break;
+                }
+                offset = next;
+            }
+        } else {
+            while offset > 0 {
+                let prev = prev_char_boundary(&self.text, offset);
+                let ch = self.text[prev..offset].chars().next();
+                if ch.map(is_word_char).unwrap_or(false) {
+                    break;
+                }
+                offset = prev;
+            }
+            while offset > 0 {
+                let prev = prev_char_boundary(&self.text, offset);
+                let ch = self.text[prev..offset].chars().next();
+                if !ch.map(is_word_char).unwrap_or(false) {
+                    break;
+                }
+                offset = prev;
+            }
+        }
+        self.move_caret_to(offset, extend);
+    }
+}
+
+/// 查找/替换状态：每个标签页各一份，互不影响。
+#[derive(Debug, Clone, Default)]
 pub struct FindState {
     pub active: bool,
     pub replace_mode: bool,
-    pub query: String,
-    pub replacement: String,
+    pub query: TextFieldState,
+    pub replacement: TextFieldState,
     pub options: SearchOptions,
     pub matches: Vec<(usize, usize)>,
     pub current: usize,
@@ -283,32 +567,46 @@ pub struct FindState {
     /// 匹配列表对应的缓冲代际：切换标签/撤销/自动重载后偏移会过期，
     /// 替换前据此判断是否需要先刷新。
     pub matches_generation: u64,
-    /// 搜索历史（最近在前，退出时写入 settings.find.history）。
-    pub history: Vec<String>,
     /// 上下键浏览历史时的位置；None 表示不在浏览（query 为当前草稿）。
     pub history_nav: Option<usize>,
     /// 浏览历史前的查询词草稿，按 Down 回到最底时恢复。
     pub draft: String,
 }
 
-impl Default for FindState {
-    fn default() -> Self {
-        Self {
-            active: false,
-            replace_mode: false,
-            query: String::new(),
-            replacement: String::new(),
-            options: SearchOptions::default(),
-            matches: Vec::new(),
-            current: 0,
-            focus_replace: false,
-            error: None,
-            matches_generation: 0,
-            history: Vec::new(),
-            history_nav: None,
-            draft: String::new(),
-        }
+fn floor_char_boundary(s: &str, mut offset: usize) -> usize {
+    offset = offset.min(s.len());
+    while offset > 0 && !s.is_char_boundary(offset) {
+        offset -= 1;
     }
+    offset
+}
+
+fn prev_char_boundary(s: &str, offset: usize) -> usize {
+    let mut offset = floor_char_boundary(s, offset);
+    if offset == 0 {
+        return 0;
+    }
+    offset -= 1;
+    while offset > 0 && !s.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn next_char_boundary(s: &str, offset: usize) -> usize {
+    let mut offset = floor_char_boundary(s, offset);
+    if offset >= s.len() {
+        return s.len();
+    }
+    offset += 1;
+    while offset < s.len() && !s.is_char_boundary(offset) {
+        offset += 1;
+    }
+    offset
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// 命令面板中一个条目要做的事。
@@ -358,31 +656,26 @@ pub enum PaletteMode {
 
 pub struct PaletteState {
     pub active: bool,
-    pub query: String,
+    /// 单行输入状态：命令过滤、Picker 过滤、重命名共用一个模型。
+    pub input: TextFieldState,
     pub items: Vec<CommandItem>,
     pub filtered: Vec<usize>,
     pub selected: usize,
     pub mode: PaletteMode,
     /// 面板顶部提示（Picker 模式使用）。
     pub title: Option<String>,
-    /// 输入光标（字符索引），仅 Rename 模式使用。
-    pub caret: usize,
-    /// 选区锚点（字符索引）：与 `caret` 组成选区，`None` 表示无选区。
-    pub anchor: Option<usize>,
 }
 
 impl Default for PaletteState {
     fn default() -> Self {
         Self {
             active: false,
-            query: String::new(),
+            input: TextFieldState::default(),
             items: Vec::new(),
             filtered: Vec::new(),
             selected: 0,
             mode: PaletteMode::Commands,
             title: None,
-            caret: 0,
-            anchor: None,
         }
     }
 }
