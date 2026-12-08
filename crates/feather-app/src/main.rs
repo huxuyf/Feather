@@ -24,8 +24,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_A, VK_C, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_A, VK_APPS, VK_C, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_F10, VK_HOME, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,7 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM, IDC_SIZEWE, LR_DEFAULTCOLOR, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_GETMINMAXINFO,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
+    WM_GETMINMAXINFO,
     WM_INITMENUPOPUP, WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
@@ -896,6 +897,7 @@ pub fn create_preview_window(app: &mut App) -> Option<HWND> {
             blocks: Vec::new(),
             heights: Vec::new(),
             heights_width: 0.0,
+            heights_offsets: Vec::new(),
             heights_font: 0.0,
             heights_scale: 0.0,
             content_h: 0.0,
@@ -904,6 +906,8 @@ pub fn create_preview_window(app: &mut App) -> Option<HWND> {
             sel_anchor: None,
             sel_focus: None,
             dragging: false,
+            scrollbar_drag: false,
+            scrollbar_grab: 0.0,
             code_spans: Vec::new(),
             task_hits: Vec::new(),
             drag_x: 0.0,
@@ -1029,6 +1033,19 @@ unsafe extern "system" fn preview_wndproc(
                 app.show_preview_context_menu(x, y);
                 return LRESULT(0);
             }
+            WM_CONTEXTMENU => {
+                // 键盘（Shift+F10 / 菜单键）传入 (-1,-1)，其余为屏幕坐标。
+                let sx = lparam.0 as i16 as i32;
+                let sy = (lparam.0 >> 16) as i16 as i32;
+                if sx == -1 && sy == -1 {
+                    app.show_preview_context_menu_keyboard();
+                } else {
+                    let mut pt = POINT { x: sx, y: sy };
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    app.show_preview_context_menu(pt.x, pt.y);
+                }
+                return LRESULT(0);
+            }
             WM_COMMAND => {
                 app.run_preview_command((wparam.0 & 0xFFFF) as u16);
                 return LRESULT(0);
@@ -1043,6 +1060,8 @@ unsafe extern "system" fn preview_wndproc(
                     app.preview_select_all();
                 } else if ctrl && (key == VK_C.0 || key == VK_INSERT.0) {
                     app.copy_preview_selection();
+                } else if key == VK_APPS.0 || (shift && key == VK_F10.0) {
+                    app.show_preview_context_menu_keyboard();
                 } else if key == VK_UP.0 {
                     app.preview_scroll_lines(-1.0);
                 } else if key == VK_DOWN.0 {

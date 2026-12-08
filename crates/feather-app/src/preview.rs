@@ -5,12 +5,13 @@ use feather_render::renderer::rect;
 use feather_render::{Renderer, RichRun, Theme, WicCanvas};
 use feather_syntax::{HighlightSpan, Style};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, SetForegroundWindow, SetWindowTextW,
-    TrackPopupMenu, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, GetClientRect, SetForegroundWindow,
+    SetWindowTextW, TrackPopupMenu, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON,
 };
 
 use crate::app::{wide, App};
@@ -54,6 +55,8 @@ pub struct PreviewWindow {
     pub blocks: Vec<MdBlock>,
     pub heights: Vec<f32>,
     pub heights_width: f32,
+    /// 各块顶部相对内容起点的偏移（长度 = heights.len() + 1），命中测试二分用。
+    pub heights_offsets: Vec<f32>,
     /// 高度缓存对应的基础字号与 DPI 缩放，变化时需重算。
     pub heights_font: f32,
     pub heights_scale: f32,
@@ -64,6 +67,9 @@ pub struct PreviewWindow {
     pub sel_anchor: Option<PreviewCaret>,
     pub sel_focus: Option<PreviewCaret>,
     pub dragging: bool,
+    /// 滚动条拖动中，以及按下点到 thumb 顶部的距离。
+    pub scrollbar_drag: bool,
+    pub scrollbar_grab: f32,
     /// 每个代码块的高亮区间（字节偏移，相对块文本）。
     pub code_spans: Vec<Vec<HighlightSpan>>,
     /// 任务复选框命中区，每次绘制时重建。
@@ -78,6 +84,47 @@ pub struct PreviewWindow {
 pub enum PreviewOpenError {
     NotPreviewable,
     CreateFailed,
+}
+
+/// 预览窗口右侧 overlay 滚动条几何（客户区坐标）。
+#[derive(Debug, Clone, Copy)]
+struct PreviewScrollbar {
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    thumb_y0: f32,
+    thumb_y1: f32,
+}
+
+fn scrollbar_geometry(
+    content_h: f32,
+    scroll_y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+) -> Option<PreviewScrollbar> {
+    if h <= 0.0 || content_h <= h + 0.5 {
+        return None;
+    }
+    let scale = scale.max(0.5);
+    let x1 = (w - 3.0 * scale).max(20.0);
+    let x0 = x1 - 8.0 * scale;
+    let y0 = 4.0 * scale;
+    let y1 = (h - 4.0 * scale).max(y0 + 1.0);
+    let track = (y1 - y0).max(1.0);
+    let thumb_h = (h / content_h * track).max(24.0 * scale).min(track);
+    let max_scroll = (content_h - h).max(1.0);
+    let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_y0 = y0 + ratio * (track - thumb_h);
+    Some(PreviewScrollbar {
+        x0,
+        x1,
+        y0,
+        y1,
+        thumb_y0,
+        thumb_y1: thumb_y0 + thumb_h,
+    })
 }
 
 impl App {
@@ -199,6 +246,9 @@ impl App {
             win.bound_tab = self.active;
             win.scroll_y = 0.0;
             win.needs_refresh = true;
+            // 换了文档：旧选区没有意义，清空（同文档编辑刷新则保留）。
+            win.sel_anchor = None;
+            win.sel_focus = None;
         }
         self.update_preview_title();
         self.invalidate_preview();
@@ -230,6 +280,7 @@ impl App {
         self.preview_scale = dpi as f32 / 96.0;
         if let Some(win) = self.preview.as_mut() {
             win.heights.clear();
+            win.heights_offsets.clear();
         }
         self.invalidate_preview();
     }
@@ -288,11 +339,57 @@ impl App {
         self.invalidate_preview();
     }
 
+    fn preview_scrollbar(&self) -> Option<PreviewScrollbar> {
+        let win = self.preview.as_ref()?;
+        let (w, h) = self
+            .preview_renderer
+            .as_ref()
+            .map(|renderer| renderer.size())
+            .unwrap_or((0, 0));
+        scrollbar_geometry(
+            win.content_h,
+            win.scroll_y,
+            w as f32,
+            h as f32,
+            self.preview_scale,
+        )
+    }
+
+    /// 拖动滚动条 thumb：按指针位置换算滚动比例。
+    fn preview_scrollbar_drag_to(&mut self, y: f32) {
+        let Some(sb) = self.preview_scrollbar() else {
+            return;
+        };
+        let Some(win) = self.preview.as_ref() else {
+            return;
+        };
+        let grab = win.scrollbar_grab;
+        let viewport = self
+            .preview_renderer
+            .as_ref()
+            .map(|renderer| renderer.size().1 as f32)
+            .unwrap_or(0.0);
+        let max_scroll = (win.content_h - viewport).max(0.0);
+        let track = (sb.y1 - sb.y0).max(1.0);
+        let thumb_h = (sb.thumb_y1 - sb.thumb_y0).max(1.0);
+        let span = (track - thumb_h).max(0.0);
+        let ratio = if span > 0.0 {
+            ((y - sb.y0 - grab) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(win) = self.preview.as_mut() {
+            win.scroll_y = ratio * max_scroll;
+        }
+        self.invalidate_preview();
+    }
+
     /// Ctrl+滚轮缩放预览：与设置面板共用倍率并写回配置。
     pub fn preview_zoom_step(&mut self, step: f32) {
         self.settings.preview.zoom = (self.settings.preview.zoom + step).clamp(0.5, 3.0);
         if let Some(win) = self.preview.as_mut() {
             win.heights.clear();
+            win.heights_offsets.clear();
         }
         self.invalidate_preview();
         self.persist_settings();
@@ -338,6 +435,23 @@ impl App {
 
     /// 鼠标按下：单击定位并开始拖选；双击选词、三击选整块；Shift+单击扩展选区。
     pub fn preview_mouse_down(&mut self, x: f32, y: f32, shift: bool, dblclk: bool) {
+        // 右侧滚动条优先响应：thumb 拖动 / 空白处翻页。
+        if let Some(sb) = self.preview_scrollbar() {
+            if x >= sb.x0 && x <= sb.x1 && y >= sb.y0 && y <= sb.y1 {
+                let on_thumb = y >= sb.thumb_y0 && y <= sb.thumb_y1;
+                if on_thumb {
+                    if let Some(win) = self.preview.as_mut() {
+                        win.scrollbar_drag = true;
+                        win.scrollbar_grab = y - sb.thumb_y0;
+                        win.dragging = false;
+                    }
+                } else {
+                    self.preview_scroll_page(y > sb.thumb_y1);
+                }
+                self.invalidate_preview();
+                return;
+            }
+        }
         let clicks = self.preview_count_click(x, y, dblclk);
         // 任务复选框优先响应。
         let hits = self
@@ -440,14 +554,22 @@ impl App {
     }
 
     pub fn preview_mouse_move(&mut self, x: f32, y: f32) {
-        let Some(win) = self.preview.as_mut() else {
-            return;
-        };
-        if !win.dragging {
+        let (scrollbar_drag, dragging) = self
+            .preview
+            .as_ref()
+            .map(|win| (win.scrollbar_drag, win.dragging))
+            .unwrap_or((false, false));
+        if scrollbar_drag {
+            self.preview_scrollbar_drag_to(y);
             return;
         }
-        win.drag_x = x;
-        win.drag_y = y;
+        if !dragging {
+            return;
+        }
+        if let Some(win) = self.preview.as_mut() {
+            win.drag_x = x;
+            win.drag_y = y;
+        }
         self.sync_drag_focus();
         self.invalidate_preview();
     }
@@ -528,6 +650,7 @@ impl App {
     pub fn preview_mouse_up(&mut self) {
         if let Some(win) = self.preview.as_mut() {
             win.dragging = false;
+            win.scrollbar_drag = false;
         }
     }
 
@@ -638,6 +761,18 @@ impl App {
         }
     }
 
+    /// 键盘触发右键菜单（Shift+F10 / 菜单键）：在客户区中央弹出。
+    pub fn show_preview_context_menu_keyboard(&mut self) {
+        if self.preview_hwnd.is_invalid() {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.preview_hwnd, &mut rc);
+        }
+        self.show_preview_context_menu(rc.right / 2, rc.bottom / 2);
+    }
+
     fn preview_hit_test(&mut self, x: f32, y: f32) -> Option<PreviewCaret> {
         let mut renderer = self.preview_renderer.take()?;
         let result = self.preview_hit_test_with(&mut renderer, x, y);
@@ -652,7 +787,10 @@ impl App {
         y: f32,
     ) -> Option<PreviewCaret> {
         let win = self.preview.as_ref()?;
-        if win.heights.len() != win.blocks.len() || win.blocks.is_empty() {
+        if win.heights.len() != win.blocks.len()
+            || win.heights_offsets.len() != win.blocks.len() + 1
+            || win.blocks.is_empty()
+        {
             return None;
         }
         let scale = self.preview_scale;
@@ -662,28 +800,25 @@ impl App {
         let padding = 24.0 * scale;
         let width = preview_content_width(renderer, scale);
 
-        let mut top = padding - win.scroll_y;
-        let mut hit: Option<(usize, f32)> = None;
-        for (index, height) in win.heights.iter().enumerate() {
-            if y < top + *height {
-                hit = Some((index, y - top));
-                break;
-            }
-            top += *height;
+        // 用块高前缀和二分定位（长文档拖动时不再从头线性扫）。
+        let offsets = &win.heights_offsets;
+        let target = y - (padding - win.scroll_y);
+        let total_h = offsets[win.blocks.len()];
+        if target >= total_h {
+            let last = win.blocks.len() - 1;
+            return Some(PreviewCaret {
+                block: last,
+                offset: block_text_len(&win.blocks[last]),
+            });
         }
-        let (index, local_y) = match hit {
-            Some(value) => value,
-            None => {
-                let last = win.blocks.len() - 1;
-                return Some(PreviewCaret {
-                    block: last,
-                    offset: block_text_len(&win.blocks[last]),
-                });
-            }
-        };
-        if local_y < 0.0 {
-            return Some(PreviewCaret { block: index, offset: 0 });
+        if target < 0.0 {
+            return Some(PreviewCaret { block: 0, offset: 0 });
         }
+        let index = offsets
+            .partition_point(|offset| *offset <= target)
+            .saturating_sub(1)
+            .min(win.blocks.len() - 1);
+        let local_y = (target - offsets[index]).max(0.0);
         let block = &win.blocks[index];
         let text_len = block_text_len(block);
         match &block.kind {
@@ -692,22 +827,36 @@ impl App {
                 if lines.is_empty() {
                     return Some(PreviewCaret { block: index, offset: 0 });
                 }
-                let line_h = font * 1.35;
                 let rel = (local_y - 8.0 * scale).max(0.0);
-                let line_index = ((rel / line_h) as usize).min(lines.len() - 1);
+                let mut line_y = 0.0f32;
                 let mut line_start = 0u32;
-                for line in &lines[..line_index] {
+                let mut line_index = lines.len() - 1;
+                let mut in_line_y = 0.0f32;
+                for (i, line) in lines.iter().enumerate() {
+                    let h = if line.is_empty() {
+                        font * 1.35
+                    } else {
+                        renderer
+                            .measure_rich(line, &[], font, &family, width)
+                            .unwrap_or(font * 1.35)
+                            .max(font * 1.35)
+                    };
+                    if rel < line_y + h || i == lines.len() - 1 {
+                        line_index = i;
+                        in_line_y = (rel - line_y).clamp(0.0, h - 0.5);
+                        break;
+                    }
+                    line_y += h;
                     line_start += line.encode_utf16().count() as u32 + 1;
                 }
                 let line = lines[line_index];
-                let in_line_y = (rel - line_index as f32 * line_h).clamp(0.0, line_h - 0.5);
                 let offset = renderer
                     .hit_test_rich(
                         line,
                         &[],
                         font,
                         &family,
-                        false,
+                        true,
                         width,
                         x - padding,
                         in_line_y,
@@ -716,6 +865,67 @@ impl App {
                 Some(PreviewCaret {
                     block: index,
                     offset: (line_start + offset).min(text_len),
+                })
+            }
+            BlockKind::Table if block.table.is_some() => {
+                let table = block.table.as_ref()?;
+                let cols = table_column_count(table);
+                let cell_w = width / cols as f32;
+                let row_h = font * 1.55 + 6.0 * scale;
+                let has_header = !table.header.is_empty();
+                let rows_total = table.rows.len() + usize::from(has_header);
+                if rows_total == 0 {
+                    return Some(PreviewCaret { block: index, offset: 0 });
+                }
+                let row_index = ((local_y / row_h) as usize).min(rows_total - 1);
+                let local_x = (x - padding).max(0.0);
+                let col_index = ((local_x / cell_w) as usize).min(cols - 1);
+                let ranges = table_cell_ranges(table);
+                let (cell_start, cell_end) = match ranges
+                    .get(row_index)
+                    .and_then(|row| row.get(col_index))
+                {
+                    Some(&(start, end)) => (start, end),
+                    None => {
+                        let end = ranges
+                            .get(row_index)
+                            .and_then(|row| row.last().map(|&(_, end)| end))
+                            .unwrap_or(0);
+                        (end, end)
+                    }
+                };
+                let cells = if has_header && row_index == 0 {
+                    &table.header
+                } else {
+                    &table.rows[row_index - usize::from(has_header)]
+                };
+                let (text, runs) = match cells.get(col_index) {
+                    Some(cell) => cell_rich(cell, &theme),
+                    None => (String::new(), Vec::new()),
+                };
+                let cell_x = padding + col_index as f32 * cell_w + 5.0 * scale;
+                let in_row_y = (local_y - row_index as f32 * row_h - 3.0 * scale).max(0.0);
+                let offset = if text.is_empty() {
+                    0
+                } else {
+                    renderer
+                        .hit_test_rich(
+                            &text,
+                            &runs,
+                            font,
+                            &family,
+                            false,
+                            (cell_w - 10.0 * scale).max(10.0),
+                            x - cell_x,
+                            in_row_y,
+                        )
+                        .unwrap_or(0)
+                };
+                let offset = (cell_start + offset.min(cell_end.saturating_sub(cell_start)))
+                    .min(text_len);
+                Some(PreviewCaret {
+                    block: index,
+                    offset,
                 })
             }
             BlockKind::Image { .. } | BlockKind::Rule => Some(PreviewCaret {
@@ -782,18 +992,26 @@ impl App {
             code_spans.push(spans);
         }
         let bound = self.active;
+        let (old_anchor, old_focus) = self
+            .preview
+            .as_ref()
+            .map(|win| (win.sel_anchor, win.sel_focus))
+            .unwrap_or((None, None));
         if let Some(win) = self.preview.as_mut() {
             win.blocks = blocks;
             win.code_spans = code_spans;
             win.task_hits.clear();
             win.bound_tab = bound;
             win.heights.clear();
+            win.heights_offsets.clear();
             win.heights_font = 0.0;
             win.heights_scale = 0.0;
             win.needs_refresh = false;
-            win.sel_anchor = None;
-            win.sel_focus = None;
+            // 同文档编辑刷新：按新块数夹取保留选区，避免每敲一个字选区就消失。
+            win.sel_anchor = clamp_preview_caret(old_anchor, &win.blocks);
+            win.sel_focus = clamp_preview_caret(old_focus, &win.blocks);
             win.dragging = false;
+            win.scrollbar_drag = false;
         }
     }
 
@@ -861,7 +1079,15 @@ impl App {
                     &theme,
                 ));
             }
+            let mut offsets = Vec::with_capacity(heights.len() + 1);
+            let mut total = 0.0f32;
+            offsets.push(total);
+            for height in &heights {
+                total += *height;
+                offsets.push(total);
+            }
             win.heights = heights;
+            win.heights_offsets = offsets;
             win.heights_width = width;
             win.heights_font = font;
             win.heights_scale = scale;
@@ -889,6 +1115,14 @@ impl App {
             &win.code_spans,
             &mut win.task_hits,
         );
+
+        // 右侧 overlay 滚动条：位置指示 + 可拖动（不占内容宽度）。
+        if let Some(sb) = scrollbar_geometry(win.content_h, win.scroll_y, w, h, scale) {
+            let track = (theme.border & 0x00FF_FFFF) | 0x4000_0000;
+            let thumb = (theme.dim & 0x00FF_FFFF) | 0xB000_0000;
+            renderer.fill(rect(sb.x0, sb.y0, sb.x1, sb.y1), track);
+            renderer.fill(rect(sb.x0, sb.thumb_y0, sb.x1, sb.thumb_y1), thumb);
+        }
 
         win.scroll_y = win.scroll_y.clamp(0.0, max_scroll);
         self.preview = Some(win);
@@ -1404,8 +1638,25 @@ fn block_height(
             canvas.measure_rich(&text, &runs, size, family, width) + 10.0 * scale
         }
         BlockKind::Code(_) => {
-            let lines = block.text.lines().count().max(1);
-            lines as f32 * font * 1.35 + 16.0 * scale
+            // 长行会按宽度换行：逐行测量真实高度（与绘制保持一致）。
+            let mut total = 16.0 * scale;
+            let mut any = false;
+            for raw in block.text.split_inclusive('\n').take(2000) {
+                any = true;
+                let content = raw.trim_end_matches(|c| c == '\n' || c == '\r');
+                let line_h = if content.is_empty() {
+                    font * 1.35
+                } else {
+                    canvas
+                        .measure_rich(content, &[], font, family, width)
+                        .max(font * 1.35)
+                };
+                total += line_h;
+            }
+            if !any {
+                total += font * 1.35;
+            }
+            total
         }
         BlockKind::Rule => 16.0 * scale,
         BlockKind::Image { src, alt, .. } => {
@@ -1506,19 +1757,20 @@ fn draw_blocks(
                 for raw in block.text.split_inclusive('\n').take(2000) {
                     let content = raw.trim_end_matches(|c| c == '\n' || c == '\r');
                     let runs = code_line_runs(content, spans, line_start, theme);
-                    canvas.draw_rich(
+                    // 长行按内容宽度换行，避免被视口直接裁掉。
+                    let drawn = canvas.draw_rich(
                         content,
                         &runs,
                         left,
                         line_y,
                         font,
                         family,
-                        false,
+                        true,
                         theme.code,
                         width,
                     );
                     line_start += raw.len();
-                    line_y += font * 1.35;
+                    line_y += drawn.max(font * 1.35);
                 }
             }
             BlockKind::Rule => {
@@ -1616,9 +1868,14 @@ fn draw_blocks(
             BlockKind::Table => {
                 if let Some(table) = block.table.as_ref() {
                     draw_table(
-                        canvas, table, left, y, width, font, scale, theme, family,
+                        canvas, table, left, y, width, font, scale, theme, family, block_sel,
                     );
                 } else if let Some((text, runs, size, color)) = block_rich(block, font, theme) {
+                    if let Some((start, end)) = block_sel {
+                        draw_block_selection(
+                            canvas, block, start, end, font, scale, width, left, y, theme, family,
+                        );
+                    }
                     canvas.draw_rich(&text, &runs, left, y, size, family, true, color, width);
                 }
             }
@@ -1720,6 +1977,158 @@ fn table_column_count(table: &TableData) -> usize {
         .max(1)
 }
 
+/// 表格单元格在块文本中的 UTF-16 区间（行→单元格）。
+/// block.text 的顺序是：单元格 + 两个空格分隔 + 行尾换行；末尾空白在解析时被裁掉。
+fn table_cell_ranges(table: &TableData) -> Vec<Vec<(u32, u32)>> {
+    let mut rows = Vec::new();
+    let mut offset = 0u32;
+    let has_header = !table.header.is_empty();
+    let row_count = table.rows.len() + usize::from(has_header);
+    for row_index in 0..row_count {
+        let cells = if has_header && row_index == 0 {
+            &table.header
+        } else {
+            &table.rows[row_index - usize::from(has_header)]
+        };
+        let mut ranges = Vec::with_capacity(cells.len());
+        for cell in cells {
+            let len: u32 = cell
+                .iter()
+                .map(|run| run.text.encode_utf16().count() as u32)
+                .sum();
+            ranges.push((offset, offset + len));
+            offset += len + 2; // 单元格后的两个空格
+        }
+        offset += 1; // 行尾换行
+        rows.push(ranges);
+    }
+    rows
+}
+
+fn cell_plain(cell: &[InlineRun]) -> String {
+    let mut text = String::new();
+    for run in cell {
+        text.push_str(&run.text);
+    }
+    text
+}
+
+/// 表格选区的纯文本：单元格用制表符、行用换行，便于粘贴到表格软件。
+fn table_selection_text(table: &TableData, from: u32, to: u32) -> String {
+    if from >= to {
+        return String::new();
+    }
+    let has_header = !table.header.is_empty();
+    let ranges = table_cell_ranges(table);
+    let mut lines: Vec<String> = Vec::new();
+    for (row_index, row_ranges) in ranges.iter().enumerate() {
+        let cells = if has_header && row_index == 0 {
+            &table.header
+        } else {
+            &table.rows[row_index - usize::from(has_header)]
+        };
+        let mut pieces = Vec::new();
+        for (col, &(start, end)) in row_ranges.iter().enumerate() {
+            let piece_from = from.max(start);
+            let piece_to = to.min(end);
+            if piece_from >= piece_to {
+                continue;
+            }
+            let Some(cell) = cells.get(col) else {
+                continue;
+            };
+            let text = cell_plain(cell);
+            pieces.push(slice_utf16(
+                &text,
+                piece_from - start,
+                piece_to - start,
+            ));
+        }
+        if !pieces.is_empty() {
+            lines.push(pieces.join("\t"));
+        }
+    }
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_table_selection(
+    canvas: &mut dyn Canvas,
+    table: &TableData,
+    left: f32,
+    top: f32,
+    width: f32,
+    font: f32,
+    scale: f32,
+    theme: &Theme,
+    family: &str,
+    from: u32,
+    to: u32,
+) {
+    if from >= to {
+        return;
+    }
+    let cols = table_column_count(table);
+    let cell_w = width / cols as f32;
+    let row_h = font * 1.55 + 6.0 * scale;
+    let has_header = !table.header.is_empty();
+    let ranges = table_cell_ranges(table);
+    for (row_index, row_ranges) in ranges.iter().enumerate() {
+        let cells = if has_header && row_index == 0 {
+            &table.header
+        } else {
+            &table.rows[row_index - usize::from(has_header)]
+        };
+        let row_top = top + row_index as f32 * row_h;
+        for (col, &(cell_start, cell_end)) in row_ranges.iter().enumerate() {
+            if cell_end <= from || cell_start >= to {
+                continue;
+            }
+            let cell_left = left + col as f32 * cell_w;
+            let inner = rect(
+                cell_left + 1.0 * scale,
+                row_top + 1.0 * scale,
+                cell_left + cell_w - 1.0 * scale,
+                row_top + row_h - 1.0 * scale,
+            );
+            // 整格选中：直接铺满单元格内部（保留 1px 网格线）。
+            if from <= cell_start && to >= cell_end {
+                canvas.fill(inner, theme.selection);
+                continue;
+            }
+            let Some(cell) = cells.get(col) else {
+                continue;
+            };
+            let (text, runs) = cell_rich(cell, theme);
+            let local_from = from.max(cell_start) - cell_start;
+            let local_to = to.min(cell_end) - cell_start;
+            if local_from >= local_to {
+                continue;
+            }
+            let text_left = cell_left + 5.0 * scale;
+            let rects = canvas.range_rects(
+                &text,
+                &runs,
+                font,
+                family,
+                false,
+                (cell_w - 10.0 * scale).max(10.0),
+                local_from,
+                local_to - local_from,
+            );
+            for r in rects {
+                let x0 = (text_left + r.left).max(inner.left);
+                let x1 = (text_left + r.right).min(inner.right);
+                let y0 = (row_top + 3.0 * scale + r.top).max(inner.top);
+                let y1 = (row_top + 3.0 * scale + r.bottom).min(inner.bottom);
+                if x1 > x0 && y1 > y0 {
+                    canvas.fill(rect(x0, y0, x1, y1), theme.selection);
+                }
+            }
+        }
+    }
+}
+
 fn cell_rich(cell: &[InlineRun], theme: &Theme) -> (String, Vec<RichRun>) {
     let mut text = String::new();
     let mut runs = Vec::new();
@@ -1763,6 +2172,7 @@ fn draw_table(
     scale: f32,
     theme: &Theme,
     family: &str,
+    selection: Option<(u32, u32)>,
 ) {
     let cols = table_column_count(table);
     let cell_w = width / cols as f32;
@@ -1781,6 +2191,11 @@ fn draw_table(
     for c in 0..=cols {
         let x = left + c as f32 * cell_w;
         canvas.fill(rect(x, top, x + 1.0 * scale, bottom), border);
+    }
+    if let Some((from, to)) = selection {
+        draw_table_selection(
+            canvas, table, left, top, width, font, scale, theme, family, from, to,
+        );
     }
     let size = font;
     if has_header {
@@ -1880,12 +2295,7 @@ fn draw_block_selection(
     family: &str,
 ) {
     let color = theme.selection;
-    if matches!(&block.kind, BlockKind::Table) {
-        // 表格按网格绘制，选区不在此处映射。
-        return;
-    }
     if let BlockKind::Code(_) = block.kind {
-        let line_h = font * 1.35;
         let mut line_start = 0u32;
         let mut line_y = top + 8.0 * scale;
         for line in block.text.lines().take(2000) {
@@ -1894,20 +2304,30 @@ fn draw_block_selection(
             let from = start.max(line_start);
             let to = end.min(line_end);
             if from < to {
-                let x0 = left + canvas.text_width(
-                    &slice_utf16(line, 0, from - line_start),
+                let rects = canvas.range_rects(
+                    line,
+                    &[],
                     font,
-                    Some(family),
-                    false,
+                    family,
+                    true,
+                    width,
+                    from - line_start,
+                    to - from,
                 );
-                let x1 = left + canvas.text_width(
-                    &slice_utf16(line, 0, to - line_start),
-                    font,
-                    Some(family),
-                    false,
-                );
-                canvas.fill(rect(x0, line_y, x1.max(x0 + 1.0), line_y + line_h), color);
+                for r in rects {
+                    canvas.fill(
+                        rect(left + r.left, line_y + r.top, left + r.right, line_y + r.bottom),
+                        color,
+                    );
+                }
             }
+            let line_h = if line.is_empty() {
+                font * 1.35
+            } else {
+                canvas
+                    .measure_rich(line, &[], font, family, width)
+                    .max(font * 1.35)
+            };
             line_start = line_end + 1;
             line_y += line_h;
         }
@@ -1957,11 +2377,33 @@ fn window_selection(win: &PreviewWindow) -> Option<(PreviewCaret, PreviewCaret)>
     })
 }
 
+/// 文档刷新后把旧选区夹取到新的块数与文本长度内。
+fn clamp_preview_caret(caret: Option<PreviewCaret>, blocks: &[MdBlock]) -> Option<PreviewCaret> {
+    let caret = caret?;
+    let last = blocks.len().checked_sub(1)?;
+    let block = caret.block.min(last);
+    let offset = caret.offset.min(block_text_len(&blocks[block]));
+    Some(PreviewCaret { block, offset })
+}
+
 fn preview_content_width(renderer: &Renderer, scale: f32) -> f32 {
     (renderer.size().0 as f32 - 48.0 * scale).max(40.0)
 }
 
 fn block_text_len(block: &MdBlock) -> u32 {
+    // CSV/JSON 预览的表格块只有 table 数据、没有 block.text：
+    // 选区偏移按「单元格 + 分隔符」的合成文本长度计算。
+    if let BlockKind::Table = block.kind {
+        if let Some(table) = block.table.as_ref() {
+            let ranges = table_cell_ranges(table);
+            let end = ranges
+                .iter()
+                .rev()
+                .find_map(|row| row.last().map(|&(_, end)| end))
+                .unwrap_or(0);
+            return end;
+        }
+    }
     block.text.encode_utf16().count() as u32
 }
 
@@ -2032,6 +2474,9 @@ fn selection_text(blocks: &[MdBlock], start: PreviewCaret, end: PreviewCaret) ->
                 } else {
                     text
                 }
+            }
+            BlockKind::Table if block.table.is_some() => {
+                table_selection_text(block.table.as_ref().unwrap(), from, to)
             }
             _ => slice_utf16(&block.text, from, to),
         };
@@ -2128,7 +2573,10 @@ fn escape_html(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{utf16_to_byte, word_range_at};
+    use super::{
+        clamp_preview_caret, scrollbar_geometry, table_cell_ranges, table_selection_text,
+        utf16_to_byte, word_range_at, PreviewCaret,
+    };
 
     #[test]
     fn utf16_to_byte_handles_astral_units() {
@@ -2154,5 +2602,83 @@ mod tests {
         // “😀” 占两个 UTF-16 单元，词首/词尾偏移必须按 UTF-16 计。
         let text = "😀abc";
         assert_eq!(word_range_at(text, 3), (2, 5));
+    }
+
+    #[test]
+    fn table_ranges_and_copy_use_grid() {
+        let blocks = feather_md::parse_blocks("| a | b |\n|---|---|\n| c | d |\n");
+        let table = blocks
+            .iter()
+            .find_map(|block| block.table.as_ref())
+            .expect("table block");
+        assert_eq!(
+            table_cell_ranges(table),
+            vec![vec![(0, 1), (3, 4)], vec![(7, 8), (10, 11)]]
+        );
+        assert_eq!(table_selection_text(table, 0, u32::MAX), "a\tb\nc\td");
+        assert_eq!(table_selection_text(table, 3, 8), "b\nc");
+    }
+
+    #[test]
+    fn csv_table_uses_synthetic_offsets() {
+        let blocks = crate::preview_formats::build_preview_blocks(
+            "a,b\n1,2\n",
+            "csv",
+            Some(std::path::Path::new("x.csv")),
+        );
+        let block = blocks
+            .iter()
+            .find(|block| matches!(block.kind, feather_md::BlockKind::Table))
+            .expect("table block");
+        assert!(block.text.is_empty());
+        assert_eq!(super::block_text_len(block), 11);
+        let table = block.table.as_ref().expect("table data");
+        assert_eq!(table_selection_text(table, 0, u32::MAX), "a\tb\n1\t2");
+    }
+
+    #[test]
+    fn clamp_caret_keeps_selection_after_refresh() {
+        let blocks = feather_md::parse_blocks("one\n\ntwo\n");
+        let caret = clamp_preview_caret(Some(PreviewCaret { block: 9, offset: 99 }), &blocks)
+            .expect("clamped caret");
+        assert_eq!(caret.block, blocks.len() - 1);
+        assert_eq!(caret.offset, 3);
+        assert!(clamp_preview_caret(None, &blocks).is_none());
+    }
+
+    #[test]
+    fn scrollbar_geometry_only_when_overflowing() {
+        assert!(scrollbar_geometry(100.0, 0.0, 800.0, 600.0, 1.0).is_none());
+        let top = scrollbar_geometry(1200.0, 0.0, 800.0, 600.0, 1.0).expect("scrollbar");
+        assert!(top.thumb_y0 < top.thumb_y1);
+        let bottom = scrollbar_geometry(1200.0, 600.0, 800.0, 600.0, 1.0).expect("scrollbar");
+        assert!(bottom.thumb_y1 <= bottom.y1 + 0.01);
+        assert!(bottom.thumb_y0 > top.thumb_y0);
+    }
+
+    #[test]
+    fn code_block_height_grows_when_wrapped() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let long = "w".repeat(200);
+        let source = format!("```\n{long}\nshort\n```\n");
+        let blocks = feather_md::parse_blocks(&source);
+        let block = blocks
+            .iter()
+            .find(|block| matches!(block.kind, feather_md::BlockKind::Code(_)))
+            .expect("code block");
+        let theme = feather_render::Theme::dark();
+        let mut canvas = feather_render::WicCanvas::new(800, 400, "Consolas").expect("canvas");
+        let wide = super::block_height(
+            &mut canvas, block, 14.0, 1.0, 800.0, "Consolas", None, &theme,
+        );
+        let narrow = super::block_height(
+            &mut canvas, block, 14.0, 1.0, 120.0, "Consolas", None, &theme,
+        );
+        assert!(narrow > wide, "narrow={narrow} wide={wide}");
     }
 }
