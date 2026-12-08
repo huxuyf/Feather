@@ -5466,7 +5466,7 @@ impl App {
         self.apply_follow_system_theme();
     }
 
-    fn persist_settings(&mut self) {
+    pub(crate) fn persist_settings(&mut self) {
         self.save_settings_file();
         self.sync_menu_checks();
         self.rebuild_plugin_keys();

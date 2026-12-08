@@ -24,24 +24,26 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_ESCAPE, VK_MENU, VK_SHIFT,
+    GetKeyState, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_A, VK_C, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AllowSetForegroundWindow, CreateIconFromResourceEx, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, GetCursorPos, GetWindowRect, HICON, HMENU, HWND_TOP, IDC_ARROW, IDC_SIZEALL,
-    IsIconic, IsZoomed, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
-    RegisterClassW, SendMessageW, ASFW_ANY, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    IDC_IBEAM, IDC_SIZEWE, LR_DEFAULTCOLOR, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
-    WM_DESTROY, WM_GETMINMAXINFO, WM_INITMENUPOPUP, WM_DPICHANGED, WM_DISPLAYCHANGE,
-    WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_SYSKEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WM_TIMER, WM_ACTIVATE, WNDCLASSW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetTimer, ASFW_ANY, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, IDC_IBEAM, IDC_SIZEWE, LR_DEFAULTCOLOR, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_GETMINMAXINFO,
+    WM_INITMENUPOPUP, WM_DPICHANGED, WM_DISPLAYCHANGE, WM_DROPFILES, WM_ERASEBKGND,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_SYSKEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_ACTIVATE, WNDCLASSW,
+    WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
 };
 
 /// 从嵌入的 .ico 目录中挑选最贴近目标尺寸的帧（优先不小于目标的帧），
@@ -822,6 +824,9 @@ fn destroy(hwnd: HWND) {
 }
 
 /// 独立预览窗口：原生 Direct2D 绘制 Markdown，支持滚动与导出。
+/// 拖选自动滚动定时器 ID（仅用于预览窗口自身）。
+const PREVIEW_SCROLL_TIMER: usize = 1;
+
 pub fn create_preview_window(app: &mut App) -> Option<HWND> {
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
@@ -829,7 +834,8 @@ pub fn create_preview_window(app: &mut App) -> Option<HWND> {
         let bg = app.theme.bg;
         let color = COLORREF((bg & 0xFFFF) | (((bg >> 16) & 0xFF) << 16));
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            // CS_DBLCLKS：双击选词/三击选整块依赖系统投递 WM_LBUTTONDBLCLK。
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(preview_wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -900,6 +906,9 @@ pub fn create_preview_window(app: &mut App) -> Option<HWND> {
             dragging: false,
             code_spans: Vec::new(),
             task_hits: Vec::new(),
+            drag_x: 0.0,
+            drag_y: 0.0,
+            last_click: None,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as *mut App as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -952,14 +961,42 @@ unsafe extern "system" fn preview_wndproc(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                app.on_preview_wheel(delta);
+                let ctrl = GetKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                ) < 0;
+                if ctrl {
+                    // Ctrl+滚轮：缩放预览（与设置面板的倍率共用）。
+                    let step = if delta > 0 {
+                        0.1
+                    } else if delta < 0 {
+                        -0.1
+                    } else {
+                        0.0
+                    };
+                    if step != 0.0 {
+                        app.preview_zoom_step(step);
+                    }
+                } else {
+                    app.on_preview_wheel(delta);
+                }
                 return LRESULT(0);
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let dblclk = msg == WM_LBUTTONDBLCLK;
                 windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
-                app.preview_mouse_down(x, y);
+                app.preview_mouse_down(x, y, shift, dblclk);
+                // 拖选期间用 80ms 定时器维持出界自动滚动（指针停住也能滚）。
+                if app
+                    .preview
+                    .as_ref()
+                    .map(|win| win.dragging)
+                    .unwrap_or(false)
+                {
+                    let _ = SetTimer(hwnd, PREVIEW_SCROLL_TIMER, 80, None);
+                }
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
@@ -969,9 +1006,22 @@ unsafe extern "system" fn preview_wndproc(
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                let _ = KillTimer(hwnd, PREVIEW_SCROLL_TIMER);
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
                 app.preview_mouse_up();
                 return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                // Alt+Tab / 弹窗等抢走捕获时结束拖选，避免"没按键也在选"。
+                let _ = KillTimer(hwnd, PREVIEW_SCROLL_TIMER);
+                app.preview_mouse_up();
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                if wparam.0 == PREVIEW_SCROLL_TIMER {
+                    app.preview_drag_autoscroll();
+                    return LRESULT(0);
+                }
             }
             WM_RBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -979,25 +1029,46 @@ unsafe extern "system" fn preview_wndproc(
                 app.show_preview_context_menu(x, y);
                 return LRESULT(0);
             }
+            WM_COMMAND => {
+                app.run_preview_command((wparam.0 & 0xFFFF) as u16);
+                return LRESULT(0);
+            }
             WM_KEYDOWN => {
-                let vk = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(wparam.0 as u16);
+                let key = wparam.0 as u16;
                 let ctrl = GetKeyState(
                     windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
                 ) < 0;
-                if ctrl && vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_C {
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                if ctrl && key == VK_A.0 {
+                    app.preview_select_all();
+                } else if ctrl && (key == VK_C.0 || key == VK_INSERT.0) {
                     app.copy_preview_selection();
-                    return LRESULT(0);
-                }
-                if vk == VK_ESCAPE {
+                } else if key == VK_UP.0 {
+                    app.preview_scroll_lines(-1.0);
+                } else if key == VK_DOWN.0 {
+                    app.preview_scroll_lines(1.0);
+                } else if key == VK_PRIOR.0 {
+                    app.preview_scroll_page(false);
+                } else if key == VK_NEXT.0 {
+                    app.preview_scroll_page(true);
+                } else if key == VK_HOME.0 {
+                    app.preview_scroll_edge(false);
+                } else if key == VK_END.0 {
+                    app.preview_scroll_edge(true);
+                } else if key == VK_SPACE.0 {
+                    app.preview_scroll_page(!shift);
+                } else if key == VK_ESCAPE.0 {
                     app.close_preview();
-                    return LRESULT(0);
                 }
+                return LRESULT(0);
             }
+            WM_CHAR => return LRESULT(0),
             WM_CLOSE => {
                 app.close_preview();
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                let _ = KillTimer(hwnd, PREVIEW_SCROLL_TIMER);
                 app.on_preview_closed();
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 return LRESULT(0);

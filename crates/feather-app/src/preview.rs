@@ -33,6 +33,7 @@ const PREVIEW_CMD_COPY: u16 = 0xE100;
 const PREVIEW_CMD_EXPORT_PNG: u16 = 0xE101;
 const PREVIEW_CMD_EXPORT_HTML: u16 = 0xE102;
 const PREVIEW_CMD_COPY_WORD: u16 = 0xE103;
+const PREVIEW_CMD_SELECT_ALL: u16 = 0xE104;
 
 /// 预览中任务复选框的命中区（窗口坐标 + 源码区间）。
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +68,11 @@ pub struct PreviewWindow {
     pub code_spans: Vec<Vec<HighlightSpan>>,
     /// 任务复选框命中区，每次绘制时重建。
     pub task_hits: Vec<PreviewTaskHit>,
+    /// 拖动中的指针位置（客户区坐标，允许超出窗口），用于出界自动滚动。
+    pub drag_x: f32,
+    pub drag_y: f32,
+    /// 连击计数（时间、坐标、次数）：双击选词、三击选整块。
+    pub last_click: Option<(std::time::Instant, f32, f32, u8)>,
 }
 
 pub enum PreviewOpenError {
@@ -229,18 +235,100 @@ impl App {
     }
 
     pub fn on_preview_wheel(&mut self, delta: i32) {
+        let amount = -(delta as f32 / 120.0) * self.preview_font_px() * 3.0;
+        self.preview_scroll_by(amount);
+    }
+
+    /// 预览竖向滚动（正数向下）：滚轮与键盘共用；拖动中同步选区端点。
+    pub fn preview_scroll_by(&mut self, amount: f32) {
         let viewport = self
             .preview_renderer
             .as_ref()
             .map(|renderer| renderer.size().1 as f32)
             .unwrap_or(0.0);
-        let amount = -(delta as f32 / 120.0) * self.preview_font_px() * 3.0;
         let Some(win) = self.preview.as_mut() else {
             return;
         };
         let max = (win.content_h - viewport).max(0.0);
         win.scroll_y = (win.scroll_y + amount).clamp(0.0, max);
+        self.sync_drag_focus();
         self.invalidate_preview();
+    }
+
+    /// 方向键滚动：按正文字号折算行高。
+    pub fn preview_scroll_lines(&mut self, lines: f32) {
+        let amount = self.preview_font_px() * 1.5 * lines;
+        self.preview_scroll_by(amount);
+    }
+
+    /// PgUp/PgDn、Space：按视口高度翻页。
+    pub fn preview_scroll_page(&mut self, forward: bool) {
+        let viewport = self
+            .preview_renderer
+            .as_ref()
+            .map(|renderer| renderer.size().1 as f32)
+            .unwrap_or(0.0);
+        let amount = viewport * 0.9;
+        self.preview_scroll_by(if forward { amount } else { -amount });
+    }
+
+    /// Home/End：跳到顶部或底部。
+    pub fn preview_scroll_edge(&mut self, bottom: bool) {
+        let viewport = self
+            .preview_renderer
+            .as_ref()
+            .map(|renderer| renderer.size().1 as f32)
+            .unwrap_or(0.0);
+        let Some(win) = self.preview.as_mut() else {
+            return;
+        };
+        let max = (win.content_h - viewport).max(0.0);
+        win.scroll_y = if bottom { max } else { 0.0 };
+        self.sync_drag_focus();
+        self.invalidate_preview();
+    }
+
+    /// Ctrl+滚轮缩放预览：与设置面板共用倍率并写回配置。
+    pub fn preview_zoom_step(&mut self, step: f32) {
+        self.settings.preview.zoom = (self.settings.preview.zoom + step).clamp(0.5, 3.0);
+        if let Some(win) = self.preview.as_mut() {
+            win.heights.clear();
+        }
+        self.invalidate_preview();
+        self.persist_settings();
+    }
+
+    /// 全选预览内容（Ctrl+A / 右键菜单共用）。
+    pub fn preview_select_all(&mut self) {
+        let Some(win) = self.preview.as_mut() else {
+            return;
+        };
+        let Some(last) = win.blocks.len().checked_sub(1) else {
+            return;
+        };
+        let focus = PreviewCaret {
+            block: last,
+            offset: block_text_len(&win.blocks[last]),
+        };
+        win.sel_anchor = Some(PreviewCaret {
+            block: 0,
+            offset: 0,
+        });
+        win.sel_focus = Some(focus);
+        win.dragging = false;
+        self.invalidate_preview();
+    }
+
+    /// 预览窗口命令：右键菜单与 WM_COMMAND 共用。
+    pub fn run_preview_command(&mut self, id: u16) {
+        match id {
+            PREVIEW_CMD_COPY => self.copy_preview_selection(),
+            PREVIEW_CMD_COPY_WORD => self.copy_preview_selection_word(),
+            PREVIEW_CMD_EXPORT_PNG => self.export_preview_png(),
+            PREVIEW_CMD_EXPORT_HTML => self.export_html(),
+            PREVIEW_CMD_SELECT_ALL => self.preview_select_all(),
+            _ => {}
+        }
     }
 
     fn preview_font_px(&self) -> f32 {
@@ -248,8 +336,9 @@ impl App {
         self.font_px() * self.settings.preview.zoom
     }
 
-    /// 鼠标点击/拖动：把屏幕坐标换算为预览文本位置。
-    pub fn preview_mouse_down(&mut self, x: f32, y: f32) {
+    /// 鼠标按下：单击定位并开始拖选；双击选词、三击选整块；Shift+单击扩展选区。
+    pub fn preview_mouse_down(&mut self, x: f32, y: f32, shift: bool, dblclk: bool) {
+        let clicks = self.preview_count_click(x, y, dblclk);
         // 任务复选框优先响应。
         let hits = self
             .preview
@@ -262,13 +351,67 @@ impl App {
                 return;
             }
         }
-        let caret = self.preview_hit_test(x, y);
-        if let Some(win) = self.preview.as_mut() {
+        let Some(caret) = self.preview_hit_test(x, y) else {
+            return;
+        };
+        let Some(win) = self.preview.as_mut() else {
+            return;
+        };
+        win.drag_x = x;
+        win.drag_y = y;
+        if clicks >= 3 {
+            // 三击：选中整块（标题/段落/列表项/代码块，相当于一行）。
+            win.dragging = false;
+            win.sel_anchor = Some(PreviewCaret {
+                block: caret.block,
+                offset: 0,
+            });
+            win.sel_focus = Some(PreviewCaret {
+                block: caret.block,
+                offset: block_text_len(&win.blocks[caret.block]),
+            });
+        } else if clicks == 2 {
+            // 双击：选中整词；词边界按块内显示文本计算。
+            win.dragging = false;
+            let (from, to) = word_range_at(&win.blocks[caret.block].text, caret.offset);
+            win.sel_anchor = Some(PreviewCaret {
+                block: caret.block,
+                offset: from,
+            });
+            win.sel_focus = Some(PreviewCaret {
+                block: caret.block,
+                offset: to,
+            });
+        } else if shift && win.sel_anchor.is_some() {
+            // Shift+单击：保留锚点，只移动选区另一端，仍可继续拖动。
             win.dragging = true;
-            win.sel_anchor = caret;
-            win.sel_focus = caret;
+            win.sel_focus = Some(caret);
+        } else {
+            win.dragging = true;
+            win.sel_anchor = Some(caret);
+            win.sel_focus = Some(caret);
         }
         self.invalidate_preview();
+    }
+
+    /// 连击计数：同一位置 500ms 内累加，系统双击消息作为兜底。
+    fn preview_count_click(&mut self, x: f32, y: f32, dblclk: bool) -> u8 {
+        let now = std::time::Instant::now();
+        let Some(win) = self.preview.as_mut() else {
+            return 1;
+        };
+        let mut clicks = 1u8;
+        if let Some((t, px, py, prev)) = win.last_click {
+            let near = (px - x).abs() < 4.0 && (py - y).abs() < 4.0;
+            let fast = now.duration_since(t).as_millis() < 500;
+            if near && (fast || dblclk) {
+                clicks = (prev + 1).min(3);
+            }
+        } else if dblclk {
+            clicks = 2;
+        }
+        win.last_click = Some((now, x, y, clicks));
+        clicks
     }
 
     /// 点击预览中的任务框：在源码里把 `[ ]` 与 `[x]` 来回切换。
@@ -297,14 +440,88 @@ impl App {
     }
 
     pub fn preview_mouse_move(&mut self, x: f32, y: f32) {
-        if !self.preview.as_ref().map(|win| win.dragging).unwrap_or(false) {
+        let Some(win) = self.preview.as_mut() else {
+            return;
+        };
+        if !win.dragging {
             return;
         }
-        if let Some(caret) = self.preview_hit_test(x, y) {
+        win.drag_x = x;
+        win.drag_y = y;
+        self.sync_drag_focus();
+        self.invalidate_preview();
+    }
+
+    /// 拖选时指针停在窗口边缘或窗口外：定时滚动并把选区延伸到可见边界。
+    /// 由预览窗口 80ms 定时器驱动，指针停住也能持续滚动。
+    pub fn preview_drag_autoscroll(&mut self) {
+        let Some(win) = self.preview.as_ref() else {
+            return;
+        };
+        if !win.dragging {
+            return;
+        }
+        let drag_y = win.drag_y;
+        let (_, viewport) = self
+            .preview_renderer
+            .as_ref()
+            .map(|renderer| {
+                let (w, h) = renderer.size();
+                (w as f32, h as f32)
+            })
+            .unwrap_or((0.0, 0.0));
+        if viewport <= 0.0 {
+            return;
+        }
+        let line_h = self.preview_font_px() * 1.5;
+        let margin = 10.0 * self.preview_scale;
+        let above = drag_y < margin;
+        let below = drag_y > viewport - margin;
+        if !above && !below {
+            return;
+        }
+        let max_scroll = (win.content_h - viewport).max(0.0);
+        let mut scroll_y = win.scroll_y;
+        if below {
+            let steps = ((drag_y - (viewport - margin)) / line_h)
+                .ceil()
+                .clamp(1.0, 4.0);
+            scroll_y += steps * line_h;
+        } else {
+            let steps = ((margin - drag_y) / line_h).ceil().clamp(1.0, 4.0);
+            scroll_y -= steps * line_h;
+        }
+        scroll_y = scroll_y.clamp(0.0, max_scroll);
+        if let Some(win) = self.preview.as_mut() {
+            win.scroll_y = scroll_y;
+        }
+        self.sync_drag_focus();
+        self.invalidate_preview();
+    }
+
+    /// 拖动中把选区端点重新钉到指针位置（指针钳在视口内，避免拖出窗口就跳到文末）。
+    fn sync_drag_focus(&mut self) {
+        let Some(win) = self.preview.as_ref() else {
+            return;
+        };
+        if !win.dragging {
+            return;
+        }
+        let (x, y) = (win.drag_x, win.drag_y);
+        let (w, h) = self
+            .preview_renderer
+            .as_ref()
+            .map(|renderer| {
+                let (w, h) = renderer.size();
+                (w as f32, h as f32)
+            })
+            .unwrap_or((1.0, 1.0));
+        let cx = x.clamp(0.0, w.max(1.0) - 1.0);
+        let cy = y.clamp(0.0, h.max(1.0) - 1.0);
+        if let Some(caret) = self.preview_hit_test(cx, cy) {
             if let Some(win) = self.preview.as_mut() {
                 win.sel_focus = Some(caret);
             }
-            self.invalidate_preview();
         }
     }
 
@@ -366,6 +583,24 @@ impl App {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
+            let select_all = wide("全选(&A)\tCtrl+A");
+            let all_flags = MF_STRING
+                | if self
+                    .preview
+                    .as_ref()
+                    .map(|win| !win.blocks.is_empty())
+                    .unwrap_or(false)
+                {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED
+                };
+            let _ = AppendMenuW(
+                menu,
+                all_flags,
+                PREVIEW_CMD_SELECT_ALL as usize,
+                PCWSTR(select_all.as_ptr()),
+            );
             let copy = wide("复制(&C)\tCtrl+C");
             let copy_flags = MF_STRING
                 | if self.preview_has_selection() {
@@ -399,13 +634,7 @@ impl App {
                 None,
             );
             let _ = DestroyMenu(menu);
-            match cmd.0 as u16 {
-                PREVIEW_CMD_COPY => self.copy_preview_selection(),
-                PREVIEW_CMD_COPY_WORD => self.copy_preview_selection_word(),
-                PREVIEW_CMD_EXPORT_PNG => self.export_preview_png(),
-                PREVIEW_CMD_EXPORT_HTML => self.export_html(),
-                _ => {}
-            }
+            self.run_preview_command(cmd.0 as u16);
         }
     }
 
@@ -1743,6 +1972,48 @@ fn slice_utf16(text: &str, start: u32, end: u32) -> String {
     String::from_utf16_lossy(&units[from..to])
 }
 
+/// UTF-16 偏移转为 UTF-8 字节位置（用于在块文本内找词边界）。
+fn utf16_to_byte(text: &str, offset: u32) -> usize {
+    let mut units = 0u32;
+    for (index, ch) in text.char_indices() {
+        if units >= offset {
+            return index;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    text.len()
+}
+
+/// 双击选词：返回块文本内按 UTF-16 计的区间（词首、词尾）。
+fn word_range_at(text: &str, offset: u32) -> (u32, u32) {
+    let click = utf16_to_byte(text, offset);
+    let mut start = click;
+    while start > 0 {
+        let prev = text[..start]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let ch = text[prev..start].chars().next().unwrap_or('\0');
+        if !feather_core::selection::is_word_char(ch) {
+            break;
+        }
+        start = prev;
+    }
+    let mut end = click;
+    while end < text.len() {
+        let ch = text[end..].chars().next().unwrap_or('\0');
+        if !feather_core::selection::is_word_char(ch) {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    (
+        text[..start].encode_utf16().count() as u32,
+        text[..end].encode_utf16().count() as u32,
+    )
+}
+
 /// 选区在纯文本剪贴板中的内容（预览窗口显示的文字，而非 Markdown 源码）。
 fn selection_text(blocks: &[MdBlock], start: PreviewCaret, end: PreviewCaret) -> String {
     let mut out = String::new();
@@ -1853,4 +2124,35 @@ fn escape_html(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{utf16_to_byte, word_range_at};
+
+    #[test]
+    fn utf16_to_byte_handles_astral_units() {
+        let text = "a😀b";
+        assert_eq!(utf16_to_byte(text, 0), 0);
+        assert_eq!(utf16_to_byte(text, 1), 1);
+        assert_eq!(utf16_to_byte(text, 3), 5);
+        assert_eq!(utf16_to_byte(text, 4), 6);
+        assert_eq!(utf16_to_byte(text, 99), 6);
+    }
+
+    #[test]
+    fn word_range_expands_ascii_and_cjk() {
+        assert_eq!(word_range_at("hello world", 2), (0, 5));
+        assert_eq!(word_range_at("hello world", 7), (6, 11));
+        assert_eq!(word_range_at("中文 测试", 1), (0, 2));
+        // 点在', '这类非单词字符上时向前收词，与编辑器双击行为一致。
+        assert_eq!(word_range_at("a, b", 1), (0, 1));
+    }
+
+    #[test]
+    fn word_range_offsets_are_utf16() {
+        // “😀” 占两个 UTF-16 单元，词首/词尾偏移必须按 UTF-16 计。
+        let text = "😀abc";
+        assert_eq!(word_range_at(text, 3), (2, 5));
+    }
 }
