@@ -352,6 +352,10 @@ fn classify_node(spec: &LangSpec, node: Node<'_>, src: &[u8]) -> Option<Style> {
     if kind.contains("integer") || kind.contains("float") || kind == "number" {
         return Some(Style::Number);
     }
+    // CSS 的 `#RGB` / `#RRGGBB(AA)` 颜色值（tree-sitter-css 的 color_value 只覆盖 hex）。
+    if kind == "color_value" {
+        return Some(Style::Number);
+    }
     if kind.contains("type_identifier")
         || kind.contains("primitive_type")
         || kind.contains("builtin_type")
@@ -614,11 +618,26 @@ fn generic_spans(text: &str, start: usize, end: usize, spec: &LangSpec, out: &mu
         }
         // 数字
         if spec.numbers && c.is_ascii_digit() {
+            // 0x/0b/0o 前缀不参与十进制指数判断（`0xE-1` 是减法，不是指数）。
+            let prefixed = i + 1 < end && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O');
             let mut j = i;
-            while j < end
-                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'x' | b'X'))
-            {
-                j += 1;
+            while j < end {
+                let b = bytes[j];
+                if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_') {
+                    j += 1;
+                    continue;
+                }
+                // 支持带符号的十进制指数：1e-9 / 2E+10。
+                if !prefixed
+                    && matches!(b, b'+' | b'-')
+                    && matches!(bytes[j - 1], b'e' | b'E')
+                    && j + 1 < end
+                    && bytes[j + 1].is_ascii_digit()
+                {
+                    j += 1;
+                    continue;
+                }
+                break;
             }
             push(out, i, j, Style::Number);
             i = j;
@@ -1093,6 +1112,44 @@ mod tests {
         let spans = syn.spans(text, 0, text.len());
         assert!(spans.iter().any(|s| s.style == Style::Heading));
         assert!(spans.iter().any(|s| s.style == Style::CodeBlock));
+    }
+
+    #[test]
+    fn css_hex_color_value() {
+        let text = ".a { color: #FF0000; background: #fff; }\n#nav { color: blue; }\n";
+        let mut syn = syntax_for("css");
+        syn.parse(text);
+        let spans = syn.spans(text, 0, text.len());
+        let has = |style: Style, needle: &str| {
+            spans
+                .iter()
+                .any(|s| s.style == style && &text[s.start as usize..s.end as usize] == needle)
+        };
+        assert!(has(Style::Number, "#FF0000"), "十六进制颜色值应着色");
+        assert!(has(Style::Number, "#fff"), "短写十六进制颜色值应着色");
+        // 选择器里的 `#nav` 是 id，不是颜色值。
+        assert!(
+            !has(Style::Number, "#nav"),
+            "选择器 id 不应被当成颜色值"
+        );
+    }
+
+    #[test]
+    fn exponent_numbers_with_sign() {
+        let text = "double a = 1e-9; double b = 2E+10; int h = 0xE-1;\n";
+        let mut syn = syntax_for("cpp");
+        syn.parse(text);
+        let spans = syn.spans(text, 0, text.len());
+        let has = |style: Style, needle: &str| {
+            spans
+                .iter()
+                .any(|s| s.style == style && &text[s.start as usize..s.end as usize] == needle)
+        };
+        assert!(has(Style::Number, "1e-9"), "负指数应整体着色");
+        assert!(has(Style::Number, "2E+10"), "正指数（大写 E）应整体着色");
+        // 0x 前缀下 `-1` 是减法，不能被吞进数字。
+        assert!(has(Style::Number, "0xE"));
+        assert!(!has(Style::Number, "0xE-1"));
     }
 
     #[test]
