@@ -46,5 +46,6 @@
     { "pattern": "#[0-9]+", "style": "number" },
     { "pattern": "%[01]+", "style": "number" }
   ],
-  "settings": { "tab_width": 2, "use_spaces": true, "auto_indent": true, "continue_lists": true, "continue_comments": true }
+  "settings": { "tab_width": 2, "use_spaces": true, "auto_indent": true, "continue_lists": true, "continue_comments": true },
+  "association": { "label": "Pascal", "icon": "pascal.ico", "default_open": false }
 }
