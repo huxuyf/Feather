@@ -1,0 +1,50 @@
+{
+  "id": "pascal",
+  "name": "Pascal",
+  "extensions": ["pas", "dpr", "dpk", "inc", "pp", "lpr"],
+  "aliases": ["delphi", "objectpascal", "object-pascal", "fpc"],
+  "kind": "code",
+  "sample": "unit Demo;\n\ninterface\n\nuses\n  System.SysUtils;\n\ntype\n  TPoint = record\n    X, Y: Integer;\n  end;\n\nconst\n  Mask = $FF;\n  CRLF = #13#10;\n\nimplementation\n\nfunction Add(A, B: Integer): Integer;\nbegin\n  Result := A + B; // 单行注释\n  { 块注释 }\n  Writeln('C:\\Temp\\');\nend;\n\nend.\n",
+  "line_comments": ["//"],
+  "block_comment": ["{", "}"],
+  "strings": ["'"],
+  "backslash_escape": false,
+  "numbers": true,
+  "ignore_case": true,
+  "keywords": [
+    "and", "array", "as", "asm", "begin", "case", "class", "const", "constructor",
+    "destructor", "dispinterface", "div", "do", "downto", "else", "end", "except",
+    "exports", "file", "finalization", "finally", "for", "function", "goto", "if",
+    "implementation", "in", "inherited", "initialization", "inline", "interface", "is",
+    "label", "library", "mod", "not", "object", "of", "or", "out", "packed", "procedure",
+    "program", "property", "raise", "record", "repeat", "resourcestring", "set", "shl",
+    "shr", "then", "threadvar", "to", "try", "type", "unit", "until", "uses", "var",
+    "while", "with", "xor",
+    "absolute", "abstract", "assembler", "automated", "cdecl", "contains", "default",
+    "delayed", "deprecated", "dispid", "dynamic", "experimental", "export", "external",
+    "far", "final", "forward", "helper", "implements", "index", "local", "message",
+    "name", "near", "nodefault", "operator", "overload", "override", "package", "pascal",
+    "platform", "private", "protected", "public", "published", "read", "readonly",
+    "reference", "register", "reintroduce", "requires", "resident", "safecall", "sealed",
+    "static", "stdcall", "stored", "strict", "unsafe", "varargs", "virtual", "winapi",
+    "write", "writeonly",
+    "generic", "specialize"
+  ],
+  "constants": ["true", "false", "nil", "self", "result", "unassigned"],
+  "type_keywords": [
+    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+    "ShortInt", "SmallInt", "Integer", "FixedInt", "NativeInt", "NativeUInt",
+    "Byte", "Word", "DWord", "QWord", "Cardinal", "LongWord", "LongInt",
+    "Float32", "Float64", "Double", "Real", "Real48", "Single", "Extended", "Comp", "Currency",
+    "Boolean", "ByteBool", "WordBool", "LongBool",
+    "Char", "PChar", "string", "UnicodeString", "AnsiString", "ShortString", "UTF8String",
+    "RawByteString", "AnsiChar", "WideChar", "PAnsiChar", "PWideChar", "UCS2Char", "UCS4Char",
+    "PUCS2Char", "PUCS4Char", "Pointer", "Variant"
+  ],
+  "rules": [
+    { "pattern": "\\$[0-9A-Fa-f]+", "style": "number" },
+    { "pattern": "#[0-9]+", "style": "number" },
+    { "pattern": "%[01]+", "style": "number" }
+  ],
+  "settings": { "tab_width": 2, "use_spaces": true, "auto_indent": true, "continue_lists": true, "continue_comments": true }
+}

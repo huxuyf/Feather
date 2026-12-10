@@ -16,7 +16,7 @@ Feather（羽毛）是面向 Windows 10/11 的**绿色便携**轻量文本编辑
 ### 现代编辑体验
 
 - 多标签页：「＋」新建、标签页「×」关闭（可在设置中隐藏），`Ctrl+Tab` 按最近使用顺序切换，`Ctrl+Shift+T` 找回刚关闭的标签，中键/右键/双击关闭方式自选
-- 语法高亮内置 22 个语言包（Python / Rust / C / C++ / C# / Go / Java / JavaScript / TypeScript / HTML / CSS / Bash / PowerShell / SQL…），覆盖 60 多种扩展名；tree-sitter 精准着色，超大文件自动切片解析保持流畅
+- 语法高亮内置 23 个语言包（Python / Rust / C / C++ / C# / Go / Java / JavaScript / TypeScript / HTML / CSS / Bash / PowerShell / SQL / Delphi-Pascal…），覆盖 60 多种扩展名；tree-sitter 精准着色，超大文件自动切片解析保持流畅
 - 正则查找替换（边输入边跳到最近匹配，上下键调出搜索历史）、转到行、配对括号高亮与跳转、选中词全文高亮、`Ctrl+/` 切换注释
 - 行操作：`Ctrl+D` 复制当前行到下一行、`Ctrl+K` 删除当前行、`Alt+↑` / `Alt+↓` 上下移动行、`Ctrl+J` 合并行（接缝两侧空白去掉、不加分隔符）、`Ctrl+Enter` / `Ctrl+Shift+Enter` 插入空行↓ / ↑（带当前行缩进）、`Ctrl+L` 选择当前行（连按向下多选一行）；排序 / 按数字排序 / 去重 / 反转 / 删除空行由内置插件「行操作」提供（`Ctrl+Alt+S` 排序选中行）
 - 选中即可拖：按住选中文本拖到目标位置释放即移动；三击选中整行；拖选到窗口外自动滚动

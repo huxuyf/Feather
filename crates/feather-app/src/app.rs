@@ -221,6 +221,7 @@ pub const ASSOC_FORMATS: &[(&str, &[&str], &str)] = &[
     ("kotlin", &["kt", "kts"], "Kotlin"),
     ("log", &["log", "out", "err"], "Log"),
     ("markdown", &["md", "markdown", "mdx"], "Markdown"),
+    ("pascal", &["pas", "dpr", "dpk", "inc", "pp", "lpr"], "Pascal"),
     ("powershell", &["ps1", "psm1", "psd1"], "PowerShell"),
     ("python", &["py", "pyw", "pyi"], "Python"),
     ("rst", &["rst"], "reStructuredText"),

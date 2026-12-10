@@ -77,6 +77,7 @@ Feather 的格式支持完全由配置文件驱动：一个 `languages/<id>.json
 | `line_comments` | string[] | `[]` | 行注释标记，如 `["#"]`、`["//"]` |
 | `block_comment` | string[2] | 无 | 块注释起止标记，必须正好两个非空字符串 |
 | `strings` | string[] | `[]` | 引号字符；**只支持单字符**，如 `["\"", "'"]` |
+| `backslash_escape` | bool | `true` | 字符串里的 `\` 是否按转义跳过下一字节；Pascal 这类没有 `\` 转义的语言设为 `false`，否则 `'C:\Temp\'` 会吞掉闭合引号 |
 | `numbers` | bool | `true` | 是否着色数字 |
 | `operators` | string[] | `[]` | 运算符表；仅在 tree-sitter 语法生效时使用 |
 | `ignore_case` | bool | `false` | 关键字/常量/类型/注释标记/正则规则是否忽略大小写 |
@@ -106,7 +107,7 @@ Feather 的格式支持完全由配置文件驱动：一个 `languages/<id>.json
 
 - **块注释**：只支持一对标记，优先于行注释匹配；未闭合时一直着色到本次扫描范围末尾
 - **行注释**：标记为纯符号（`#`、`//`、`--`）时直接匹配；标记首/尾是字母数字时要求单词边界（如 `rem` 不会命中 `prem`）；多个标记同时命中取最长
-- **字符串**：仅识别单字符引号；`\` 视为转义并跳过下一个字节；遇到换行强制结束（不支持 here-string / 多行字符串）
+- **字符串**：仅识别单字符引号；`backslash_escape` 为 `true`（默认）时 `\` 视为转义并跳过下一个字节，为 `false` 时 `\` 是普通字符；遇到换行强制结束（不支持 here-string / 多行字符串）
 - **数字**：以 ASCII 数字开头，向后吞并 ASCII 字母数字及 `.`、`_`、`x`、`X`
 - **标识符**：起始为 `A-Z a-z _ $`，后续为 `A-Z a-z 0-9 _ $`；命中后按 `keyword` → `type_keyword` → `constant` 顺序判定
 - 因此 `$true` 这类带 `$` 的常量可以写在 `constants` 里；而 `-eq`、`-ErrorAction` 这类以 `-` 开头的词元**无法**作为关键字命中，可改用 `rules` 叠加着色
@@ -285,7 +286,8 @@ csharp(cs,csx) css(css,scss,less) csv(csv,tsv) diff(diff,patch)
 go(go) html(html,htm,xhtml,vue,svelte) ini(ini) config_cfg(cfg)
 config_conf(conf) config_props(properties) java(java) js(js,mjs,cjs,jsx)
 json(json,jsonc,json5,geojson) kotlin(kt,kts) log(log,out,err)
-markdown(md,markdown,mdx) powershell(ps1,psm1,psd1) python(py,pyw,pyi)
+markdown(md,markdown,mdx) pascal(pas,dpr,dpk,inc,pp,lpr) powershell(ps1,psm1,psd1)
+python(py,pyw,pyi)
 rst(rst) rust(rs) shell(sh,bash,zsh,fish) sql(sql) text(txt,text)
 toml(toml) typescript(ts,mts,cts,tsx) xml(xml,xsl,xslt,svg,xaml,csproj,resx)
 yaml(yaml,yml)
@@ -299,6 +301,7 @@ yaml(yaml,yml)
 - **扩展名冲突**：多个配置声明同一扩展名时，按 `id` 排序靠后的配置生效；请避免重复
 - **语法高亮缺失**：`kind` 为 `plain`/`log`；把 `rules` 用在了 `kind: "code"`；文件超过 8MB
 - **PowerShell 等高亮精度有限**：`code` 词法不支持 here-string、反引号转义、`-参数` 着色；需要精确高亮只能等待宿主增加对应 tree-sitter grammar（当前配置无法注册新 grammar）
+- **Pascal 的 `(* … *)` 注释不着色**：`block_comment` 只能声明一对标记（内置 Pascal 配置用的是 `{ }`），`(* *)` 会按普通代码处理；`$FF`、`#13`、`%1010` 这类字面量已由配置里的 `rules` 叠加着色，`backslash_escape: false` 保证 `'C:\Temp\'` 正常收尾
 - **格式化失败**：命令不在 PATH 且未配置 `tool_paths`；参数顺序不适配；工具要求文件路径而非 stdin；输出非 UTF-8；超过 10 秒
 - **关联未生效**：没有语言配置文件（新 id 无从得知扩展名）；图标不存在；`default_open` 被 `settings.jsonc` 中的显式开关覆盖；系统 UserChoice 优先
 - **键名写法**：`settings.jsonc` 使用 snake_case（`tool_paths`、`on_save`、`large_file_highlight_limit_mb`），写 camelCase 不会生效

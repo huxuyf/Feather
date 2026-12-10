@@ -76,6 +76,9 @@ pub struct LangSpec {
     /// 块注释起止标记，如 `["/*", "*/"]`。
     pub block_comment: Option<Vec<String>>,
     pub strings: Vec<String>,
+    /// 字符串里的 `\` 是否按转义处理（跳过下一个字节）。Pascal 这类语言没有
+    /// `\` 转义，置 false 才能正确结束 `'C:\Temp\'` 这样的字面量。
+    pub backslash_escape: bool,
     pub numbers: bool,
     pub operators: Vec<String>,
     pub ignore_case: bool,
@@ -118,6 +121,7 @@ impl Default for LangSpec {
             line_comments: Vec::new(),
             block_comment: None,
             strings: Vec::new(),
+            backslash_escape: true,
             numbers: true,
             operators: Vec::new(),
             ignore_case: false,
@@ -252,6 +256,7 @@ pub const EMBEDDED_CONFIGS: &[(&str, &str)] = &[
     ("go.json", include_str!("../../../languages/go.json")),
     ("cpp.json", include_str!("../../../languages/cpp.json")),
     ("sql.json", include_str!("../../../languages/sql.json")),
+    ("pascal.json", include_str!("../../../languages/pascal.json")),
 ];
 
 /// 语言配置注册表：按扩展名解析语言，驱动高亮。
@@ -442,6 +447,19 @@ mod tests {
         let spec = reg.resolve_path(Path::new("a.py"));
         assert_eq!(spec.id, "python");
         assert!(spec.is_keyword("def"));
+    }
+
+    #[test]
+    fn builtin_resolves_pascal() {
+        let reg = LanguageRegistry::builtin();
+        assert_eq!(reg.resolve_path(Path::new("a.pas")).id, "pascal");
+        assert_eq!(reg.resolve_path(Path::new("a.dpr")).id, "pascal");
+        assert_eq!(reg.resolve_path(Path::new("a.inc")).id, "pascal");
+        assert_eq!(reg.resolve_alias("delphi").unwrap().id, "pascal");
+        let spec = reg.resolve_path(Path::new("a.pas"));
+        assert!(spec.is_keyword("BEGIN"), "Pascal 关键字应忽略大小写");
+        assert!(spec.is_type_word("Integer"));
+        assert!(!spec.backslash_escape, "Pascal 字符串不应走反斜杠转义");
     }
 
     #[test]

@@ -598,7 +598,7 @@ fn generic_spans(text: &str, start: usize, end: usize, spec: &LangSpec, out: &mu
         if spec.strings.iter().any(|q| q.len() == 1 && q.as_bytes()[0] == c) {
             let mut j = i + 1;
             while j < end {
-                if bytes[j] == b'\\' {
+                if spec.backslash_escape && bytes[j] == b'\\' {
                     j += 2;
                     continue;
                 }
@@ -1170,6 +1170,36 @@ mod tests {
         let spans = syn.spans(text, 0, text.len());
         assert!(spans.iter().any(|s| s.style == Style::Keyword));
         assert!(spans.iter().any(|s| s.style == Style::Comment));
+    }
+
+    #[test]
+    fn pascal_string_has_no_backslash_escape() {
+        let text = "unit Demo;\nconst Mask = $FF; Ch = #13;\n{ 块注释 }\n// line note\nx: Integer;\nWriteln('C:\\Temp\\');\nend.\n";
+        let mut syn = syntax_for("pas");
+        syn.parse(text);
+        let spans = syn.spans(text, 0, text.len());
+        let has = |style: Style, needle: &str| {
+            spans
+                .iter()
+                .any(|s| s.style == style && &text[s.start as usize..s.end as usize] == needle)
+        };
+        assert!(has(Style::Keyword, "unit"));
+        assert!(has(Style::Type, "Integer"));
+        assert!(has(Style::Number, "$FF"), "十六进制字面量应着色");
+        assert!(has(Style::Number, "#13"), "字符码应着色");
+        assert!(has(Style::Comment, "{ 块注释 }"));
+        assert!(has(Style::Comment, "// line note"));
+        // `\` 不是转义符：结尾反斜杠后面的引号必须收尾，不能吞到行尾。
+        let lit = "'C:\\Temp\\'";
+        let span = spans
+            .iter()
+            .find(|s| s.style == Style::StringLit)
+            .expect("应有字符串着色");
+        assert_eq!(
+            &text[span.start as usize..span.end as usize],
+            lit,
+            "Pascal 字符串应以闭合引号收尾"
+        );
     }
 
     #[test]
