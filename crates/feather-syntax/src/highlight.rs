@@ -427,6 +427,20 @@ fn fallback_spans(
         LangKind::Code => {
             generic_spans(text, start, end, spec, out);
             rule_overlay(text, start, end, spec, out);
+            // 先按注释保护整条指令，防止数字规则匹配 $DEFINE 中的 $DEF。
+            // 只在显示时改用关键字色，词法折叠仍会跳过指令中的括号。
+            if uses_pascal_comments(spec) {
+                for span in out.iter_mut().filter(|s| s.style == Style::Comment) {
+                    let token = &text.as_bytes()[span.start as usize..span.end as usize];
+                    if matches!(
+                        token,
+                        [b'{', b'$', first, .., b'}'] | [b'(', b'*', b'$', first, .., b'*', b')']
+                        if first.is_ascii_alphabetic()
+                    ) {
+                        span.style = Style::Keyword;
+                    }
+                }
+            }
             out.sort_by_key(|s| (s.start, s.end));
         }
     }
@@ -568,9 +582,16 @@ fn match_line_comment(bytes: &[u8], i: usize, end: usize, spec: &LangSpec) -> Op
     best
 }
 
+// 沿用现有 Pascal 配置。用户改写或禁用块注释时尊重其设置。
+fn uses_pascal_comments(spec: &LangSpec) -> bool {
+    spec.id == "pascal"
+        && matches!(spec.block_comment.as_deref(), Some([open, close]) if open == "{" && close == "}")
+}
+
 fn generic_spans(text: &str, start: usize, end: usize, spec: &LangSpec, out: &mut Vec<HighlightSpan>) {
     let bytes = text.as_bytes();
     let mut i = start;
+    let pascal = uses_pascal_comments(spec);
     let block = spec
         .block_comment
         .as_ref()
@@ -578,9 +599,14 @@ fn generic_spans(text: &str, start: usize, end: usize, spec: &LangSpec, out: &mu
     while i < end {
         // 块注释
         if let Some(pair) = block {
-            if starts_with(bytes, i, pair[0].as_bytes()) {
-                let close = find_sub(bytes, i + pair[0].len(), end, pair[1].as_bytes());
-                let stop = close.map(|p| p + pair[1].len()).unwrap_or(end);
+            let (open, close) = if pascal && bytes[i] == b'(' && i + 1 < end {
+                ("(*", "*)")
+            } else {
+                (pair[0].as_str(), pair[1].as_str())
+            };
+            if starts_with(bytes, i, open.as_bytes()) {
+                let close_at = find_sub(bytes, i + open.len(), end, close.as_bytes());
+                let stop = close_at.map(|p| p + close.len()).unwrap_or(end);
                 push(out, i, stop, Style::Comment);
                 i = stop;
                 continue;
@@ -1200,6 +1226,76 @@ mod tests {
             lit,
             "Pascal 字符串应以闭合引号收尾"
         );
+    }
+
+    #[test]
+    fn pascal_directives_keep_their_whole_span_and_fold_like_comments() {
+        let text = "{$IFDEF DEBUG}(*$R+*){$define 版本}{$IF Mask = $FF}{$ENDIF} $FF #13 %1010";
+        let syn = syntax_for("dpr");
+        let spans = syn.spans(text, 0, text.len());
+        let tokens: Vec<_> = spans
+            .iter()
+            .map(|s| (s.style, &text[s.start as usize..s.end as usize]))
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                (Style::Keyword, "{$IFDEF DEBUG}"),
+                (Style::Keyword, "(*$R+*)"),
+                (Style::Keyword, "{$define 版本}"),
+                (Style::Keyword, "{$IF Mask = $FF}"),
+                (Style::Keyword, "{$ENDIF}"),
+                (Style::Number, "$FF"),
+                (Style::Number, "#13"),
+                (Style::Number, "%1010"),
+            ]
+        );
+        let skip = syn.string_comment_spans(text);
+        assert_eq!(skip.len(), 5);
+        assert_eq!(&text[skip[1].0..skip[1].1], "(*$R+*)");
+    }
+
+    #[test]
+    fn pascal_directives_exclude_literals_comments_and_incomplete_markers() {
+        let syn = syntax_for("pas");
+        let text = "'{$B+} (*$R+*)' // $IFDEF X\n{ $R+ } (* {$IFDEF X} *) {$} {$9} (*$ A+*) {$IF";
+        let spans = syn.spans(text, 0, text.len());
+        assert_eq!(spans[0].style, Style::StringLit);
+        assert!(spans[1..].iter().all(|s| s.style == Style::Comment));
+        assert_eq!(spans.len(), 8);
+    }
+
+    #[test]
+    fn pascal_directives_do_not_read_past_the_visible_range() {
+        let syn = syntax_for("pas");
+        let text = "中文 (*$R+*)";
+        let start = "中文 ".len();
+        assert!(syn.spans(text, start, start + 1).is_empty());
+        let spans = syn.spans(text, start, text.len() - 1);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].style, Style::Comment);
+        assert_eq!(spans[0].end as usize, text.len() - 1);
+    }
+
+    #[test]
+    fn other_brace_comment_languages_do_not_enable_pascal_directives() {
+        let mut syn = syntax_for("pas");
+        Arc::make_mut(&mut syn.spec).id = "demo".into();
+        let text = "{$IFDEF X}";
+        let spans = syn.spans(text, 0, text.len());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].style, Style::Comment);
+    }
+
+    #[test]
+    fn custom_pascal_block_comments_override_the_builtin_syntax() {
+        let mut syn = syntax_for("pas");
+        Arc::make_mut(&mut syn.spec).block_comment = Some(vec!["/*".into(), "*/".into()]);
+        let text = "/* comment */ {$R+} (*$R+*)";
+        let spans = syn.spans(text, 0, text.len());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].style, Style::Comment);
+        assert_eq!(spans[0].end as usize, "/* comment */".len());
     }
 
     #[test]
