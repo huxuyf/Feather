@@ -24,8 +24,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_A, VK_APPS, VK_C, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F10, VK_HOME, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, VK_A, VK_APPS, VK_C, VK_CONTROL,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_HOME, VK_INSERT, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -910,6 +911,7 @@ pub fn create_preview_window(app: &mut App) -> Option<HWND> {
             scrollbar_grab: 0.0,
             code_spans: Vec::new(),
             task_hits: Vec::new(),
+            link_hits: Vec::new(),
             drag_x: 0.0,
             drag_y: 0.0,
             last_click: None,
@@ -989,9 +991,10 @@ unsafe extern "system" fn preview_wndproc(
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 let dblclk = msg == WM_LBUTTONDBLCLK;
                 windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
-                app.preview_mouse_down(x, y, shift, dblclk);
+                app.preview_mouse_down(x, y, shift, ctrl, dblclk);
                 // 拖选期间用 80ms 定时器维持出界自动滚动（指针停住也能滚）。
                 if app
                     .preview

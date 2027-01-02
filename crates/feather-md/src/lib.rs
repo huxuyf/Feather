@@ -1,4 +1,6 @@
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 use std::ops::Range;
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,18 @@ pub struct InlineStyle {
 pub struct InlineRun {
     pub text: String,
     pub style: InlineStyle,
+    /// 链接目标（`style.link` 为 true 时存在，供预览点击跳转）。
+    pub link_target: Option<String>,
+}
+
+/// 表格列对齐方式（由分隔行的 `:---:` 标记决定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Align {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
 }
 
 /// 表格：表头与数据行，单元格由行内片段组成。
@@ -36,6 +50,8 @@ pub struct InlineRun {
 pub struct TableData {
     pub header: Vec<Vec<InlineRun>>,
     pub rows: Vec<Vec<Vec<InlineRun>>>,
+    /// 各列对齐方式（长度可与实际列数不一致，缺省为 `Align::None`）。
+    pub aligns: Vec<Align>,
 }
 
 /// 任务列表项：勾选状态与源码区间（用于点击回写）。
@@ -70,7 +86,8 @@ struct InlineState {
     bold: usize,
     italic: usize,
     strike: usize,
-    link: usize,
+    /// 链接目标栈（Markdown 链接不可嵌套，长度为 0 或 1）。
+    link: Vec<String>,
 }
 
 impl InlineState {
@@ -79,9 +96,13 @@ impl InlineState {
             bold: self.bold > 0,
             italic: self.italic > 0,
             strike: self.strike > 0,
-            link: self.link > 0,
+            link: !self.link.is_empty(),
             ..Default::default()
         }
+    }
+
+    fn link_target(&self) -> Option<String> {
+        self.link.last().cloned()
     }
 }
 
@@ -104,6 +125,7 @@ type Current = Option<(BlockKind, Vec<InlineRun>, Range<usize>)>;
 struct TableBuild {
     header: Vec<Vec<InlineRun>>,
     rows: Vec<Vec<Vec<InlineRun>>>,
+    aligns: Vec<Align>,
     row: Vec<Vec<InlineRun>>,
     cell: Vec<InlineRun>,
     in_header: bool,
@@ -118,16 +140,27 @@ impl TableBuild {
         TableData {
             header: self.header,
             rows: self.rows,
+            aligns: self.aligns,
         }
     }
 }
 
-fn cell_push(cell: &mut Vec<InlineRun>, text: &str, style: InlineStyle) {
+/// 把 pulldown-cmark 的列对齐转成自有枚举（避免渲染层依赖解析库）。
+fn align_from(a: &Alignment) -> Align {
+    match a {
+        Alignment::None => Align::None,
+        Alignment::Left => Align::Left,
+        Alignment::Center => Align::Center,
+        Alignment::Right => Align::Right,
+    }
+}
+
+fn cell_push(cell: &mut Vec<InlineRun>, text: &str, style: InlineStyle, link_target: Option<String>) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = cell.last_mut() {
-        if last.style == style {
+        if last.style == style && last.link_target == link_target {
             last.text.push_str(text);
             return;
         }
@@ -135,16 +168,22 @@ fn cell_push(cell: &mut Vec<InlineRun>, text: &str, style: InlineStyle) {
     cell.push(InlineRun {
         text: text.to_string(),
         style,
+        link_target,
     });
 }
 
-fn push_run(current: &mut Current, text: &str, style: InlineStyle) {
+fn push_run(
+    current: &mut Current,
+    text: &str,
+    style: InlineStyle,
+    link_target: Option<String>,
+) {
     let Some((kind, runs, range)) = current.as_mut() else {
         return;
     };
     let _ = kind;
     if let Some(last) = runs.last_mut() {
-        if last.style == style {
+        if last.style == style && last.link_target == link_target {
             last.text.push_str(text);
             return;
         }
@@ -152,6 +191,7 @@ fn push_run(current: &mut Current, text: &str, style: InlineStyle) {
     runs.push(InlineRun {
         text: text.to_string(),
         style,
+        link_target,
     });
     let _ = range;
 }
@@ -217,10 +257,11 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
         ($t:expr, $s:expr) => {{
             let piece: &str = $t;
             let style: InlineStyle = $s;
-            push_run(&mut current, piece, style);
+            let link_target = inline.link_target();
+            push_run(&mut current, piece, style, link_target.clone());
             if let Some(tb) = table.as_mut() {
                 if tb.cell_open {
-                    cell_push(&mut tb.cell, piece, style);
+                    cell_push(&mut tb.cell, piece, style, link_target);
                 }
             }
         }};
@@ -275,7 +316,7 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                 Tag::Strong => inline.bold += 1,
                 Tag::Emphasis => inline.italic += 1,
                 Tag::Strikethrough => inline.strike += 1,
-                Tag::Link { .. } => inline.link += 1,
+                Tag::Link { dest_url, .. } => inline.link.push(dest_url.to_string()),
                 Tag::Image {
                     dest_url, title, ..
                 } => {
@@ -294,9 +335,12 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                         source: range,
                     });
                 }
-                Tag::Table(_) => {
+                Tag::Table(alignments) => {
                     current = Some((BlockKind::Table, Vec::new(), range));
-                    table = Some(TableBuild::default());
+                    table = Some(TableBuild {
+                        aligns: alignments.iter().map(align_from).collect(),
+                        ..TableBuild::default()
+                    });
                 }
                 Tag::TableHead => {
                     if let Some(tb) = table.as_mut() {
@@ -350,7 +394,9 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                 TagEnd::Strong => inline.bold = inline.bold.saturating_sub(1),
                 TagEnd::Emphasis => inline.italic = inline.italic.saturating_sub(1),
                 TagEnd::Strikethrough => inline.strike = inline.strike.saturating_sub(1),
-                TagEnd::Link => inline.link = inline.link.saturating_sub(1),
+                TagEnd::Link => {
+                    inline.link.pop();
+                }
                 TagEnd::Image => {
                     if let Some(pending) = image.take() {
                         if pending.replace_paragraph {
@@ -377,6 +423,7 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                                     dim: true,
                                     ..Default::default()
                                 },
+                                None,
                             );
                         }
                     }
@@ -391,14 +438,14 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                     }
                 }
                 TagEnd::TableCell => {
-                    push_run(&mut current, "  ", inline.style());
+                    push_run(&mut current, "  ", inline.style(), None);
                     if let Some(tb) = table.as_mut() {
                         tb.cell_open = false;
                         tb.row.push(std::mem::take(&mut tb.cell));
                     }
                 }
                 TagEnd::TableHead => {
-                    push_run(&mut current, "\n", inline.style());
+                    push_run(&mut current, "\n", inline.style(), None);
                     if let Some(tb) = table.as_mut() {
                         if !tb.row.is_empty() {
                             tb.header = std::mem::take(&mut tb.row);
@@ -407,7 +454,7 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                     }
                 }
                 TagEnd::TableRow => {
-                    push_run(&mut current, "\n", inline.style());
+                    push_run(&mut current, "\n", inline.style(), None);
                     if let Some(tb) = table.as_mut() {
                         if !tb.row.is_empty() {
                             if tb.in_header && tb.header.is_empty() {
@@ -467,6 +514,7 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                         bold: true,
                         ..Default::default()
                     },
+                    None,
                 );
             }
             Event::InlineHtml(_) | Event::Html(_) => {
@@ -480,6 +528,7 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
                         italic: true,
                         ..Default::default()
                     },
+                    inline.link_target(),
                 );
             }
             _ => {}
@@ -625,10 +674,20 @@ fn table_word_html(block: &MdBlock) -> String {
     let mut out = String::from(
         "<table border=\"1\" cellspacing=\"0\" cellpadding=\"6\" style=\"border-collapse:collapse;border:1pt solid #999;font-family:Calibri,'Microsoft YaHei',sans-serif;font-size:10.5pt\">",
     );
+    let align_of = |col: usize| -> &'static str {
+        match table.aligns.get(col) {
+            Some(Align::Center) => "center",
+            Some(Align::Right) => "right",
+            _ => "left",
+        }
+    };
     if !table.header.is_empty() {
         out.push_str("<tr>");
-        for cell in &table.header {
-            out.push_str("<th style=\"background:#f2f2f2;border:1pt solid #999;padding:6pt;text-align:left\">");
+        for (col, cell) in table.header.iter().enumerate() {
+            out.push_str(&format!(
+                "<th style=\"background:#f2f2f2;border:1pt solid #999;padding:6pt;text-align:{}\">",
+                align_of(col)
+            ));
             out.push_str(&inline_word_html(cell));
             out.push_str("</th>");
         }
@@ -636,8 +695,11 @@ fn table_word_html(block: &MdBlock) -> String {
     }
     for row in &table.rows {
         out.push_str("<tr>");
-        for cell in row {
-            out.push_str("<td style=\"border:1pt solid #999;padding:6pt\">");
+        for (col, cell) in row.iter().enumerate() {
+            out.push_str(&format!(
+                "<td style=\"border:1pt solid #999;padding:6pt;text-align:{}\">",
+                align_of(col)
+            ));
             out.push_str(&inline_word_html(cell));
             out.push_str("</td>");
         }
@@ -664,6 +726,11 @@ fn inline_word_html(runs: &[InlineRun]) -> String {
         }
         if run.style.strike {
             fragment = format!("<s>{fragment}</s>");
+        }
+        if run.style.link {
+            if let Some(target) = run.link_target.as_deref() {
+                fragment = format!("<a href=\"{}\">{fragment}</a>", escape_html(target));
+            }
         }
         out.push_str(&fragment);
     }
@@ -733,6 +800,55 @@ mod tests {
     }
 
     #[test]
+    fn table_column_alignments_are_parsed() {
+        let blocks =
+            parse_blocks("| 左 | 中 | 右 | 默认 |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |\n");
+        let table = blocks
+            .iter()
+            .find_map(|block| block.table.as_ref())
+            .expect("table");
+        assert_eq!(
+            table.aligns,
+            vec![
+                Align::Left,
+                Align::Center,
+                Align::Right,
+                Align::None
+            ]
+        );
+    }
+
+    #[test]
+    fn link_target_is_captured() {
+        let blocks = parse_blocks("看 [Feather 首页](https://example.com/a?b=1) 与 [本地](local.md)");
+        let block = blocks.first().expect("paragraph");
+        let web = block
+            .runs
+            .iter()
+            .find(|run| run.style.link)
+            .expect("应有链接 run");
+        assert_eq!(web.text, "Feather 首页");
+        assert_eq!(web.link_target.as_deref(), Some("https://example.com/a?b=1"));
+        // 链接外的文本不应携带目标。
+        assert!(block.runs[0].link_target.is_none());
+    }
+
+    #[test]
+    fn link_target_works_in_table_cell() {
+        let blocks = parse_blocks("| 名称 |\n|---|\n| [文档](https://example.com) |\n");
+        let table = blocks
+            .iter()
+            .find_map(|block| block.table.as_ref())
+            .expect("table");
+        let cell = &table.rows[0][0];
+        assert!(cell.iter().all(|run| run.style.link));
+        assert_eq!(
+            cell[0].link_target.as_deref(),
+            Some("https://example.com")
+        );
+    }
+
+    #[test]
     fn task_marker_is_attached() {
         let src = "- [x] 完成\n- [ ] 未完成\n";
         let blocks = parse_blocks(src);
@@ -755,6 +871,16 @@ mod tests {
         assert!(html.contains("<th style=\"background:#f2f2f2"));
         assert!(html.contains("<br>"));
         assert!(!html.contains("<table border=\"1\"><tr><th"));
+    }
+
+    #[test]
+    fn word_html_keeps_alignment_and_links() {
+        let html = to_word_html(
+            "| a | b |\n|:-:|--:|\n| 1 | 2 |\n\n[文档](https://example.com)\n",
+        );
+        assert!(html.contains("text-align:center"));
+        assert!(html.contains("text-align:right"));
+        assert!(html.contains("<a href=\"https://example.com\">"));
     }
 
     #[test]

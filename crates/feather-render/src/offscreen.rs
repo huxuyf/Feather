@@ -181,6 +181,18 @@ impl WicCanvas {
         Ok(metrics.height)
     }
 
+    /// 单行文本宽度（不换行）。
+    pub fn measure_text(&mut self, text: &str, size: f32, family: Option<&str>, bold: bool) -> Result<f32> {
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+        let family = family.unwrap_or(&self.default_family).to_string();
+        let layout = self.layout(text, &family, size, bold, false, 100000.0, size * 4.0)?;
+        let mut metrics = Default::default();
+        unsafe { layout.GetMetrics(&mut metrics)? };
+        Ok(metrics.widthIncludingTrailingWhitespace)
+    }
+
     pub fn draw_text_wrapped(
         &mut self,
         text: &str,

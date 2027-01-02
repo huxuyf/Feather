@@ -89,6 +89,7 @@ fn block(kind: BlockKind, text: String) -> MdBlock {
         vec![InlineRun {
             text: text.clone(),
             style: InlineStyle::default(),
+            link_target: None,
         }]
     };
     MdBlock {
@@ -167,6 +168,7 @@ fn csv_blocks(text: &str, delimiter: char) -> Vec<MdBlock> {
             cells.push(vec![InlineRun {
                 text: String::new(),
                 style: InlineStyle::default(),
+                link_target: None,
             }]);
         }
         body.push(cells);
@@ -179,6 +181,7 @@ fn csv_blocks(text: &str, delimiter: char) -> Vec<MdBlock> {
         table: Some(TableData {
             header,
             rows: body,
+            aligns: Vec::new(),
         }),
         task: None,
     }];
@@ -194,6 +197,7 @@ fn inline_run(text: String) -> InlineRun {
     InlineRun {
         text,
         style: InlineStyle::default(),
+        link_target: None,
     }
 }
 

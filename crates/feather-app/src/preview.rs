@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use feather_md::{BlockKind, InlineRun, MdBlock, TableData};
+use feather_md::{Align, BlockKind, InlineRun, MdBlock, TableData};
 use feather_render::renderer::rect;
 use feather_render::{Renderer, RichRun, Theme, WicCanvas};
 use feather_syntax::{HighlightSpan, Style};
@@ -48,6 +48,16 @@ pub struct PreviewTaskHit {
     pub checked: bool,
 }
 
+/// 预览中链接的命中区（窗口坐标 + 目标地址），Ctrl+单击跳转用。
+#[derive(Debug, Clone)]
+pub struct PreviewLinkHit {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub target: String,
+}
+
 /// 独立预览窗口中的渲染状态（Markdown / CSV / JSON 等统一使用块模型）。
 pub struct PreviewWindow {
     pub hwnd: HWND,
@@ -74,6 +84,8 @@ pub struct PreviewWindow {
     pub code_spans: Vec<Vec<HighlightSpan>>,
     /// 任务复选框命中区，每次绘制时重建。
     pub task_hits: Vec<PreviewTaskHit>,
+    /// 链接命中区，每次绘制时重建（Ctrl+单击打开）。
+    pub link_hits: Vec<PreviewLinkHit>,
     /// 拖动中的指针位置（客户区坐标，允许超出窗口），用于出界自动滚动。
     pub drag_x: f32,
     pub drag_y: f32,
@@ -434,7 +446,7 @@ impl App {
     }
 
     /// 鼠标按下：单击定位并开始拖选；双击选词、三击选整块；Shift+单击扩展选区。
-    pub fn preview_mouse_down(&mut self, x: f32, y: f32, shift: bool, dblclk: bool) {
+    pub fn preview_mouse_down(&mut self, x: f32, y: f32, shift: bool, ctrl: bool, dblclk: bool) {
         // 右侧滚动条优先响应：thumb 拖动 / 空白处翻页。
         if let Some(sb) = self.preview_scrollbar() {
             if x >= sb.x0 && x <= sb.x1 && y >= sb.y0 && y <= sb.y1 {
@@ -453,6 +465,12 @@ impl App {
             }
         }
         let clicks = self.preview_count_click(x, y, dblclk);
+        // Ctrl+单击：优先当作链接点击（不进入拖选）。
+        if ctrl && !dblclk {
+            if self.try_open_preview_link(x, y) {
+                return;
+            }
+        }
         // 任务复选框优先响应。
         let hits = self
             .preview
@@ -551,6 +569,29 @@ impl App {
             win.needs_refresh = true;
         }
         self.invalidate_preview();
+    }
+
+    /// Ctrl+单击命中链接时交给系统打开（仅放行白名单协议）。
+    fn try_open_preview_link(&mut self, x: f32, y: f32) -> bool {
+        let Some(win) = self.preview.as_ref() else {
+            return false;
+        };
+        let Some(hit) = win
+            .link_hits
+            .iter()
+            .find(|hit| x >= hit.x0 && x <= hit.x1 && y >= hit.y0 && y <= hit.y1)
+        else {
+            return false;
+        };
+        let target = hit.target.trim().to_string();
+        if !is_openable_link(&target) {
+            return false;
+        }
+        if feather_win::shell_open_url_checked(&target) {
+            return true;
+        }
+        self.toast("无法打开链接（未关联默认浏览器）");
+        true
     }
 
     pub fn preview_mouse_move(&mut self, x: f32, y: f32) {
@@ -1098,6 +1139,7 @@ impl App {
         let selection = window_selection(&win);
 
         win.task_hits.clear();
+        win.link_hits.clear();
         draw_blocks(
             &mut renderer,
             &win.blocks,
@@ -1114,6 +1156,7 @@ impl App {
             selection,
             &win.code_spans,
             &mut win.task_hits,
+            &mut win.link_hits,
         );
 
         // 右侧 overlay 滚动条：位置指示 + 可拖动（不占内容宽度）。
@@ -1270,6 +1313,7 @@ impl App {
             code_spans.push(spans);
         }
         let mut task_hits = Vec::new();
+        let mut link_hits = Vec::new();
         draw_blocks(
             &mut canvas,
             &blocks,
@@ -1286,6 +1330,7 @@ impl App {
             None,
             &code_spans,
             &mut task_hits,
+            &mut link_hits,
         );
         if let Err(err) = canvas.end() {
             self.toast(format!("渲染预览失败: {}", err.message()));
@@ -1471,6 +1516,10 @@ impl Canvas for WicCanvas {
             .unwrap_or(size * 1.5)
     }
 
+    fn text_width(&mut self, text: &str, size: f32, family: Option<&str>, bold: bool) -> f32 {
+        self.measure_text(text, size, family, bold).unwrap_or(0.0)
+    }
+
     fn text(
         &mut self,
         text: &str,
@@ -1583,6 +1632,97 @@ fn rich_runs(
     (text, runs)
 }
 
+/// 百分号解码（`%XX`）；非法序列原样保留。
+fn percent_decode(text: &str) -> String {
+    fn hex_val(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）；
+/// 带扩展名形式（如 `CON.txt`）同样指向设备。
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let digits_1_to_9 = |prefix: &str| {
+        stem.len() == prefix.len() + 1
+            && stem.starts_with(prefix)
+            && stem.as_bytes()[prefix.len()].is_ascii_digit()
+            && stem.as_bytes()[prefix.len()] != b'0'
+    };
+    stem == "CON"
+        || stem == "PRN"
+        || stem == "AUX"
+        || stem == "NUL"
+        || digits_1_to_9("COM")
+        || digits_1_to_9("LPT")
+}
+
+fn has_windows_device_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::Normal(name) => {
+            name.to_str().map(is_windows_device_name).unwrap_or(false)
+        }
+        _ => false,
+    })
+}
+
+fn has_parent_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+/// 形如 `scheme:` 的前缀（含 `javascript:` 与驱动器相对 `C:x`），
+/// 相对路径出现时会让 join 脱离文档目录，需拒绝。
+fn looks_like_scheme(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    let mut has_colon = false;
+    for ch in chars {
+        if ch == ':' {
+            has_colon = true;
+            break;
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    has_colon
+}
+
+/// 预览链接是否允许交给系统打开：仅放行 http/https/mailto，
+/// 拒绝相对路径、`file:`、`javascript:` 等，防止不可信文档读取本地文件。
+fn is_openable_link(target: &str) -> bool {
+    let target = target.trim();
+    if target.chars().any(|ch| ch.is_control()) {
+        return false;
+    }
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
 fn resolve_image(src: &str, base: Option<&Path>) -> Option<PathBuf> {
     if src.is_empty()
         || src.starts_with("http://")
@@ -1591,7 +1731,7 @@ fn resolve_image(src: &str, base: Option<&Path>) -> Option<PathBuf> {
     {
         return None;
     }
-    let decoded = src.replace("%20", " ");
+    let decoded = percent_decode(src);
     let decoded = decoded.strip_prefix("file:///").unwrap_or(&decoded);
     let path = PathBuf::from(decoded);
     if path.is_absolute() {
@@ -1601,9 +1741,22 @@ fn resolve_image(src: &str, base: Option<&Path>) -> Option<PathBuf> {
         if raw.starts_with("\\\\") || raw.starts_with("//") {
             return None;
         }
+        if has_windows_device_component(&path) {
+            return None;
+        }
         Some(path)
     } else {
-        base.map(|dir| dir.join(path))
+        // 相对路径只接受纯相对形式：URL 式 scheme（含驱动器相对 `C:x`）会
+        // 在 join 时脱离文档目录；`..` 组件可穿越到目录之外。
+        if looks_like_scheme(decoded) {
+            return None;
+        }
+        let dir = base?;
+        let joined = dir.join(path);
+        if has_parent_component(&joined) || has_windows_device_component(&joined) {
+            return None;
+        }
+        Some(joined)
     }
 }
 
@@ -1618,6 +1771,23 @@ fn image_height(canvas: &mut dyn Canvas, path: &Path, width: f32, scale: f32) ->
 
 fn font_floor(scale: f32) -> f32 {
     20.0 * scale
+}
+
+/// 代码块行号列宽度：两行及以上的代码块显示行号；返回 0 表示不显示。
+fn code_gutter_width(
+    canvas: &mut dyn Canvas,
+    text: &str,
+    font: f32,
+    family: &str,
+    scale: f32,
+) -> f32 {
+    let lines = text.split_inclusive('\n').count();
+    if lines < 2 {
+        return 0.0;
+    }
+    let digits = lines.to_string().len();
+    let digit_w = canvas.text_width("0", font, Some(family), false).max(1.0);
+    digits as f32 * digit_w + 8.0 * scale
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1638,7 +1808,9 @@ fn block_height(
             canvas.measure_rich(&text, &runs, size, family, width) + 10.0 * scale
         }
         BlockKind::Code(_) => {
-            // 长行会按宽度换行：逐行测量真实高度（与绘制保持一致）。
+            // 长行会按宽度换行：逐行测量真实高度（与绘制保持一致，行号列占宽度）。
+            let gutter = code_gutter_width(canvas, &block.text, font, family, scale);
+            let code_w = (width - gutter).max(40.0);
             let mut total = 16.0 * scale;
             let mut any = false;
             for raw in block.text.split_inclusive('\n').take(2000) {
@@ -1648,7 +1820,7 @@ fn block_height(
                     font * 1.35
                 } else {
                     canvas
-                        .measure_rich(content, &[], font, family, width)
+                        .measure_rich(content, &[], font, family, code_w)
                         .max(font * 1.35)
                 };
                 total += line_h;
@@ -1708,6 +1880,7 @@ fn draw_blocks(
     selection: Option<(PreviewCaret, PreviewCaret)>,
     code_spans: &[Vec<HighlightSpan>],
     task_hits: &mut Vec<PreviewTaskHit>,
+    link_hits: &mut Vec<PreviewLinkHit>,
 ) {
     let clip = rect(0.0, 0.0, width + left * 2.0, viewport_h);
     canvas.clip(clip);
@@ -1733,6 +1906,7 @@ fn draw_blocks(
                     }
                     canvas.draw_rich(&text, &runs, left, y, size, family, true, color, width);
                 }
+                collect_link_hits(canvas, block, font, theme, left, y, width, family, link_hits);
                 if level == 1 {
                     let size = heading_size(font, level);
                     canvas.fill(
@@ -1752,24 +1926,36 @@ fn draw_blocks(
                     );
                 }
                 let spans = code_spans.get(index).map(|v| v.as_slice()).unwrap_or(&[]);
+                let gutter = code_gutter_width(canvas, &block.text, font, family, scale);
+                let code_x = left + gutter;
+                let code_w = (width - gutter).max(40.0);
                 let mut line_y = y + 8.0 * scale;
                 let mut line_start = 0usize;
+                let mut line_no: usize = 1;
                 for raw in block.text.split_inclusive('\n').take(2000) {
                     let content = raw.trim_end_matches(|c| c == '\n' || c == '\r');
                     let runs = code_line_runs(content, spans, line_start, theme);
+                    if gutter > 0.0 {
+                        // 行号右对齐画在逻辑行首行，换行续行不重复。
+                        let label = line_no.to_string();
+                        let label_w = canvas.text_width(&label, font, Some(family), false);
+                        let x = (code_x - 4.0 * scale - label_w).max(left);
+                        canvas.text(&label, x, line_y, font, Some(family), false, theme.dim, gutter);
+                    }
                     // 长行按内容宽度换行，避免被视口直接裁掉。
                     let drawn = canvas.draw_rich(
                         content,
                         &runs,
-                        left,
+                        code_x,
                         line_y,
                         font,
                         family,
                         true,
                         theme.code,
-                        width,
+                        code_w,
                     );
                     line_start += raw.len();
+                    line_no += 1;
                     line_y += drawn.max(font * 1.35);
                 }
             }
@@ -1824,6 +2010,7 @@ fn draw_blocks(
                 if let Some((text, runs, size, color)) = block_rich(block, font, theme) {
                     canvas.draw_rich(&text, &runs, left, y, size, family, true, color, width);
                 }
+                collect_link_hits(canvas, block, font, theme, left, y, width, family, link_hits);
             }
             BlockKind::ListItem { marker, .. } => {
                 let is_task = block.task.is_some();
@@ -1864,11 +2051,23 @@ fn draw_blocks(
                         (width - marker_w).max(40.0),
                     );
                 }
+                collect_link_hits(
+                    canvas,
+                    block,
+                    font,
+                    theme,
+                    left + marker_w,
+                    y,
+                    width,
+                    family,
+                    link_hits,
+                );
             }
             BlockKind::Table => {
                 if let Some(table) = block.table.as_ref() {
                     draw_table(
                         canvas, table, left, y, width, font, scale, theme, family, block_sel,
+                        link_hits,
                     );
                 } else if let Some((text, runs, size, color)) = block_rich(block, font, theme) {
                     if let Some((start, end)) = block_sel {
@@ -1888,6 +2087,7 @@ fn draw_blocks(
                 if let Some((text, runs, size, color)) = block_rich(block, font, theme) {
                     canvas.draw_rich(&text, &runs, left, y, size, family, true, color, width);
                 }
+                collect_link_hits(canvas, block, font, theme, left, y, width, family, link_hits);
             }
         }
         y += bh;
@@ -2161,6 +2361,73 @@ fn cell_rich(cell: &[InlineRun], theme: &Theme) -> (String, Vec<RichRun>) {
     (text, runs)
 }
 
+/// 按列对齐计算单元格文本的 x 起点（内容超宽时退回左对齐留白）。
+#[allow(clippy::too_many_arguments)]
+fn cell_x(
+    canvas: &mut dyn Canvas,
+    text: &str,
+    bold: bool,
+    cell_left: f32,
+    cell_w: f32,
+    size: f32,
+    family: &str,
+    scale: f32,
+    align: Align,
+) -> f32 {
+    let pad = 5.0 * scale;
+    match align {
+        Align::Center | Align::Right => {
+            let w = canvas.text_width(text, size, Some(family), bold);
+            let x = if align == Align::Center {
+                cell_left + (cell_w - w) / 2.0
+            } else {
+                cell_left + cell_w - w - pad
+            };
+            x.max(cell_left + pad)
+        }
+        _ => cell_left + pad,
+    }
+}
+
+/// 收集表格单元格内链接的命中矩形（绘制后调用，坐标与绘制一致）。
+#[allow(clippy::too_many_arguments)]
+fn collect_cell_link_hits(
+    canvas: &mut dyn Canvas,
+    cell: &[InlineRun],
+    text: &str,
+    runs: &[RichRun],
+    x: f32,
+    y: f32,
+    size: f32,
+    family: &str,
+    width: f32,
+    hits: &mut Vec<PreviewLinkHit>,
+) {
+    if !cell.iter().any(|run| run.style.link) {
+        return;
+    }
+    let mut position = 0u32;
+    for run in cell {
+        let len = run.text.encode_utf16().count() as u32;
+        if run.style.link {
+            if let Some(target) = run.link_target.clone() {
+                let rects =
+                    canvas.range_rects(text, runs, size, family, false, width, position, len);
+                for r in rects {
+                    hits.push(PreviewLinkHit {
+                        x0: x + r.left,
+                        y0: y + r.top,
+                        x1: x + r.right,
+                        y1: y + r.bottom,
+                        target: target.clone(),
+                    });
+                }
+            }
+        }
+        position += len;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_table(
     canvas: &mut dyn Canvas,
@@ -2173,6 +2440,7 @@ fn draw_table(
     theme: &Theme,
     family: &str,
     selection: Option<(u32, u32)>,
+    link_hits: &mut Vec<PreviewLinkHit>,
 ) {
     let cols = table_column_count(table);
     let cell_w = width / cols as f32;
@@ -2198,39 +2466,36 @@ fn draw_table(
         );
     }
     let size = font;
+    let align_of = |col: usize| table.aligns.get(col).copied().unwrap_or(Align::None);
     if has_header {
         let y = top + 3.0 * scale;
         for (index, cell) in table.header.iter().enumerate() {
-            let x = left + index as f32 * cell_w + 5.0 * scale;
+            let cell_left = left + index as f32 * cell_w;
             let (text, runs) = cell_rich(cell, theme);
-            canvas.draw_rich(
-                &text,
-                &runs,
-                x,
-                y,
-                size,
-                family,
-                false,
-                theme.heading,
-                (cell_w - 10.0 * scale).max(10.0),
+            let bold = cell.iter().any(|run| run.style.bold);
+            let x = cell_x(
+                canvas, &text, bold, cell_left, cell_w, size, family, scale, align_of(index),
+            );
+            let content_w = (cell_w - 10.0 * scale).max(10.0);
+            canvas.draw_rich(&text, &runs, x, y, size, family, false, theme.heading, content_w);
+            collect_cell_link_hits(
+                canvas, cell, &text, &runs, x, y, size, family, content_w, link_hits,
             );
         }
     }
     for (row_index, row) in table.rows.iter().enumerate() {
         let y = top + (row_index + usize::from(has_header)) as f32 * row_h + 3.0 * scale;
         for (index, cell) in row.iter().enumerate() {
-            let x = left + index as f32 * cell_w + 5.0 * scale;
+            let cell_left = left + index as f32 * cell_w;
             let (text, runs) = cell_rich(cell, theme);
-            canvas.draw_rich(
-                &text,
-                &runs,
-                x,
-                y,
-                size,
-                family,
-                false,
-                theme.fg,
-                (cell_w - 10.0 * scale).max(10.0),
+            let bold = cell.iter().any(|run| run.style.bold);
+            let x = cell_x(
+                canvas, &text, bold, cell_left, cell_w, size, family, scale, align_of(index),
+            );
+            let content_w = (cell_w - 10.0 * scale).max(10.0);
+            canvas.draw_rich(&text, &runs, x, y, size, family, false, theme.fg, content_w);
+            collect_cell_link_hits(
+                canvas, cell, &text, &runs, x, y, size, family, content_w, link_hits,
             );
         }
     }
@@ -2260,6 +2525,59 @@ fn block_rich(block: &MdBlock, font: f32, theme: &Theme) -> Option<(String, Vec<
             Some((text, runs, font, theme.fg))
         }
         _ => None,
+    }
+}
+
+/// 收集富文本块内链接的命中矩形（客户区坐标，与绘制参数保持一致）。
+#[allow(clippy::too_many_arguments)]
+fn collect_link_hits(
+    canvas: &mut dyn Canvas,
+    block: &MdBlock,
+    font: f32,
+    theme: &Theme,
+    x: f32,
+    y: f32,
+    width: f32,
+    family: &str,
+    hits: &mut Vec<PreviewLinkHit>,
+) {
+    if !block.runs.iter().any(|run| run.style.link) {
+        return;
+    }
+    let Some((text, runs, size, _)) = block_rich(block, font, theme) else {
+        return;
+    };
+    let mut dx = 0.0f32;
+    if let BlockKind::ListItem { marker, .. } = &block.kind {
+        dx = canvas.text_width(marker, font, None, false);
+    }
+    let mut position = 0u32;
+    for run in &block.runs {
+        let len = run.text.encode_utf16().count() as u32;
+        if len > 0 && run.style.link {
+            if let Some(target) = run.link_target.clone() {
+                let rects = canvas.range_rects(
+                    &text,
+                    &runs,
+                    size,
+                    family,
+                    true,
+                    (width - dx).max(40.0),
+                    position,
+                    len,
+                );
+                for r in rects {
+                    hits.push(PreviewLinkHit {
+                        x0: x + dx + r.left,
+                        y0: y + r.top,
+                        x1: x + dx + r.right,
+                        y1: y + r.bottom,
+                        target: target.clone(),
+                    });
+                }
+            }
+        }
+        position += len;
     }
 }
 
@@ -2296,6 +2614,10 @@ fn draw_block_selection(
 ) {
     let color = theme.selection;
     if let BlockKind::Code(_) = block.kind {
+        // 与绘制一致：代码文本让出左侧行号列。
+        let gutter = code_gutter_width(canvas, &block.text, font, family, scale);
+        let code_x = left + gutter;
+        let code_w = (width - gutter).max(40.0);
         let mut line_start = 0u32;
         let mut line_y = top + 8.0 * scale;
         for line in block.text.lines().take(2000) {
@@ -2310,13 +2632,13 @@ fn draw_block_selection(
                     font,
                     family,
                     true,
-                    width,
+                    code_w,
                     from - line_start,
                     to - from,
                 );
                 for r in rects {
                     canvas.fill(
-                        rect(left + r.left, line_y + r.top, left + r.right, line_y + r.bottom),
+                        rect(code_x + r.left, line_y + r.top, code_x + r.right, line_y + r.bottom),
                         color,
                     );
                 }
@@ -2325,7 +2647,7 @@ fn draw_block_selection(
                 font * 1.35
             } else {
                 canvas
-                    .measure_rich(line, &[], font, family, width)
+                    .measure_rich(line, &[], font, family, code_w)
                     .max(font * 1.35)
             };
             line_start = line_end + 1;
@@ -2680,5 +3002,55 @@ mod tests {
             &mut canvas, block, 14.0, 1.0, 120.0, "Consolas", None, &theme,
         );
         assert!(narrow > wide, "narrow={narrow} wide={wide}");
+    }
+
+    #[test]
+    fn code_gutter_width_only_for_multiline() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let mut canvas = feather_render::WicCanvas::new(800, 100, "Consolas").expect("canvas");
+        assert_eq!(super::code_gutter_width(&mut canvas, "let a = 1;", 14.0, "Consolas", 1.0), 0.0);
+        assert_eq!(super::code_gutter_width(&mut canvas, "let a = 1;\n", 14.0, "Consolas", 1.0), 0.0);
+        let wide = super::code_gutter_width(&mut canvas, "let a = 1;\nlet b = 2;\n", 14.0, "Consolas", 1.0);
+        assert!(wide > 0.0, "两行代码块应显示行号列");
+    }
+
+    #[test]
+    fn resolve_image_rejects_traversal_and_devices() {
+        let base = std::path::Path::new("C:\\docs");
+        // `..` 穿越（明文与百分号编码形式）。
+        assert!(super::resolve_image("../secret.png", Some(base)).is_none());
+        assert!(super::resolve_image("img/../../secret.png", Some(base)).is_none());
+        assert!(super::resolve_image("img/%2e%2e/secret.png", Some(base)).is_none());
+        // Windows 设备名（含带扩展名与子目录形式）。
+        assert!(super::resolve_image("CON", Some(base)).is_none());
+        assert!(super::resolve_image("com1.png", Some(base)).is_none());
+        assert!(super::resolve_image("img/lpt9.png", Some(base)).is_none());
+        // URL 式 scheme / 驱动器相对路径会脱离文档目录。
+        assert!(super::resolve_image("javascript:alert(1)", Some(base)).is_none());
+        assert!(super::resolve_image("C:evil.png", Some(base)).is_none());
+        // 远程与 data URI 一律不加载。
+        assert!(super::resolve_image("https://evil/x.png", None).is_none());
+        assert!(super::resolve_image("data:image/png;base64,AAAA", None).is_none());
+        // 合法相对路径与绝对路径、百分号解码仍可用。
+        let ok = super::resolve_image("img/pic%20a.png", Some(base)).expect("合法相对路径");
+        assert!(ok.ends_with("img\\pic a.png"));
+        assert!(super::resolve_image("C:\\docs\\pic.png", None).is_some());
+    }
+
+    #[test]
+    fn openable_link_whitelist() {
+        assert!(super::is_openable_link("https://example.com/a?b=1"));
+        assert!(super::is_openable_link("HTTP://Example.com"));
+        assert!(super::is_openable_link("mailto:me@example.com"));
+        // 相对路径、file、javascript、含控制字符的一律拒绝。
+        assert!(!super::is_openable_link("readme.md"));
+        assert!(!super::is_openable_link("file:///C:/secret.txt"));
+        assert!(!super::is_openable_link("javascript:alert(1)"));
+        assert!(!super::is_openable_link("https://evil.com\nx"));
     }
 }
