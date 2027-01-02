@@ -1,0 +1,25 @@
+{
+  "id": "lua",
+  "name": "Lua",
+  "extensions": ["lua"],
+  "aliases": ["luajit"],
+  "kind": "code",
+  "sample": "-- 计算斐波那契数\nlocal function fib(n)\n  if n < 2 then\n    return n\n  end\n  return fib(n - 1) + fib(n - 2)\nend\n\nlocal editor = { name = \"Feather\", tabs = true }\n--[[ 长注释\n可以跨越多行 ]]\nfor i = 1, 10 do\n  print(editor.name .. \" #\" .. i)\nend\n",
+  "line_comments": ["--"],
+  "block_comment": ["--[[", "]]"],
+  "strings": ["\"", "'"],
+  "backslash_escape": true,
+  "numbers": true,
+  "ignore_case": false,
+  "keywords": [
+    "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if",
+    "in", "local", "not", "or", "repeat", "return", "then", "until", "while"
+  ],
+  "constants": ["nil", "true", "false"],
+  "rules": [
+    { "pattern": "\\b_?[A-Za-z_][A-Za-z0-9_]*\\(", "style": "function" },
+    { "pattern": "\\.\\.\\.", "style": "keyword" },
+    { "pattern": "\\.\\.", "style": "operator" },
+    { "pattern": "~=", "style": "operator" }
+  ]
+}

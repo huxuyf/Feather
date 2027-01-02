@@ -257,6 +257,7 @@ pub const EMBEDDED_CONFIGS: &[(&str, &str)] = &[
     ("cpp.json", include_str!("../../../languages/cpp.json")),
     ("sql.json", include_str!("../../../languages/sql.json")),
     ("pascal.json", include_str!("../../../languages/pascal.json")),
+    ("lua.json", include_str!("../../../languages/lua.json")),
 ];
 
 /// 语言配置注册表：按扩展名解析语言，驱动高亮。
@@ -472,6 +473,18 @@ mod tests {
         let spec = reg.resolve_path(Path::new("a.ps1"));
         assert!(spec.is_keyword("param"));
         assert!(spec.is_keyword("PARAM"), "PowerShell 关键字应忽略大小写");
+    }
+
+    #[test]
+    fn builtin_resolves_lua() {
+        let reg = LanguageRegistry::builtin();
+        assert_eq!(reg.resolve_path(Path::new("a.lua")).id, "lua");
+        assert_eq!(reg.resolve_alias("luajit").unwrap().id, "lua");
+        assert_eq!(reg.resolve_fence("lua").unwrap().id, "lua");
+        let spec = reg.resolve_path(Path::new("a.lua"));
+        assert!(spec.is_keyword("function"));
+        assert!(spec.is_constant("nil"));
+        assert!(!spec.is_keyword("Function"), "Lua 关键字区分大小写");
     }
 
     #[test]
